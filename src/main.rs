@@ -1165,6 +1165,7 @@ fn exec_detached(daemon_cfg: &DaemonConfig) {
     );
     meta.pid = Some(daemon_pid);
     meta.name.clone_from(&daemon_cfg.session_name);
+    meta.audit_log.clone_from(&daemon_cfg.audit_log);
     if let Err(e) = meta.save() {
         eprintln!("warning: cannot save session metadata: {e}");
     }
