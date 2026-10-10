@@ -85,8 +85,7 @@ pub fn audit_log_path(id: &str) -> PathBuf {
 pub fn resolved_audit_log_path(meta: &SessionMeta) -> PathBuf {
     meta.audit_log
         .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| audit_log_path(&meta.id))
+        .map_or_else(|| audit_log_path(&meta.id), PathBuf::from)
 }
 
 /// `path` made absolute against `base`, unchanged if it already is.
