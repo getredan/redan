@@ -89,6 +89,19 @@ pub fn resolved_audit_log_path(meta: &SessionMeta) -> PathBuf {
         .unwrap_or_else(|| audit_log_path(&meta.id))
 }
 
+/// `path` made absolute against `base`, unchanged if it already is.
+fn absolute_from(path: &str, base: &Path) -> String {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return path.into();
+    }
+    let joined = base.join(p);
+    std::path::absolute(&joined)
+        .unwrap_or(joined)
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// Session metadata, written to `meta.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -137,17 +150,11 @@ impl SessionMeta {
         }
     }
 
-    /// Set a custom audit log path, resolving relative paths against CWD.
+    /// Set a custom audit log path. A relative path is resolved against the
+    /// current directory now, so `redan logs` finds it from anywhere later.
     pub fn set_audit_log(&mut self, path: &str) {
-        let p = Path::new(path);
-        self.audit_log = Some(if p.is_absolute() {
-            path.into()
-        } else {
-            std::path::absolute(p)
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .into_owned()
-        });
+        let cwd = std::env::current_dir().unwrap_or_default();
+        self.audit_log = Some(absolute_from(path, &cwd));
     }
 
     /// Write meta to the session directory. Creates the directory if needed.
@@ -338,21 +345,16 @@ mod tests {
     }
 
     #[test]
-    fn resolved_audit_log_survives_cwd_change() {
-        let original_dir = std::env::current_dir().unwrap();
-        let expected = original_dir.join("audit-custom.jsonl");
-
-        let mut meta = SessionMeta::new("ee223344", Some("test"), Some("bash"));
-        meta.set_audit_log("audit-custom.jsonl");
-
-        // Change CWD to a temp dir and verify the stored path still
-        // points at the original directory, not the new CWD.
-        let tmp = std::env::temp_dir().join("redan-test-cwd");
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::env::set_current_dir(&tmp).unwrap();
-        let path = resolved_audit_log_path(&meta);
-        std::env::set_current_dir(&original_dir).unwrap();
-
-        assert_eq!(path, expected, "path should resolve against original CWD");
+    fn absolute_from_resolves_relative_path_against_base() {
+        let base = Path::new("/work/project");
+        assert_eq!(
+            absolute_from("audit-custom.jsonl", base),
+            "/work/project/audit-custom.jsonl"
+        );
+        assert_eq!(
+            absolute_from("./logs/a.jsonl", base),
+            "/work/project/logs/a.jsonl"
+        );
+        assert_eq!(absolute_from("/var/log/a.jsonl", base), "/var/log/a.jsonl");
     }
 }
