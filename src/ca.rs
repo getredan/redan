@@ -100,9 +100,13 @@ impl MitmCa {
         params.distinguished_name.push(DnType::CommonName, hostname);
         params.subject_alt_names = vec![san];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let now = time::OffsetDateTime::now_utc();
-        params.not_before = now - CLOCK_SKEW;
-        params.not_after = now + time::Duration::days(1);
+        // OpenSSL's strict checks, on by default in Python 3.13+, refuse a
+        // certificate a CA issued without an Authority Key Identifier.
+        params.use_authority_key_identifier_extension = true;
+        params.not_before = time::OffsetDateTime::now_utc() - CLOCK_SKEW;
+        // Leaves stay in the cache for the whole session, so they last as
+        // long as the session's CA.
+        params.not_after = self.ca_params.not_after;
 
         let leaf_key = match KeyPair::generate() {
             Ok(k) => k,
@@ -195,42 +199,77 @@ mod tests {
         assert!(Arc::ptr_eq(&key1, &key2));
     }
 
-    /// A guest whose clock trails the host's accepts a leaf minted this very
-    /// second.
-    #[test]
-    fn leaf_is_valid_for_a_client_whose_clock_is_behind() {
-        use rustls::client::danger::ServerCertVerifier;
-        use rustls::pki_types::{ServerName, UnixTime};
+    /// Run `openssl verify` against `ca` with OpenSSL's strict X.509 checks,
+    /// which Python 3.13+ turns on by default (`ssl.VERIFY_X509_STRICT`), as
+    /// of `at` seconds since the epoch. Unlike rustls, OpenSSL also checks the
+    /// CA's own dates.
+    fn openssl_verify(ca: &MitmCa, leaf: &CertifiedKey, at: i64) -> std::process::Output {
+        use base64::Engine as _;
 
-        let mut ca = MitmCa::generate().unwrap();
-        let leaf = ca.certified_key_for("example.com").unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca.ca_cert_der.clone()).unwrap();
-        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .unwrap();
-        let five_seconds_ago = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
-            UnixTime::now().as_secs() - 5,
-        ));
-
-        verifier
-            .verify_server_cert(
-                &leaf.cert[0],
-                &[],
-                &ServerName::try_from("example.com").unwrap(),
-                &[],
-                five_seconds_ago,
-            )
-            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ca_pem = dir.path().join("ca.pem");
+        let leaf_pem = dir.path().join("leaf.pem");
+        std::fs::write(&ca_pem, ca.ca_cert_pem()).unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&leaf.cert[0]);
+        let lines: Vec<&str> = encoded
+            .as_bytes()
+            .chunks(64)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        std::fs::write(
+            &leaf_pem,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                lines.join("\n")
+            ),
+        )
+        .unwrap();
+        std::process::Command::new("openssl")
+            .args([
+                "verify",
+                "-x509_strict",
+                "-attime",
+                &at.to_string(),
+                "-CAfile",
+            ])
+            .arg(&ca_pem)
+            .arg(&leaf_pem)
+            .output()
+            .expect("the CA tests run the openssl command")
     }
 
-    /// rustls doesn't check a trust anchor's dates, but OpenSSL in the guest
-    /// does, so the CA has to start before the guest's clock too.
+    fn report(out: &std::process::Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// A guest whose clock trails the host's, and that verifies strictly,
+    /// accepts a leaf minted this very second, and the CA it chains to.
     #[test]
-    fn ca_is_valid_for_a_client_whose_clock_is_behind() {
-        let ca = MitmCa::generate().unwrap();
-        let five_seconds_ago = time::OffsetDateTime::now_utc() - time::Duration::seconds(5);
-        assert!(ca.ca_params.not_before < five_seconds_ago);
+    fn leaf_passes_strict_verification_for_a_client_whose_clock_is_behind() {
+        let mut ca = MitmCa::generate().unwrap();
+        let leaf = ca.certified_key_for("example.com").unwrap();
+        let five_seconds_ago = time::OffsetDateTime::now_utc().unix_timestamp() - 5;
+
+        let out = openssl_verify(&ca, &leaf, five_seconds_ago);
+
+        assert!(out.status.success(), "{}", report(&out));
+    }
+
+    /// Leaves are cached for the whole session, and a session can run for
+    /// days (`--timeout 0`).
+    #[test]
+    fn leaf_stays_valid_for_as_long_as_the_ca() {
+        let mut ca = MitmCa::generate().unwrap();
+        let leaf = ca.certified_key_for("example.com").unwrap();
+        let in_two_days = time::OffsetDateTime::now_utc().unix_timestamp() + 2 * 86_400;
+
+        let out = openssl_verify(&ca, &leaf, in_two_days);
+
+        assert!(out.status.success(), "{}", report(&out));
     }
 
     #[test]
