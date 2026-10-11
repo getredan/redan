@@ -196,7 +196,9 @@ redan exec --allow-host api.anthropic.com --allow-host registry.npmjs.org
 ```
 
 Each entry is a hostname or a `*.domain` pattern: `"*.amazonaws.com"`
-matches any subdomain of amazonaws.com, but not amazonaws.com itself.
+matches any subdomain of amazonaws.com, but not amazonaws.com itself. IP
+addresses are refused, since the guest reaches every host by name through
+redan and an address would never match.
 Hosts required by secrets are included automatically, and so are the
 `sandbox.network.allowedDomains` from Claude Code's settings (the
 project's `.claude/settings.json` / `settings.local.json` and your own
