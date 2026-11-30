@@ -31,6 +31,7 @@ unsafe extern "C" {
     pub fn krun_init_log(target_fd: c_int, level: u32, style: u32, options: u32) -> i32;
     pub fn krun_create_ctx() -> i32;
     pub fn krun_set_vm_config(ctx_id: u32, num_vcpus: u8, ram_mib: u32) -> i32;
+    pub fn krun_disable_implicit_vsock(ctx_id: u32) -> i32;
     pub fn krun_set_root(ctx_id: u32, root_path: *const c_char) -> i32;
     pub fn krun_set_exec(
         ctx_id: u32,

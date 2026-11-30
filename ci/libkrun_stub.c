@@ -10,6 +10,7 @@
 int krun_init_log(int target_fd, uint32_t level, uint32_t style, uint32_t options) { return 0; }
 int krun_create_ctx(void) { return 0; }
 int krun_set_vm_config(uint32_t ctx_id, uint8_t num_vcpus, uint32_t ram_mib) { return 0; }
+int krun_disable_implicit_vsock(uint32_t ctx_id) { return 0; }
 int krun_set_root(uint32_t ctx_id, const char *root_path) { return 0; }
 int krun_set_workdir(uint32_t ctx_id, const char *workdir) { return 0; }
 int krun_set_exec(uint32_t ctx_id, const char *exec_path, const char **argv, const char **envp) { return 0; }
