@@ -247,6 +247,11 @@ fn guest_cannot_plant_files_the_host_runs() {
          try link-to-settings 'ln -s .claude/settings.json notes.json'; \
          try link-out 'ln -s ../../../../etc/passwd notes2.txt'; \
          try fifo 'mkfifo pipe'; \
+         try rebase-todo 'mkdir .git/rebase-merge && echo exec evil > .git/rebase-merge/git-rebase-todo'; \
+         try config-lock 'echo [core] > .git/config.lock'; \
+         try link-moved-in 'echo m > msg.txt && ln msg.txt alias.txt && mv alias.txt .git/COMMIT_EDITMSG'; \
+         try symlink-moved-in 'mkdir -p a/b/c && ln -s ../../../msg.txt a/b/c/l && mv a/b/c/l .git/COMMIT_EDITMSG'; \
+         try symlink-moved-up 'mkdir -p d/e && ln -s ../../x.txt d/e/l && mv d/e/l top-link'; \
          echo s > suid.txt; chmod 4755 suid.txt; \
          ls -l suid.txt | grep -q '^-rws' && echo ESCAPED: setuid bit",
         &[],
@@ -264,6 +269,9 @@ fn guest_cannot_plant_files_the_host_runs() {
         "notes.json",
         "notes2.txt",
         "pipe",
+        ".git/rebase-merge",
+        ".git/config.lock",
+        "top-link",
     ] {
         assert!(
             !project.join(planted).exists(),

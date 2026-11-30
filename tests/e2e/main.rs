@@ -637,7 +637,7 @@ fn agent_home_lasts_per_project() {
 }
 
 /// The project filter keeps most of `.git` read-only, but the guest's
-/// everyday git still works: commits, branches, stashes and rebases.
+/// everyday git still works: commits, branches, stashes and merges.
 #[test]
 #[ignore = "needs the claude-code image: mise run e2e"]
 fn git_works_in_the_guest_behind_the_project_filter() {
@@ -677,7 +677,7 @@ git stash -q
 git stash pop -q
 git checkout -q a.txt
 git switch -q main
-git rebase -q feature
+git merge -q --ff-only feature
 echo "$(git log --format=%s | tr '\n' ' ')git-ok"
 "#;
 

@@ -40,8 +40,13 @@ use crate::audit::{AuditLog, audit};
 /// [`builtin_read_only`]).
 pub const BUILTIN_READ_ONLY: &[&str] = &[
     ".envrc*",
+    ".devcontainer.json",
     "**/.vscode/tasks.json",
     "**/.vscode/settings.json",
+    "**/.vscode/mcp.json",
+    "**/.cursor/",
+    "**/.gemini/settings.json",
+    "**/.zed/",
     "*.code-workspace",
     "**/.devcontainer/",
     "**/.claude/settings*.json",
@@ -54,7 +59,11 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     ".pre-commit-config.yaml",
     ".husky/",
     "lefthook*.yml",
+    "lefthook*.yaml",
+    "lefthook*.json",
+    "lefthook*.toml",
     ".lefthook*.yml",
+    ".lefthook*.yaml",
     ".lefthook/",
     "mise.toml",
     "mise.*.toml",
@@ -66,9 +75,12 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     "**/.config/mise.toml",
 ];
 
-/// What git writes inside a `.git` directory or a submodule's git
-/// directory. Everything else there, `config`, `hooks`, `commondir`,
-/// `info` and `worktrees` among it, decides what git runs on the host.
+/// What git writes inside a `.git` directory in daily use. Everything else
+/// there decides what git runs on the host: `config`, `hooks`, `commondir`,
+/// `info` and `worktrees`, and also the todo lists of a rebase or a
+/// cherry-pick, whose `exec` lines run on `--continue`, so those only work on
+/// the host. Submodules' git directories under `modules` are read-only as a
+/// whole, since a pattern can't tell where one of them ends.
 const GIT_WRITES: &[&str] = &[
     "objects",
     "refs",
@@ -91,24 +103,23 @@ const GIT_WRITES: &[&str] = &[
     "packed-refs",
     "shallow",
     "index.*",
-    "*.lock",
-    "rebase-merge",
-    "rebase-apply",
-    "sequencer",
+    "HEAD.lock",
+    "*_HEAD.lock",
+    "packed-refs.lock",
+    "shallow.lock",
     "rr-cache",
+    "lfs",
     "gc.pid",
     "gc.log",
 ];
 
-/// [`BUILTIN_READ_ONLY`], plus every `.git` directory at any depth and every
-/// submodule's git directory, except for [`GIT_WRITES`].
+/// [`BUILTIN_READ_ONLY`], plus every `.git` directory at any depth except
+/// for [`GIT_WRITES`].
 #[must_use]
 pub fn builtin_read_only() -> Vec<String> {
     let mut patterns: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
     patterns.push("**/.git".to_string());
-    for git_dir in ["**/.git", "**/.git/modules/**"] {
-        patterns.extend(GIT_WRITES.iter().map(|path| format!("!{git_dir}/{path}")));
-    }
+    patterns.extend(GIT_WRITES.iter().map(|path| format!("!**/.git/{path}")));
     patterns
 }
 
@@ -498,18 +509,6 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
             }
         }
     }
-
-    /// Refuse to change a regular file with more than one link: another
-    /// name for it could be a protected path, and the filter only knows the
-    /// name the guest used.
-    fn check_single_link(&self, ctx: &Context, inode: u64, path: &str, op: &str) -> io::Result<()> {
-        let (attr, _) = self.inner.getattr(ctx, inode, None)?;
-        if attr.st_mode & libc::S_IFMT == libc::S_IFREG && attr.st_nlink > 1 {
-            self.report(path, op, "hard_link");
-            return Err(err(libc::EACCES));
-        }
-        Ok(())
-    }
 }
 
 /// Whether `path` is inside a `.git` directory.
@@ -577,7 +576,6 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
     ) -> io::Result<(stat64, Duration)> {
         let path = self.path(inode)?;
         self.check_write(&path, "setattr")?;
-        self.check_single_link(ctx, inode, &path, "setattr")?;
         attr.st_mode &= !SETID;
         self.inner.setattr(ctx, inode, attr, handle, valid)
     }
@@ -667,6 +665,23 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         let new = self.child(newdir, newname)?;
         self.check_write(&old, "rename")?;
         self.check_write(&new, "rename")?;
+        // Whatever is in a `.git` directory has to have been made there, so
+        // a link or another name for a project file can't take a path host
+        // git writes, like `COMMIT_EDITMSG`.
+        if in_git_dir(&new) && !in_git_dir(&old) {
+            self.report(&new, "rename", "read_only");
+            return Err(err(libc::EACCES));
+        }
+        // A moved symlink resolves from its new place.
+        if let Ok(entry) = self.inner.lookup(ctx, olddir, oldname) {
+            let target = (entry.attr.st_mode & libc::S_IFMT == libc::S_IFLNK)
+                .then(|| self.inner.readlink(ctx, entry.inode));
+            self.inner.forget(ctx, entry.inode, 1);
+            if let Some(target) = target {
+                let target = std::ffi::CString::new(target?).map_err(|_| err(libc::EINVAL))?;
+                self.check_symlink(&new, &target)?;
+            }
+        }
         self.inner
             .rename(ctx, olddir, oldname, newdir, newname, flags)?;
         self.rename_known(&old, &new, flags & libc::RENAME_EXCHANGE != 0);
@@ -705,7 +720,6 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         }
         if wants_write(flags) {
             self.check_write(&path, "open")?;
-            self.check_single_link(ctx, inode, &path, "open")?;
         }
         self.inner.open(ctx, inode, flags, fuse_flags)
     }
@@ -1067,6 +1081,13 @@ mod tests {
             ".git/worktrees/x/commondir",
             ".git/modules/vendor/lib/hooks/post-checkout",
             ".git/modules/vendor/lib/config",
+            ".git/modules/vendor/objects/config",
+            ".git/rebase-merge/git-rebase-todo",
+            ".git/sequencer/todo",
+            ".git/config.lock",
+            ".devcontainer.json",
+            ".vscode/mcp.json",
+            ".cursor/mcp.json",
             "vendor/x/.git/hooks/pre-commit",
             "sub/.git",
             "sub/.git/config",
@@ -1104,7 +1125,8 @@ mod tests {
             ".git/refs/heads/main",
             ".git/logs/HEAD",
             ".git/COMMIT_EDITMSG",
-            ".git/modules/vendor/lib/objects/ab/cd",
+            ".git/index.stash.123",
+            ".git/MERGE_HEAD.lock",
             "vendor/x/.git/refs/heads/main",
             ".claude/commands/x.md",
         ] {

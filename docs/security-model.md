@@ -19,13 +19,13 @@ and are injected into HTTP requests at the network layer.
   against a built-in read-only list (`filter::builtin_read_only`), so it
   also refuses paths that don't exist yet, renames of the directories above
   them, and setuid bits. Every `.git` directory is read-only except for
-  what git itself writes there (objects, refs, the index, `HEAD` and the
-  like), since `config`, `hooks`, `commondir` or a new nested `.git` would
-  all run code on your next `git status`. Symlinks that point out of the
-  project or at a protected path, FIFOs and device files are refused, and
-  so are writes to files with more than one hard link, since another name
-  for them could be protected. Each refusal is an `fs_deny` audit event. If
-  the filter dies, the guest gets `ENOTCONN`, not the unfiltered directory.
+  what git writes there in daily use (objects, refs, the index, `HEAD` and
+  the like), since `config`, `hooks`, `commondir`, a rebase's todo list or a
+  new nested `.git` would all run code on your next git command. Nothing
+  made outside a `.git` directory can be moved or linked into one. Symlinks
+  that point out of the project or at a protected path, FIFOs and device
+  files are refused. Each refusal is an `fs_deny` audit event. If the filter
+  dies, the guest gets `ENOTCONN`, not the unfiltered directory.
 - **Changes to the image**: every session of an image shares its
   directory, so the guest gets it read-only, as the lower layer of an
   overlay with a tmpfs on top. The session can write anywhere, and none of
@@ -250,6 +250,16 @@ working tree, and your next `git checkout`, `merge`, `reset --hard` or
 can also run ordinary project files the guest can change, like `package.json`
 scripts that a husky hook calls. Review what an agent committed, like any
 other contributor's work, before you check it out.
+
+The filter checks a symlink's target when the guest makes or moves it, by
+the path's text. A relative link inside a directory the guest then moves,
+or a chain of links, can still end up pointing outside the project, and a
+host tool that writes through it, like a formatter, writes there. Links
+can't go into `.git`, so git itself is safe from this.
+
+A file you hard-linked yourself to a protected path, under a name that
+isn't protected, can be changed through that name. The filter only knows
+the names the guest uses.
 
 #### Staged credentials in the guest
 
