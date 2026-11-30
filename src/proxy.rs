@@ -1093,6 +1093,26 @@ fn tls_connection_thread(
         return Ok(());
     }
 
+    // A real value on its way to a host its secret isn't bound to has leaked
+    // into the guest. Don't forward it anywhere.
+    if let Some(secret) = crate::secret::misdirected_secret(&request, &sni, secrets) {
+        log::warn!(
+            "rejected a request to {sni} carrying the real value of {}",
+            secret.placeholder()
+        );
+        audit(
+            audit_log,
+            "reject",
+            &[
+                ("host", &sni),
+                ("reason", "secret_for_other_host"),
+                ("placeholder", secret.placeholder()),
+            ],
+        );
+        tls.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
+
     // Rewrite headers and inject secrets
     let request = crate::secret::rewrite_request_headers(&request);
     let (request_data, inject_count) = crate::secret::inject(&request, &sni, secrets);
