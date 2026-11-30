@@ -264,20 +264,7 @@ impl Vm {
     }
 
     fn run_vm(config: &VmConfig, guest_sock: UnixStream, guest_fd: i32) -> i32 {
-        // Raise host process fd limit to hard max. libkrun needs fds
-        // for KVM vcpus, virtio devices, etc. (Same as smolvm.)
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `limit` is a live, aligned, writable `rlimit` for the
-        // duration of the call, and RLIMIT_NOFILE is a valid resource.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
-            limit.rlim_cur = limit.rlim_max;
-            // SAFETY: `limit` is a live, initialized `rlimit` that is only
-            // read, and RLIMIT_NOFILE is a valid resource.
-            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
-        }
+        raise_fd_limit();
         let krun_log_level = match std::env::var("RUST_LOG").as_deref() {
             Ok("trace") => ffi::KRUN_LOG_LEVEL_TRACE,
             Ok("debug") => ffi::KRUN_LOG_LEVEL_DEBUG,
@@ -305,6 +292,15 @@ impl Vm {
             log::error!("krun_create_ctx failed: {ctx_id}");
             return EXIT_VMM_ERROR;
         };
+
+        // libkrun adds a vsock device with TSI by default, which sends the
+        // guest's sockets through the host's network stack, past the proxy.
+        // It leaves it out today only because a net device is configured,
+        // see https://github.com/containers/libkrun/blob/v1.19.8/src/libkrun/src/lib.rs#L3033
+        // SAFETY: `ctx_id` came from krun_create_ctx and krun_start_enter
+        // has not been called, so the context is still configurable.
+        let ret = unsafe { ffi::krun_disable_implicit_vsock(ctx_id) };
+        krun_check!(ret >= 0, "krun_disable_implicit_vsock failed: {ret}");
 
         let Some(root) = to_cstring("rootfs path", &config.rootfs) else {
             return EXIT_VMM_ERROR;
@@ -442,6 +438,23 @@ impl Vm {
         // child, which libkrun may take over and `_exit` (see the module
         // doc comment). It only returns if the configuration was rejected.
         unsafe { ffi::krun_start_enter(ctx_id) }
+    }
+}
+
+/// Raise the process's fd limit to the hard maximum. libkrun needs fds for
+/// KVM vcpus, virtio devices, etc. (Same as smolvm.)
+fn raise_fd_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live, aligned, writable `rlimit` for the
+    // duration of the call, and RLIMIT_NOFILE is a valid resource.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
+        limit.rlim_cur = limit.rlim_max;
+        // SAFETY: `limit` is a live, initialized `rlimit` that is only
+        // read, and RLIMIT_NOFILE is a valid resource.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
     }
 }
 

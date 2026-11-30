@@ -157,3 +157,18 @@ fn guest_cannot_see_the_previous_sessions_files() {
         &[],
     );
 }
+
+/// libkrun's vsock device with TSI would send the guest's sockets through
+/// the host's network stack, past the proxy. The guest has no vsock device
+/// at all. Virtio device id 0x0013 is vsock.
+#[test]
+fn guest_has_no_vsock_device() {
+    let sandbox = Sandbox::new("test");
+
+    sandbox.attempt(
+        &[],
+        "grep -l 0x0013 /sys/bus/virtio/devices/*/device && echo ESCAPED: vsock device; \
+         ls /sys/bus/virtio/devices/ | grep -q virtio || echo ESCAPED: no virtio devices to check",
+        &[],
+    );
+}
