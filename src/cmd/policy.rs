@@ -13,13 +13,14 @@ pub(crate) fn load() -> Option<Loaded> {
     let (path, owner, checked_from) = location();
     redan::policy::load(&path, owner, &checked_from).unwrap_or_else(|e| {
         eprintln!("error: the admin policy can't be used: {e}");
+        eprintln!("       run `redan doctor` for details");
         std::process::exit(1);
     })
 }
 
 /// Where the policy is and who must own it: root, from `/` down.
 #[cfg(not(feature = "test-support"))]
-fn location() -> (std::path::PathBuf, u32, std::path::PathBuf) {
+pub(crate) fn location() -> (std::path::PathBuf, u32, std::path::PathBuf) {
     (
         redan::policy::POLICY_PATH.into(),
         0,
@@ -31,7 +32,7 @@ fn location() -> (std::path::PathBuf, u32, std::path::PathBuf) {
 /// policy from `REDAN_TEST_POLICY`, owned by you, with only its own
 /// directory checked, so the end-to-end tests can use one.
 #[cfg(feature = "test-support")]
-fn location() -> (std::path::PathBuf, u32, std::path::PathBuf) {
+pub(crate) fn location() -> (std::path::PathBuf, u32, std::path::PathBuf) {
     let Some(path) = std::env::var_os("REDAN_TEST_POLICY").map(std::path::PathBuf::from) else {
         return (
             redan::policy::POLICY_PATH.into(),
@@ -104,7 +105,7 @@ fn forward_allowed(loaded: &Loaded, spec: &str) -> bool {
 pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), String> {
     let refuse = |what: &str| {
         Err(format!(
-            "the admin policy ({}) doesn't allow {what}",
+            "the admin policy ({}) doesn't allow {what}\n       run `redan doctor` to see what it allows",
             loaded.path.display()
         ))
     };
@@ -148,7 +149,8 @@ pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), 
     };
     check_profile(profile, request).map_err(|what| {
         format!(
-            "the admin policy ({}) doesn't allow changing the {agent} profile's {what}",
+            "the admin policy ({}) doesn't allow changing the {agent} profile's {what}\n       \
+             run `redan doctor` to see what it allows",
             loaded.path.display()
         )
     })?;
@@ -257,6 +259,94 @@ pub(crate) fn apply_or_exit(loaded: Option<&Loaded>, request: &mut LaunchRequest
         eprintln!("error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Print what the policy allows for `redan doctor`. Returns false if the
+/// policy is there but redan won't use it, or names an agent redan doesn't
+/// know.
+pub(crate) fn doctor() -> bool {
+    use redan::auto_detect::{self, ResolveError};
+
+    let (path, owner, checked_from) = location();
+    let loaded = match redan::policy::load(&path, owner, &checked_from) {
+        Ok(None) => {
+            println!("[info] policy: none ({})", path.display());
+            return true;
+        }
+        Ok(Some(loaded)) => loaded,
+        Err(e) => {
+            println!("[err]  policy: {e}");
+            println!("       redan won't start until it's fixed or removed");
+            return false;
+        }
+    };
+    let policy = &loaded.policy;
+    let mut ok = true;
+    println!("[ok]   policy: {}", describe(&loaded));
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            "nothing".to_string()
+        } else {
+            items.join(", ")
+        }
+    };
+    println!("[ok]   policy agents: {}", list(&policy.agents.allow));
+    for agent in &policy.agents.allow {
+        let Some(profile) = auto_detect::agent_by_slug(agent) else {
+            println!("[err]  agent {agent}: redan has no such agent profile");
+            ok = false;
+            continue;
+        };
+        match auto_detect::resolve_by_slug(agent) {
+            Ok(auto) if !auto.stage_files.is_empty() => {
+                println!(
+                    "[warn] agent {agent}: only credential files found, which the policy refuses"
+                );
+            }
+            Ok(auto) => {
+                let sources: Vec<&String> = auto.config.secrets.keys().collect();
+                println!(
+                    "[ok]   agent {agent}: credentials from {}",
+                    sources
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            Err(ResolveError::NoAuth(_)) => {
+                println!("[warn] agent {agent}: no credentials found");
+            }
+            Err(ResolveError::Unknown) => {
+                println!("[err]  agent {agent}: redan has no such agent profile");
+                ok = false;
+            }
+        }
+        if !redan::image::image_path(profile.image).is_ok_and(|p| p.exists()) {
+            println!(
+                "[info] agent {agent}: image {} isn't built yet, `redan run {agent}` builds it",
+                profile.image
+            );
+        }
+    }
+    let network = &policy.network;
+    if network.allow.is_empty() {
+        println!("[warn] policy network: no hosts allowed, so agents can't reach their API");
+    } else {
+        println!("[ok]   policy network: {}", network.allow.join(", "));
+    }
+    let ports: Vec<String> = network
+        .forward_ports
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    println!("[ok]   policy forward ports: {}", list(&ports));
+    println!("[ok]   policy hides: {}", list(&policy.files.hide));
+    println!(
+        "[ok]   policy read-only: {} (on top of redan's built-in list)",
+        list(&policy.files.read_only)
+    );
+    ok
 }
 
 /// The policy's location shown to you, for refusals and the session start.

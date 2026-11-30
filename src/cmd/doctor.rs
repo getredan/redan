@@ -166,6 +166,10 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
 
     println!("[info] image dir: {}", image::image_dir().display());
 
+    if !crate::cmd::policy::doctor() {
+        ok = false;
+    }
+
     if ok {
         println!("\nready to go");
     } else {

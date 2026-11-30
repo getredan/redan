@@ -373,7 +373,11 @@ fn main() {
         _ => None,
     };
     init_logging(log_file.as_deref());
-    let policy = cmd::policy::load();
+    // `redan doctor` reports a broken policy instead of stopping on it.
+    let policy = match cli {
+        Cli::Doctor { .. } | Cli::FuseFilter => None,
+        _ => cmd::policy::load(),
+    };
 
     match cli {
         Cli::Doctor {

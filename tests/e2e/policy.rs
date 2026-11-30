@@ -324,3 +324,39 @@ fn policy_refuses_git_pushes() {
         "{events:?}"
     );
 }
+
+/// `redan doctor` is what you run when a policy blocks something: it shows
+/// what the policy allows, and a policy redan won't use is a failure your
+/// install tooling can see from the exit code.
+#[test]
+fn doctor_shows_the_policy_and_fails_on_a_broken_one() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sandbox = Sandbox::new("test").with_policy(
+        "version = 1\n[agents]\nallow = [\"test\"]\n[network]\nallow = [\"api.fake.test\"]\nforward_ports = [5432]\n",
+    );
+
+    let out = sandbox.redan(&["doctor"], &[("REDAN_TEST_AGENT_TOKEN", "t".into())]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in [
+        "[ok]   policy agents: test",
+        "[ok]   agent test: credentials from REDAN_TEST_AGENT_TOKEN",
+        "[ok]   policy network: api.fake.test",
+        "[ok]   policy forward ports: 5432",
+    ] {
+        assert!(stdout.contains(line), "{line}\n{}", sandbox.explain(&out));
+    }
+
+    let policy = sandbox.path("etc/policy.toml");
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let out = sandbox.redan(&["doctor"], &[]);
+
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains("[err]  policy: ")
+            && String::from_utf8_lossy(&out.stdout).contains("writable by group or others"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}

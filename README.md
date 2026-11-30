@@ -380,7 +380,10 @@ With a policy in place:
 - its `[files]` rules apply on top of every project's
 
 A list you leave out allows nothing. Each session prints which policy it
-used, with its hash.
+used, with its hash, and every refusal points at `redan doctor`, which
+shows what the policy allows, which credentials each allowed agent would
+use, and why redan won't use a policy that fails a check. It exits
+non-zero then, so install tooling can check it.
 
 The file and every directory above it must belong to root and not be
 writable by group or others, like sudoers. If it fails a check or doesn't
