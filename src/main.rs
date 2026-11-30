@@ -373,6 +373,7 @@ fn main() {
         _ => None,
     };
     init_logging(log_file.as_deref());
+    let policy = cmd::policy::load();
 
     match cli {
         Cli::Doctor {
@@ -401,24 +402,27 @@ fn main() {
             detach,
             name,
         } => {
-            exec_command(ExecArgs {
-                image_name,
-                rootfs,
-                command,
-                interactive,
-                timeout,
-                secrets,
-                secret_file,
-                allow_hosts,
-                mounts,
-                audit_log,
-                forwards,
-                discover,
-                mode: LaunchMode::from_detach_flag(detach),
-                name,
-                run_as: None,
-                browser,
-            });
+            exec_command(
+                ExecArgs {
+                    image_name,
+                    rootfs,
+                    command,
+                    interactive,
+                    timeout,
+                    secrets,
+                    secret_file,
+                    allow_hosts,
+                    mounts,
+                    audit_log,
+                    forwards,
+                    discover,
+                    mode: LaunchMode::from_detach_flag(detach),
+                    name,
+                    run_as: None,
+                    browser,
+                },
+                policy.as_ref(),
+            );
         }
         Cli::Run {
             agent,
@@ -435,25 +439,28 @@ fn main() {
             name,
             extra,
         } => {
-            run_command(RunArgs {
-                agent,
-                allow_hosts,
-                browser,
-                mounts,
-                forwards,
-                secrets,
-                secret_file,
-                audit_log,
-                timeout,
-                discover,
-                detach,
-                name,
-                extra,
-            });
+            run_command(
+                RunArgs {
+                    agent,
+                    allow_hosts,
+                    browser,
+                    mounts,
+                    forwards,
+                    secrets,
+                    secret_file,
+                    audit_log,
+                    timeout,
+                    discover,
+                    detach,
+                    name,
+                    extra,
+                },
+                policy.as_ref(),
+            );
         }
         Cli::Attach { session } => attach_session(session.as_deref()),
         Cli::Stop { session } => stop_session(session.as_deref()),
-        Cli::Daemon { session } => run_daemon(&session),
+        Cli::Daemon { session } => run_daemon(&session, policy.as_ref()),
 
         Cli::Image { action } => match action {
             ImageAction::Create {
@@ -655,7 +662,7 @@ struct ExecArgs {
     browser: bool,
 }
 
-fn exec_command(args: ExecArgs) {
+fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
     let config_file = cmd::trust::load_config();
     if let Some((ref path, _)) = config_file {
         eprintln!("config: {}", path.display());
@@ -711,7 +718,7 @@ fn exec_command(args: ExecArgs) {
         (config::Config::default(), None, None, Vec::new())
     };
 
-    launch(&cfg, agent, run_as, &stage_files, args);
+    launch(&cfg, policy, agent, run_as, &stage_files, args);
 }
 
 /// Build an agent's image if auto-detect flagged it missing.
@@ -739,6 +746,7 @@ fn build_image_if_needed(auto: &redan::auto_detect::AutoDetected) {
 )]
 fn launch(
     cfg: &config::Config,
+    policy: Option<&redan::policy::Loaded>,
     agent: Option<String>,
     detected_run_as: Option<String>,
     stage_files: &[(std::path::PathBuf, String, String)],
@@ -859,7 +867,7 @@ fn launch(
             "echo 'no command specified; use: redan exec --image <name> -- <command>'".to_string()
         }
     });
-    let request = cmd::exec::LaunchRequest {
+    let mut request = cmd::exec::LaunchRequest {
         agent,
         rootfs: rootfs_path,
         command,
@@ -879,7 +887,12 @@ fn launch(
         hide: cfg.files.hide.clone(),
         read_only: cfg.files.read_only.clone(),
         browser: args.browser,
+        ssh: true,
     };
+    cmd::policy::apply_or_exit(policy, &mut request);
+    if let Some(loaded) = policy {
+        eprintln!("policy: {}", cmd::policy::describe(loaded));
+    }
     if args.mode == LaunchMode::Detached {
         exec_detached(&request);
     } else {
@@ -947,7 +960,7 @@ fn resolve_run_target(agent: Option<&str>) -> redan::auto_detect::AutoDetected {
 
 /// `redan run <agent>`: launch a named agent profile (or auto-detect when
 /// no agent is given), then funnel into the shared `launch` path.
-fn run_command(args: RunArgs) {
+fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
     // Trust-gate the project redan.toml up front, before any agent setup,
     // messages, or image build, so an untrusted config stops here cleanly
     // instead of after a wall of setup output. load_config exits the process
@@ -992,6 +1005,7 @@ fn run_command(args: RunArgs) {
 
     launch(
         &config,
+        policy,
         Some(auto.agent.to_string()),
         run_as,
         &stage_files,
@@ -1147,7 +1161,7 @@ fn exec_detached(request: &cmd::exec::LaunchRequest) {
     eprintln!("  redan stop {session_id}     stop session");
 }
 
-fn run_daemon(session_id: &str) {
+fn run_daemon(session_id: &str, policy: Option<&redan::policy::Loaded>) {
     if !session::valid_session_id(session_id) {
         eprintln!("invalid session ID: {session_id}");
         std::process::exit(1);
@@ -1182,6 +1196,7 @@ fn run_daemon(session_id: &str) {
         });
     // The daemon has no terminal; `redan attach` connects one later.
     request.interactive = false;
+    cmd::policy::apply_or_exit(policy, &mut request);
 
     // Run the VM+proxy
     std::process::exit(cmd::exec::run(

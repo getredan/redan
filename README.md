@@ -339,6 +339,31 @@ unreviewed config and against the sandboxed agent rewriting the mounted file,
 not against someone who already has your user account. See
 [docs/security-model.md](docs/security-model.md).
 
+## Admin policy
+
+A team that rolls redan out can put a policy in `/etc/redan/policy.toml`.
+It only takes things away, and nothing you configure can loosen it:
+
+```toml
+version = 1
+min_redan = "0.4.0"
+
+[files]
+hide = [".env", ".env.*", "*.key"]
+```
+
+With a policy in place, redan refuses `--allow-host '*'`, `--discover`,
+`--browser`, copying credential files into the guest and an audit log
+outside the session dir, and closes the guest's port 22. Its `[files]`
+rules apply on top of every project's. Each session prints which policy it
+used, with its hash.
+
+The file and every directory above it must belong to root and not be
+writable by group or others, like sudoers. If it fails a check or doesn't
+parse, redan refuses to start instead of running without it. `version` is
+the format, and `min_redan` makes an older redan say it needs updating
+instead of failing on a key it doesn't know.
+
 ## Image management
 
 ```bash
