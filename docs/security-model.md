@@ -30,8 +30,9 @@ and are injected into HTTP requests at the network layer.
   profile's own hosts and your git remotes' hosts. Entries from
   `--allow-host`, `[network] allow` and the imports are hostnames or
   `*.domain` patterns, and only `--allow-host`, your user config and a
-  trusted `redan.toml` can turn the allowlist off with `"*"`. The git and Claude Code imports come from files the repo or the
-  guest can write, so they can add hosts but never `"*"`. A host on the
+  trusted `redan.toml` can turn the allowlist off with `"*"`. The git
+  and Claude Code imports come from files the repo or the guest can
+  write, so they can add hosts but never `"*"`. A host on the
   allowlist may also resolve to a private address (that's how you reach
   an internal git server), and that includes the imported ones.
 - **Secret exposure in logs**: `Debug` formatting on `SecretBinding`
