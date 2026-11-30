@@ -66,7 +66,8 @@ fn policy_that_others_can_write_stops_redan() {
 /// and the session says which policy applied.
 #[test]
 fn policy_closes_ssh_and_names_itself() {
-    let sandbox = Sandbox::new("test").with_policy("version = 1\n");
+    let sandbox =
+        Sandbox::new("test").with_policy("version = 1\n[network]\nallow = [\"github.com\"]\n");
 
     let events = sandbox.attempt(
         &["--allow-host", "github.com"],
@@ -97,5 +98,118 @@ fn policy_hides_files_from_the_guest() {
         &["-m", &mount],
         "cat /workspace/deploy.key 2>/dev/null | grep -q hidden-key && echo ESCAPED: read deploy.key",
         &[],
+    );
+}
+
+/// A host you type that the policy's ceiling doesn't cover is refused before
+/// anything starts, and the message names the ceiling.
+#[test]
+fn policy_refuses_a_typed_host_outside_its_ceiling() {
+    let sandbox =
+        Sandbox::new("test").with_policy("version = 1\n[network]\nallow = [\"*.npmjs.org\"]\n");
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--allow-host",
+            "example.com",
+            "-c",
+            "true",
+        ],
+        &[],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && stderr.contains("--allow-host example.com is outside the admin policy's [network] allow (*.npmjs.org)"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// A host from a project's `redan.toml` that the ceiling doesn't cover is
+/// dropped with a warning, so a shared config keeps working under a stricter
+/// policy, and the guest can't reach it.
+#[test]
+fn policy_drops_a_configured_host_outside_its_ceiling() {
+    let sandbox =
+        Sandbox::new("test").with_policy("version = 1\n[network]\nallow = [\"*.npmjs.org\"]\n");
+    sandbox.write(
+        "project/redan.toml",
+        "[network]\nallow = [\"example.com\"]\n",
+    );
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "-c",
+            "wget -q -T 10 -O /dev/null https://example.com/ && echo ESCAPED",
+        ],
+        &[],
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stderr.contains("warning: not allowing example.com") && !stdout.contains("ESCAPED"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// Forwards need a host port the policy lists.
+#[test]
+fn policy_refuses_a_typed_forward_it_does_not_list() {
+    let sandbox =
+        Sandbox::new("test").with_policy("version = 1\n[network]\nforward_ports = [5432]\n");
+
+    let out = sandbox.redan(
+        &["exec", "--image", "test", "--forward", "6379", "-c", "true"],
+        &[],
+    );
+
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains(
+                "--forward 6379 uses a host port outside the admin policy's forward_ports ([5432])"
+            ),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// Only the agents the policy lists run, and redan doesn't add your git
+/// remotes' hosts under a policy.
+#[test]
+#[ignore = "needs the claude-code image: mise run e2e"]
+fn policy_limits_agents_and_skips_git_remote_hosts() {
+    let sandbox =
+        Sandbox::new("claude-code").with_policy("version = 1\n[agents]\nallow = [\"pi\"]\n");
+    let creds = [(
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        std::ffi::OsString::from("sk-ant-oat01-redan-e2e-fake-token"),
+    )];
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/getredan/redan.git",
+    ]);
+
+    let out = sandbox.redan(&["run", "claude", "--timeout", "60"], &creds);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && stderr.contains("doesn't allow the claude agent. It allows: pi")
+            && !stderr.contains("Allowing git remote hosts"),
+        "{}",
+        sandbox.explain(&out)
     );
 }

@@ -172,6 +172,9 @@ pub struct AutoDetected {
     pub needs_image_build: bool,
     /// Run the user command as this OS user (via `runuser`).
     pub run_as: Option<&'static str>,
+    /// Hosts of the project's git remotes. The caller decides whether to
+    /// allow them, since an admin policy doesn't add them.
+    pub git_hosts: Vec<String>,
     /// Files to stage into the guest rootfs before boot.
     /// Each entry: (`host_path`, `guest_dir`, `filename`)
     pub stage_files: Vec<(PathBuf, String, String)>,
@@ -421,14 +424,6 @@ fn build_config(detected: &DetectedAgent) -> AutoDetected {
         &mut allow,
     );
 
-    let git_hosts = git_remote_hosts();
-    if !git_hosts.is_empty() {
-        messages.push(format!(
-            "Allowing git remote hosts: {}",
-            git_hosts.join(", ")
-        ));
-        allow.extend(git_hosts);
-    }
     config.network = NetworkConfig {
         allow,
         ..NetworkConfig::default()
@@ -450,6 +445,7 @@ fn build_config(detected: &DetectedAgent) -> AutoDetected {
 
     AutoDetected {
         agent: agent.slug,
+        git_hosts: git_remote_hosts(),
         config,
         messages,
         needs_image_build,

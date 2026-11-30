@@ -348,14 +348,32 @@ It only takes things away, and nothing you configure can loosen it:
 version = 1
 min_redan = "0.4.0"
 
+[agents]
+allow = ["claude"]
+
+[network]
+allow = ["api.anthropic.com", "registry.npmjs.org", "*.pythonhosted.org"]
+forward_ports = [5432]
+
 [files]
 hide = [".env", ".env.*", "*.key"]
 ```
 
-With a policy in place, redan refuses `--allow-host '*'`, `--discover`,
-`--browser`, copying credential files into the guest and an audit log
-outside the session dir, and closes the guest's port 22. Its `[files]`
-rules apply on top of every project's. Each session prints which policy it
+With a policy in place:
+
+- only the listed agents run
+- `[network] allow` is the ceiling for every session's allowlist. A host you
+  type with `--allow-host` outside it is refused, and one from a
+  `redan.toml`, an agent profile or a secret is dropped with a warning, so
+  a shared config keeps working under a stricter policy. Git remote hosts
+  aren't added automatically
+- forwards need a host port from `forward_ports`
+- redan refuses `--allow-host '*'`, `--discover`, `--browser`, copying
+  credential files into the guest and an audit log outside the session dir,
+  and closes the guest's port 22
+- its `[files]` rules apply on top of every project's
+
+A list you leave out allows nothing. Each session prints which policy it
 used, with its hash.
 
 The file and every directory above it must belong to root and not be
