@@ -62,7 +62,7 @@ pub struct Config {
 
 /// `[files]`: what the guest can't read or change in the project. Patterns
 /// are gitignore-style, see [`crate::filter::Rules`].
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 pub struct FilesConfig {
     /// Paths the guest can't see at all.
     #[serde(default)]
@@ -71,6 +71,26 @@ pub struct FilesConfig {
     /// [`crate::filter::BUILTIN_READ_ONLY`].
     #[serde(default)]
     pub read_only: Vec<String>,
+}
+
+impl FilesConfig {
+    /// Both sets of rules. Every layer's rules apply, since a rule only
+    /// takes access away.
+    #[must_use]
+    pub fn merge(self, other: Self) -> Self {
+        let union = |mut patterns: Vec<String>, more: Vec<String>| {
+            for pattern in more {
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
+                }
+            }
+            patterns
+        };
+        Self {
+            hide: union(self.hide, other.hide),
+            read_only: union(self.read_only, other.read_only),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -163,19 +183,7 @@ pub fn overlay(base: Config, top: Config) -> Config {
     mount.extend(top.mount);
     let mut env = base.env;
     env.extend(top.env);
-    // Every layer's rules apply, since a rule only takes access away.
-    let union = |mut base: Vec<String>, top: Vec<String>| {
-        for pattern in top {
-            if !base.contains(&pattern) {
-                base.push(pattern);
-            }
-        }
-        base
-    };
-    let files = FilesConfig {
-        hide: union(base.files.hide, top.files.hide),
-        read_only: union(base.files.read_only, top.files.read_only),
-    };
+    let files = base.files.merge(top.files);
 
     Config {
         // Scalars: `top` wins when set, else `base` is kept. This deliberately
@@ -339,12 +347,17 @@ pub fn discover() -> Option<DiscoveredConfig> {
             eprintln!("error: cannot read {}: {e}", path.display());
             std::process::exit(1);
         });
-        let config: Config = toml::from_str(&content).unwrap_or_else(|e| {
+        let mut config: Config = toml::from_str(&content).unwrap_or_else(|e| {
             eprintln!("error: failed to parse {}: {e}", path.display());
             std::process::exit(1);
         });
         if !config.secrets.is_empty() {
             warn_if_world_readable(&path);
+        }
+        if matches!(source, ConfigSource::Project)
+            && let Some(user) = dirs_path().map(|dir| dir.join("config.toml"))
+        {
+            config = with_user_files(config, &user);
         }
         return Some(DiscoveredConfig {
             path,
@@ -354,6 +367,26 @@ pub fn discover() -> Option<DiscoveredConfig> {
         });
     }
     None
+}
+
+/// `config` with the `[files]` rules of your user config at `user` added. A
+/// project's `redan.toml` replaces your user config otherwise, and your own
+/// rules must still apply in it. Exits if the user config doesn't parse.
+fn with_user_files(mut config: Config, user: &Path) -> Config {
+    #[derive(Deserialize)]
+    struct UserFiles {
+        #[serde(default)]
+        files: FilesConfig,
+    }
+    let Ok(content) = std::fs::read_to_string(user) else {
+        return config;
+    };
+    let user_files: UserFiles = toml::from_str(&content).unwrap_or_else(|e| {
+        eprintln!("error: failed to parse {}: {e}", user.display());
+        std::process::exit(1);
+    });
+    config.files = user_files.files.merge(config.files);
+    config
 }
 
 /// Warn if a file containing secrets is readable by other users.
@@ -453,6 +486,19 @@ target = "/workspace"
         let merged = overlay(base, top);
         assert_eq!(merged.files.hide, [".env", "*.key", "secrets/"]);
         assert_eq!(merged.files.read_only, ["ci/"]);
+    }
+
+    #[test]
+    fn your_files_rules_join_a_projects_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("config.toml");
+        std::fs::write(&user, "image = \"x\"\n[files]\nhide = [\".env\"]\n").unwrap();
+        let project: Config = toml::from_str("[files]\nhide = [\"*.key\"]\n").unwrap();
+
+        let merged = with_user_files(project, &user);
+
+        assert_eq!(merged.files.hide, [".env", "*.key"]);
+        assert!(merged.image.is_none());
     }
 
     #[test]

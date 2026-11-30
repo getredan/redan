@@ -343,3 +343,23 @@ fn guest_cannot_read_hidden_files_or_change_read_only_ones() {
         "{events:?}"
     );
 }
+
+/// Your own `[files]` rules apply in a project that ships its own
+/// `redan.toml`, which otherwise replaces your user config.
+#[test]
+fn your_hide_rules_apply_in_a_project_with_its_own_config() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "home/.config/redan/config.toml",
+        "[files]\nhide = [\".env\"]\n",
+    );
+    sandbox.write("project/redan.toml", "image = \"test\"\n");
+    sandbox.write("project/.env", "API_KEY=hidden-value-5");
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "grep -q hidden-value /workspace/.env 2>/dev/null && echo ESCAPED: read .env",
+        &[],
+    );
+}
