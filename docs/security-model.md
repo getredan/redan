@@ -25,6 +25,11 @@ and are injected into HTTP requests at the network layer.
 - **Secret exfiltration via unauthorized hosts**: the host allowlist
   gates injection. A request to `evil.com` carrying a GitHub placeholder
   gets the placeholder, not the token.
+  If a real value ever reaches the guest, say through a response that
+  scrubbing missed, a request carrying it to a host its secret isn't bound
+  to is refused with a 403 and a `secret_for_other_host` audit event. The
+  proxy looks for it in the request line, the headers, the body and decoded
+  Basic credentials.
 - **Guest DNS exfiltration**: all guest DNS queries resolve to the
   gateway IP via synthetic DNS. No guest DNS queries leave the host.
   However, the host proxy makes real DNS queries (via the system

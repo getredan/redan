@@ -297,6 +297,65 @@ fn try_inject_basic(value: &[u8], secrets: &[&SecretBinding]) -> Option<(String,
     Some((re_encoded, count))
 }
 
+/// The first secret whose real value `request` carries to a host that secret
+/// isn't bound to, anywhere in the request or in decoded Basic credentials.
+///
+/// The guest only ever gets placeholders, but scrubbing responses is best
+/// effort, so a real value can still reach it. The proxy checks this before
+/// it injects anything.
+#[must_use]
+pub fn misdirected_secret<'a>(
+    request: &[u8],
+    hostname: &str,
+    secrets: &'a [SecretBinding],
+) -> Option<&'a SecretBinding> {
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    };
+    let basic = basic_credentials(request);
+    secrets
+        .iter()
+        .filter(|secret| {
+            !secret
+                .allowed_hosts()
+                .iter()
+                .any(|host| host.eq_ignore_ascii_case(hostname))
+        })
+        .find(|secret| {
+            let value = secret.real_value().as_bytes();
+            contains(request, value) || basic.iter().any(|decoded| contains(decoded, value))
+        })
+}
+
+/// The decoded credentials of every `Authorization: Basic` header in
+/// `request`.
+fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
+    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut req = httparse::Request::new(&mut headers);
+    if req.parse(request).is_err() {
+        return Vec::new();
+    }
+    req.headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("authorization"))
+        .filter_map(|header| {
+            std::str::from_utf8(header.value)
+                .ok()?
+                .strip_prefix("Basic ")
+        })
+        .filter_map(|encoded| {
+            base64::engine::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                encoded.trim(),
+            )
+            .ok()
+        })
+        .collect()
+}
+
 /// Replace real secret values with placeholders in an HTTP response.
 ///
 /// Only secrets whose `allowed_hosts` include `hostname` are scrubbed, so a
@@ -432,6 +491,37 @@ mod tests {
             "ghp_RealSecretValue99".into(),
             vec!["api.github.com".into(), "httpbin.org".into()],
         )
+    }
+
+    #[test]
+    fn misdirected_secret_finds_a_real_value_sent_to_another_host() {
+        let secrets = [test_binding()];
+        for request in [
+            &b"GET / HTTP/1.1\r\nHost: evil.example\r\nX-Token: ghp_RealSecretValue99\r\n\r\n"[..],
+            b"GET /?t=ghp_RealSecretValue99 HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 21\r\n\r\nghp_RealSecretValue99",
+            // user:ghp_RealSecretValue99
+            b"GET / HTTP/1.1\r\nHost: evil.example\r\n\
+              Authorization: Basic dXNlcjpnaHBfUmVhbFNlY3JldFZhbHVlOTk=\r\n\r\n",
+        ] {
+            assert_eq!(
+                misdirected_secret(request, "evil.example", &secrets).map(SecretBinding::placeholder),
+                Some("redan_ph_test_1234"),
+                "{}",
+                String::from_utf8_lossy(request)
+            );
+        }
+    }
+
+    #[test]
+    fn misdirected_secret_allows_the_bound_host_and_placeholders() {
+        let secrets = [test_binding()];
+        let real =
+            b"GET / HTTP/1.1\r\nHost: api.github.com\r\nX-Token: ghp_RealSecretValue99\r\n\r\n";
+        assert!(misdirected_secret(real, "API.GitHub.com", &secrets).is_none());
+        let placeholder =
+            b"GET / HTTP/1.1\r\nHost: evil.example\r\nX-Token: redan_ph_test_1234\r\n\r\n";
+        assert!(misdirected_secret(placeholder, "evil.example", &secrets).is_none());
     }
 
     #[test]
