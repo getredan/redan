@@ -71,6 +71,7 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
         timeout: _,     // tuning
         interactive: _, // tuning
         env: _,         // guest-side env vars
+        files: _,       // only takes access away from the guest
         rootfs,
         audit_log,
         log_file,
@@ -486,6 +487,14 @@ mod tests {
         );
         let issues = analyze(&cfg, dir.path());
         assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn files_rules_need_no_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: Config =
+            toml::from_str("[files]\nhide = [\"src/\"]\nread_only = [\"*\"]").unwrap();
+        assert_eq!(analyze(&cfg, dir.path()), vec![]);
     }
 
     #[test]

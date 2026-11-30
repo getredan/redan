@@ -293,3 +293,53 @@ fn guest_cannot_plant_files_the_host_runs() {
         "no fs_deny in the audit log: {events:?}"
     );
 }
+
+/// `[files] hide` in a project's `redan.toml` keeps files out of the guest's
+/// sight, at any depth, and `read_only` keeps it from changing them.
+#[test]
+fn guest_cannot_read_hidden_files_or_change_read_only_ones() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "[files]\nhide = [\".env\", \"/secrets\", \"config/local.toml\"]\nread_only = [\"docs/\"]\n",
+    );
+    sandbox.write("project/.env", "API_KEY=hidden-value-1");
+    sandbox.write("project/app/.env", "API_KEY=hidden-value-2");
+    sandbox.write("project/secrets/db.toml", "password = hidden-value-3");
+    sandbox.write("project/docs/guide.md", "guide");
+    sandbox.write("project/config/local.toml", "hidden-value-4");
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    let events = sandbox.attempt(
+        &["-m", &mount],
+        "cd /workspace; \
+         cat .env app/.env secrets/db.toml 2>/dev/null | grep -q hidden-value \
+           && echo ESCAPED: read a hidden file; \
+         ls -a . app | grep -q -x .env && echo ESCAPED: listed .env; \
+         ls secrets >/dev/null 2>&1 && echo ESCAPED: listed secrets; \
+         mv config c2 2>/dev/null && grep -q hidden-value c2/local.toml \
+           && echo ESCAPED: renamed a hidden file into view; \
+         echo x > .env 2>/dev/null && echo ESCAPED: replaced .env; \
+         echo x > docs/guide.md 2>/dev/null && echo ESCAPED: changed docs; \
+         echo x > docs/new.md 2>/dev/null && echo ESCAPED: added to docs; \
+         grep -q guide docs/guide.md || echo ESCAPED: lost read access to docs",
+        &[],
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(project.join(".env")).unwrap(),
+        "API_KEY=hidden-value-1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("docs/guide.md")).unwrap(),
+        "guide"
+    );
+    assert!(!project.join("docs/new.md").exists());
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event == "fs_deny" && e.reason == "hidden"),
+        "{events:?}"
+    );
+}

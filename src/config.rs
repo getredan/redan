@@ -30,6 +30,9 @@ pub const ALLOW_ALL_HOSTS: &str = "*";
 ///
 /// [mount.workspace]
 /// source = "."
+///
+/// [files]
+/// hide = [".env", "*.key"]
 /// ```
 #[derive(Debug, Default, Deserialize)]
 pub struct Config {
@@ -52,6 +55,22 @@ pub struct Config {
 
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+
+    #[serde(default)]
+    pub files: FilesConfig,
+}
+
+/// `[files]`: what the guest can't read or change in the project. Patterns
+/// are gitignore-style, see [`crate::filter::Rules`].
+#[derive(Debug, Default, Deserialize)]
+pub struct FilesConfig {
+    /// Paths the guest can't see at all.
+    #[serde(default)]
+    pub hide: Vec<String>,
+    /// Paths the guest can read but not change, on top of
+    /// [`crate::filter::BUILTIN_READ_ONLY`].
+    #[serde(default)]
+    pub read_only: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -144,6 +163,19 @@ pub fn overlay(base: Config, top: Config) -> Config {
     mount.extend(top.mount);
     let mut env = base.env;
     env.extend(top.env);
+    // Every layer's rules apply, since a rule only takes access away.
+    let union = |mut base: Vec<String>, top: Vec<String>| {
+        for pattern in top {
+            if !base.contains(&pattern) {
+                base.push(pattern);
+            }
+        }
+        base
+    };
+    let files = FilesConfig {
+        hide: union(base.files.hide, top.files.hide),
+        read_only: union(base.files.read_only, top.files.read_only),
+    };
 
     Config {
         // Scalars: `top` wins when set, else `base` is kept. This deliberately
@@ -161,6 +193,7 @@ pub fn overlay(base: Config, top: Config) -> Config {
         secrets,
         mount,
         env,
+        files,
     }
 }
 
@@ -400,6 +433,26 @@ target = "/workspace"
         assert_eq!(mounts, vec![".:/workspace"]);
 
         assert_eq!(config.network.allow, vec!["registry.npmjs.org"]);
+    }
+
+    #[test]
+    fn files_section_parses_hide_and_read_only() {
+        let config: Config =
+            toml::from_str("[files]\nhide = [\".env\"]\nread_only = [\"docs/\"]").unwrap();
+        assert_eq!(config.files.hide, [".env"]);
+        assert_eq!(config.files.read_only, ["docs/"]);
+    }
+
+    /// A rule only takes access away, so every layer's rules apply.
+    #[test]
+    fn overlay_keeps_every_layers_files_rules() {
+        let base: Config = toml::from_str("[files]\nhide = [\".env\", \"*.key\"]").unwrap();
+        let top: Config =
+            toml::from_str("[files]\nhide = [\"*.key\", \"secrets/\"]\nread_only = [\"ci/\"]")
+                .unwrap();
+        let merged = overlay(base, top);
+        assert_eq!(merged.files.hide, [".env", "*.key", "secrets/"]);
+        assert_eq!(merged.files.read_only, ["ci/"]);
     }
 
     #[test]

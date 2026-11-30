@@ -790,6 +790,23 @@ fn launch(
             std::process::exit(1);
         }
     }
+    if let Some(pattern) = cfg
+        .files
+        .hide
+        .iter()
+        .chain(&cfg.files.read_only)
+        .find(|pattern| pattern.starts_with('!'))
+    {
+        eprintln!(
+            "error: [files] patterns can't start with `!`, since that would make a path redan \
+             keeps read-only writable: {pattern:?}"
+        );
+        std::process::exit(1);
+    }
+    if let Err(e) = redan::filter::Rules::new(&cfg.files.hide, &cfg.files.read_only) {
+        eprintln!("error: [files] has an {e}");
+        std::process::exit(1);
+    }
 
     let mut forwards = args.forwards;
     forwards.extend(cfg.network.forward.clone());
@@ -852,6 +869,8 @@ fn launch(
             session_name: args.name,
             run_as,
             stage_files: stage_files.to_vec(),
+            hide: cfg.files.hide.clone(),
+            read_only: cfg.files.read_only.clone(),
             browser: args.browser,
         });
     } else {
@@ -872,6 +891,8 @@ fn launch(
             session_id: None,
             run_as: run_as.as_deref(),
             stage_files,
+            hide: &cfg.files.hide,
+            read_only: &cfg.files.read_only,
             log_destination,
             browser: args.browser,
         });
@@ -1052,6 +1073,8 @@ struct DaemonConfig {
     session_name: Option<String>,
     run_as: Option<String>,
     stage_files: Vec<(std::path::PathBuf, String, String)>,
+    hide: Vec<String>,
+    read_only: Vec<String>,
     browser: bool,
 }
 
@@ -1208,6 +1231,8 @@ fn run_daemon(session_id: &str) {
         session_id: Some(session_id),
         run_as: cfg.run_as.as_deref(),
         stage_files: &cfg.stage_files,
+        hide: &cfg.hide,
+        read_only: &cfg.read_only,
         log_destination: cmd::exec::LogDestination::Stderr,
         browser: cfg.browser,
     });
