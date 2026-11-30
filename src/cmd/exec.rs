@@ -61,6 +61,8 @@ pub(crate) struct LaunchRequest {
     pub browser: bool,
     /// Relay SSH to allowed hosts.
     pub ssh: bool,
+    /// Refuse git pushes over HTTPS to every host.
+    pub deny_git_push: bool,
     /// An admin policy's ceiling: allowlist entries outside it are dropped,
     /// whatever added them.
     pub host_ceiling: Option<redan::policy::NetworkPolicy>,
@@ -514,6 +516,7 @@ pub(crate) fn run(
         forwards: &forwards,
         upstream,
         ssh: cfg.ssh,
+        deny_git_push: cfg.deny_git_push,
     });
 
     // Reap the VM child (kills it first if the proxy hit its timeout

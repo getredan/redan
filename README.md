@@ -361,7 +361,10 @@ hide = [".env", ".env.*", "*.key"]
 
 With a policy in place:
 
-- only the listed agents run
+- only the listed agents run, through `redan run`, and as their profiles
+  define them: no other image, command or user, and no secrets but the
+  agent's own credential, so a write-capable git token can't go in
+- a git push over HTTPS gets a 403 on every host
 - `[network] allow` is the ceiling for every session's allowlist. A host you
   type with `--allow-host` outside it is refused, and one from a
   `redan.toml`, an agent profile or a secret is dropped with a warning, so

@@ -21,7 +21,33 @@ use crate::proxy;
 /// All known agents, ordered by detection priority.
 /// `detect()` returns the first match; `detect_all()` returns every match
 /// (for a future interactive picker).
+#[cfg(not(feature = "test-support"))]
 static AGENTS: &[&AgentDef] = &[&CLAUDE_CODE, &PI];
+
+/// `test-support` builds add [`TEST_AGENT`].
+#[cfg(feature = "test-support")]
+static AGENTS: &[&AgentDef] = &[&CLAUDE_CODE, &PI, &TEST_AGENT];
+
+/// A shell on the `test` image, so the end-to-end tests can run agent
+/// sessions, which an admin policy requires, without an agent's image.
+/// `redan run test -- -c '<script>'` runs the script.
+#[cfg(feature = "test-support")]
+static TEST_AGENT: AgentDef = AgentDef {
+    slug: "test",
+    name: "Test agent",
+    image: "test",
+    command: "/bin/sh",
+    hosts: &[],
+    interactive: false,
+    timeout_secs: 120,
+    run_as: None,
+    guest_env: &[],
+    auth: &[AuthMethod::EnvSecret {
+        env_var: "REDAN_TEST_AGENT_TOKEN",
+        hosts: &["api.fake.test"],
+        guest_env: &[],
+    }],
+};
 
 static CLAUDE_CODE: AgentDef = AgentDef {
     slug: "claude",

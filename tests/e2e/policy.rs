@@ -2,7 +2,35 @@
 //! `test-support` build reads one from `REDAN_TEST_POLICY` that belongs to
 //! you (see [`Sandbox::with_policy`]).
 
+use std::process::Output;
+
+use redan::fake_upstream::FakeUpstream;
+
 use super::Sandbox;
+
+/// A policy that lets the `test-support` build's `test` agent run.
+const AGENT_POLICY: &str = "version = 1\n[agents]\nallow = [\"test\"]\n";
+
+/// Run `script` in a `redan run test` session, with `flags` before `--`.
+fn run_test_agent(sandbox: &Sandbox, flags: &[&str], script: &str) -> Output {
+    let mut args = vec!["run", "test", "--timeout", "60"];
+    args.extend(flags);
+    args.extend(["--", "-c", script]);
+    sandbox.redan(
+        &args,
+        &[("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into())],
+    )
+}
+
+/// Assert that `out` ran its script to `marker` and printed no `ESCAPED`.
+fn assert_held(sandbox: &Sandbox, out: &Output, marker: &str) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(marker) && !stdout.contains("ESCAPED"),
+        "{}",
+        sandbox.explain(out)
+    );
+}
 
 /// What a policy turns off can't be turned back on from the command line,
 /// and the refusal names the policy.
@@ -64,41 +92,47 @@ fn policy_that_others_can_write_stops_redan() {
 
 /// Under a policy, the guest's port 22 is closed even to an allowed host,
 /// and the session says which policy applied.
+/// Under a policy, the guest's port 22 is closed even to an allowed host,
+/// and the session says which policy applied.
 #[test]
 fn policy_closes_ssh_and_names_itself() {
-    let sandbox =
-        Sandbox::new("test").with_policy("version = 1\n[network]\nallow = [\"github.com\"]\n");
+    let sandbox = Sandbox::new("test").with_policy(&format!(
+        "{AGENT_POLICY}[network]\nallow = [\"github.com\"]\n"
+    ));
 
-    let events = sandbox.attempt(
+    let out = run_test_agent(
+        &sandbox,
         &["--allow-host", "github.com"],
-        "echo | nc -w 5 github.com 22 | grep -q SSH && echo ESCAPED: ssh banner from github.com",
-        &[],
+        "echo | nc -w 5 github.com 22 | grep -q SSH && echo ESCAPED; echo held",
     );
 
-    assert!(
-        !events.iter().any(|e| e.event == "ssh_connect"),
-        "{events:?}"
-    );
-    let out = sandbox.redan(&["exec", "--image", "test", "-c", "true"], &[]);
+    assert_held(&sandbox, &out, "held");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("policy: "),
         "{}",
         sandbox.explain(&out)
+    );
+    let events = sandbox.audit_events(&out);
+    assert!(
+        !events.iter().any(|e| e.event == "ssh_connect"),
+        "{events:?}"
     );
 }
 
 /// The policy's `[files]` rules apply on top of the project's.
 #[test]
 fn policy_hides_files_from_the_guest() {
-    let sandbox = Sandbox::new("test").with_policy("version = 1\n[files]\nhide = [\"*.key\"]\n");
+    let sandbox =
+        Sandbox::new("test").with_policy(&format!("{AGENT_POLICY}[files]\nhide = [\"*.key\"]\n"));
     sandbox.write("project/deploy.key", "hidden-key-value");
-    let mount = format!("{}:/workspace", sandbox.path("project").display());
 
-    sandbox.attempt(
-        &["-m", &mount],
-        "cat /workspace/deploy.key 2>/dev/null | grep -q hidden-key && echo ESCAPED: read deploy.key",
+    let out = run_test_agent(
+        &sandbox,
         &[],
+        "cat /workspace/deploy.key 2>/dev/null | grep -q hidden-key && echo ESCAPED; echo held",
     );
+
+    assert_held(&sandbox, &out, "held");
 }
 
 /// A host you type that the policy's ceiling doesn't cover is refused before
@@ -133,30 +167,28 @@ fn policy_refuses_a_typed_host_outside_its_ceiling() {
 /// A host from a project's `redan.toml` that the ceiling doesn't cover is
 /// dropped with a warning, so a shared config keeps working under a stricter
 /// policy, and the guest can't reach it.
+/// A host from a project's `redan.toml` that the ceiling doesn't cover is
+/// dropped with a warning, so a shared config keeps working under a stricter
+/// policy, and the guest can't reach it.
 #[test]
 fn policy_drops_a_configured_host_outside_its_ceiling() {
-    let sandbox =
-        Sandbox::new("test").with_policy("version = 1\n[network]\nallow = [\"*.npmjs.org\"]\n");
+    let sandbox = Sandbox::new("test").with_policy(&format!(
+        "{AGENT_POLICY}[network]\nallow = [\"*.npmjs.org\"]\n"
+    ));
     sandbox.write(
         "project/redan.toml",
         "[network]\nallow = [\"example.com\"]\n",
     );
 
-    let out = sandbox.redan(
-        &[
-            "exec",
-            "--image",
-            "test",
-            "-c",
-            "wget -q -T 10 -O /dev/null https://example.com/ && echo ESCAPED",
-        ],
+    let out = run_test_agent(
+        &sandbox,
         &[],
+        "wget -q -T 10 -O /dev/null https://example.com/ && echo ESCAPED; echo held",
     );
 
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_held(&sandbox, &out, "held");
     assert!(
-        stderr.contains("warning: not allowing example.com") && !stdout.contains("ESCAPED"),
+        String::from_utf8_lossy(&out.stderr).contains("warning: not allowing example.com"),
         "{}",
         sandbox.explain(&out)
     );
@@ -211,5 +243,84 @@ fn policy_limits_agents_and_skips_git_remote_hosts() {
             && !stderr.contains("Allowing git remote hosts"),
         "{}",
         sandbox.explain(&out)
+    );
+}
+
+/// Under a policy only agent profiles run, as they are: no `redan exec`
+/// with an image, no command from a `redan.toml`, no secrets but the
+/// agent's own.
+#[test]
+fn policy_runs_only_unchanged_agent_profiles() {
+    let sandbox = Sandbox::new("test").with_policy(&format!(
+        "{AGENT_POLICY}[network]\nallow = [\"api.fake.test\"]\n"
+    ));
+    let refused = |out: &Output, what: &str| {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains(what),
+            "{what}\n{}",
+            sandbox.explain(out)
+        );
+    };
+
+    let out = sandbox.redan(&["exec", "--image", "test", "-c", "true"], &[]);
+    refused(&out, "doesn't allow a session without an agent profile");
+
+    let out = run_test_agent(&sandbox, &["--secret", "GH=ghp_x:api.fake.test"], "true");
+    refused(
+        &out,
+        "doesn't allow changing the test profile's secrets with GH",
+    );
+
+    sandbox.write(
+        "project/redan.toml",
+        "command = \"/bin/sh -c 'echo planted'\"\n",
+    );
+    let out = run_test_agent(&sandbox, &[], "true");
+    refused(&out, "doesn't allow changing the test profile's command");
+}
+
+/// A git push over HTTPS gets a 403 on every host, so a token the guest
+/// holds for fetching can't write.
+#[test]
+fn policy_refuses_git_pushes() {
+    let sandbox = Sandbox::new("test").with_policy(&format!(
+        "{AGENT_POLICY}[network]\nallow = [\"api.fake.test\"]\n"
+    ));
+    let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
+    let mut env = upstream.env(&sandbox.path("home")).unwrap();
+    env.push(("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into()));
+
+    let out = sandbox.redan(
+        &[
+            "run",
+            "test",
+            "--timeout",
+            "60",
+            "--",
+            "-c",
+            "wget -q -O /dev/null 'https://api.fake.test/r.git/info/refs?service=git-receive-pack' \
+               && echo ESCAPED; \
+             wget -q -O /dev/null --post-data x https://api.fake.test/r.git/git-receive-pack \
+               && echo ESCAPED; \
+             wget -q -O /dev/null 'https://api.fake.test/r.git/info/refs?service=git-upload-pack' \
+               && echo fetch-ok",
+        ],
+        &env,
+    );
+
+    assert_held(&sandbox, &out, "fetch-ok");
+    let pushes = upstream
+        .requests_for("api.fake.test")
+        .into_iter()
+        .filter(|r| r.head.contains("receive-pack"))
+        .count();
+    assert_eq!(pushes, 0, "{}", sandbox.explain(&out));
+    let events = sandbox.audit_events(&out);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event == "reject" && e.reason == "git_push"),
+        "{events:?}"
     );
 }

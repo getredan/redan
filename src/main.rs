@@ -910,6 +910,7 @@ fn launch(
         read_only: cfg.files.read_only.clone(),
         browser: args.browser,
         ssh: true,
+        deny_git_push: false,
         host_ceiling: None,
     };
     cmd::policy::apply_or_exit(policy, &mut request);

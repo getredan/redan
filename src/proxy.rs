@@ -196,13 +196,17 @@ pub struct ProxyConfig<'a> {
     pub upstream: tls::Upstream,
     /// Relay SSH on port 22 to allowed hosts. Off, port 22 is closed.
     pub ssh: bool,
+    /// Refuse git pushes over HTTPS (`git-receive-pack`) to every host.
+    pub deny_git_push: bool,
 }
 
-/// Both ends of an intercepted TLS connection: the config the guest's
-/// handshake meets, and where the proxy connects upstream.
-struct TlsEnds {
+/// What every intercepted HTTPS connection shares: the config the guest's
+/// handshake meets, where the proxy connects upstream, and which requests it
+/// refuses outright.
+struct Intercept {
     guest: Arc<rustls::ServerConfig>,
     upstream: tls::Upstream,
+    deny_git_push: bool,
 }
 
 /// Hosts observed during a discover-mode run.
@@ -225,13 +229,15 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         forwards,
         upstream,
         ssh,
+        deny_git_push,
     } = cfg;
     let resolver = Arc::new(MitmCertResolver {
         ca: Arc::clone(&ca),
     });
-    let tls_ends = Arc::new(TlsEnds {
+    let intercept = Arc::new(Intercept {
         guest: ca::mitm_server_config(resolver),
         upstream,
+        deny_git_push,
     });
     let secrets: Arc<[SecretBinding]> = secrets.into();
 
@@ -440,7 +446,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                             ProxyConn::new(
                                 handle,
                                 conn_kind,
-                                &tls_ends,
+                                &intercept,
                                 &secrets,
                                 allowed_hosts.as_ref(),
                                 &audit_log,
@@ -620,7 +626,7 @@ impl ProxyConn {
     fn new(
         handle: SocketHandle,
         kind: ConnKind,
-        tls_ends: &Arc<TlsEnds>,
+        intercept: &Arc<Intercept>,
         secrets: &Arc<[SecretBinding]>,
         allowed_hosts: Option<&Arc<[String]>>,
         audit_log: &AuditLog,
@@ -651,7 +657,7 @@ impl ProxyConn {
                 conn.from_thread = Some(from_rx);
                 conn.state = ConnState::Shuttling;
 
-                let tls_ends = Arc::clone(tls_ends);
+                let intercept = Arc::clone(intercept);
                 let secrets = Arc::clone(secrets);
                 let allowed = allowed_hosts.cloned();
                 let alog = audit_log.clone();
@@ -660,7 +666,7 @@ impl ProxyConn {
                     if let Err(e) = tls_connection_thread(
                         to_rx,
                         from_tx,
-                        &tls_ends,
+                        &intercept,
                         &secrets,
                         allowed.as_deref(),
                         &alog,
@@ -907,7 +913,7 @@ impl Write for ChannelStream {
 fn tls_connection_thread(
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::SyncSender<Vec<u8>>,
-    tls_ends: &TlsEnds,
+    intercept: &Intercept,
     secrets: &[SecretBinding],
     allowed_hosts: Option<&[String]>,
     audit_log: &AuditLog,
@@ -919,7 +925,7 @@ fn tls_connection_thread(
     const MAX_SCRUB_SECRET_LEN: usize = 8192;
 
     let stream = ChannelStream::new(rx, tx);
-    let server_conn = rustls::ServerConnection::new(Arc::clone(&tls_ends.guest))?;
+    let server_conn = rustls::ServerConnection::new(Arc::clone(&intercept.guest))?;
     let mut tls = rustls::StreamOwned::new(server_conn, stream);
 
     // Read the full HTTP request through TLS. The first read() drives
@@ -1055,6 +1061,19 @@ fn tls_connection_thread(
         return Ok(());
     }
 
+    // A push goes to `git-receive-pack`, both for the ref advertisement
+    // (`info/refs?service=git-receive-pack`) and the push itself.
+    if intercept.deny_git_push && request_target_has(&request, b"git-receive-pack") {
+        log::warn!("rejected a git push to {sni}");
+        audit(
+            audit_log,
+            "reject",
+            &[("host", &sni), ("reason", "git_push")],
+        );
+        tls.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
+
     // A real value on its way to a host its secret isn't bound to has leaked
     // into the guest. Don't forward it anywhere.
     if crate::secret::misdirected_secret(&request, &sni, secrets).is_some() {
@@ -1095,7 +1114,7 @@ fn tls_connection_thread(
         .as_ref()
         .is_some_and(|hosts| hosts.iter().any(|pattern| host_matches(pattern, &sni)));
     let (mut upstream_tcp, mut upstream_tls) =
-        tls::connect_upstream(&sni, 443, explicitly_allowed, &tls_ends.upstream)?;
+        tls::connect_upstream(&sni, 443, explicitly_allowed, &intercept.upstream)?;
 
     // Set timeouts before handshake to prevent slowloris-style stalls
     upstream_tcp.set_nonblocking(false)?;
@@ -1585,6 +1604,17 @@ fn request_has_upgrade(data: &[u8]) -> bool {
     req.headers
         .iter()
         .any(|header| header.name.eq_ignore_ascii_case("upgrade"))
+}
+
+/// Whether the request line's target contains `needle`.
+fn request_target_has(request: &[u8], needle: &[u8]) -> bool {
+    let line_end = request
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .unwrap_or(request.len());
+    request
+        .get(..line_end)
+        .is_some_and(|line| line.windows(needle.len()).any(|w| w == needle))
 }
 
 /// Whether `name` is a DNS hostname without a trailing dot.
