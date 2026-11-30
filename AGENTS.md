@@ -54,6 +54,7 @@ Security-critical project. Tests are load-bearing.
 
 - Unit tests for pure logic: DNS, SNI, injection, scrubbing, certs, templates
 - Integration tests boot real VMs (KVM + test image via `redan image create test`)
+- VM tests that check what reaches a server use `redan::fake_upstream::FakeUpstream`, a local HTTPS server that records every request. Point an in-process proxy at it with `upstream()`, or the `redan` binary with `env()`
 - `tests/e2e.rs` runs the `redan` binary in a throwaway project and home. The tests that need the `claude-code` image are `#[ignore]`d, among them the Claude Code evals that use your token and the real API. Run them with `mise run e2e`
 - Vault tests require a running Vault (`mise run vault-up`)
 - Test names describe scenarios: `inject_skips_disallowed_host`

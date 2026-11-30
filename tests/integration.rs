@@ -6,6 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use redan::ca::MitmCa;
+use redan::fake_upstream::FakeUpstream;
 use redan::proxy;
 use redan::secret::SecretBinding;
 use redan::vm;
@@ -27,13 +28,15 @@ fn test_rootfs() -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Boot a VM, resolve DNS, make an HTTPS request through the MITM proxy,
-/// inject a secret placeholder, and verify the response is scrubbed.
+/// Boot a VM whose guest sends a placeholder to two hosts and reports back
+/// what it got. The real value only reaches the host the secret is bound to,
+/// and the guest never sees it.
 #[test]
 fn end_to_end_secret_injection() {
     redan::check_kvm().expect("KVM required: /dev/kvm not accessible");
     let _lock = VM_LOCK.lock().unwrap();
     let rootfs = test_rootfs();
+    let upstream = FakeUpstream::start(&["api.fake.test", "other.fake.test"]).unwrap();
 
     let ca = MitmCa::generate().expect("generate CA");
     vm::install_ca_cert(rootfs.as_ref(), ca.ca_cert_pem()).expect("install CA cert");
@@ -44,18 +47,18 @@ fn end_to_end_secret_injection() {
     let secrets = vec![SecretBinding::new_unchecked(
         placeholder.into(),
         real_value.into(),
-        vec!["httpbin.org".into()],
+        vec!["api.fake.test".into()],
     )];
 
     let net_setup = vm::net_setup_commands(&proxy::GATEWAY_IP.to_string(), proxy::GUEST_IP);
 
+    // The fake server answers with the request it got, so the guest's copy of
+    // the first answer shows what scrubbing left of the injected header.
     let command = format!(
         "{net_setup}; \
-         echo TEST_DNS; \
-         nslookup httpbin.org 2>&1 || true; \
-         echo TEST_HTTPS; \
-         wget -q -O - --header X-Auth-Token:$SECRET_TOKEN https://httpbin.org/get 2>&1; \
-         echo GUEST_DONE"
+         wget -q -O /tmp/answer --header X-Auth-Token:$SECRET_TOKEN https://api.fake.test/inject; \
+         wget -q -O /dev/null --header X-Auth-Token:$SECRET_TOKEN https://other.fake.test/unbound; \
+         wget -q -O /dev/null --post-file=/tmp/answer https://api.fake.test/report"
     );
 
     let config = vm::VmConfig {
@@ -81,19 +84,55 @@ fn end_to_end_secret_injection() {
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(45),
-        allowed_hosts: None,
+        allowed_hosts: Some(vec!["api.fake.test".into(), "other.fake.test".into()]),
         audit_log_path: None,
         discover: false,
         forwards: &[],
+        upstream: upstream.upstream().unwrap(),
     });
+
+    let api = upstream.requests_for("api.fake.test");
+    let [inject, report] = api.as_slice() else {
+        panic!("expected two requests to api.fake.test, got {api:#?}");
+    };
+    assert!(inject.head.starts_with("GET /inject "), "{inject:#?}");
+    assert!(
+        inject.head.contains(&format!("X-Auth-Token: {real_value}")),
+        "the bound host gets the real value: {inject:#?}"
+    );
+
+    let other = upstream.requests_for("other.fake.test");
+    let [unbound] = other.as_slice() else {
+        panic!("expected one request to other.fake.test, got {other:#?}");
+    };
+    assert!(
+        unbound
+            .head
+            .contains(&format!("X-Auth-Token: {placeholder}")),
+        "a host the secret isn't bound to gets the placeholder: {unbound:#?}"
+    );
+
+    let seen = String::from_utf8_lossy(&report.body);
+    assert!(
+        seen.contains(placeholder),
+        "the guest sees its placeholder in the echo: {seen}"
+    );
+    assert!(
+        !seen.contains(real_value),
+        "scrubbing keeps the real value from the guest: {seen}"
+    );
 }
 
-/// Boot a VM and verify DNS resolution works (all names -> gateway).
+/// Every name the guest looks up resolves to the gateway, and the proxy
+/// logs the lookup.
 #[test]
 fn synthetic_dns_resolution() {
     redan::check_kvm().expect("KVM required: /dev/kvm not accessible");
     let _lock = VM_LOCK.lock().unwrap();
     let rootfs = test_rootfs();
+    let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("audit.jsonl");
 
     let ca = MitmCa::generate().expect("generate CA");
     vm::install_ca_cert(rootfs.as_ref(), ca.ca_cert_pem()).expect("install CA cert");
@@ -102,9 +141,8 @@ fn synthetic_dns_resolution() {
 
     let command = format!(
         "{net_setup}; \
-         nslookup httpbin.org 2>&1; \
-         nslookup api.github.com 2>&1; \
-         echo GUEST_DONE"
+         nslookup any-name.example 2>&1; \
+         wget -q -O /dev/null https://api.fake.test/resolved"
     );
 
     let config = vm::VmConfig {
@@ -115,6 +153,7 @@ fn synthetic_dns_resolution() {
         env: vec![
             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
             "TERM=xterm".into(),
+            "SSL_CERT_FILE=/etc/ssl/certs/redan-ca.pem".into(),
         ],
         virtiofs_mounts: vec![],
         interactive: false,
@@ -128,9 +167,23 @@ fn synthetic_dns_resolution() {
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &[],
         timeout: Duration::from_secs(20),
-        allowed_hosts: None,
-        audit_log_path: None,
+        allowed_hosts: Some(vec!["api.fake.test".into()]),
+        audit_log_path: audit_path.to_str(),
         discover: false,
         forwards: &[],
+        upstream: upstream.upstream().unwrap(),
     });
+
+    let audit = std::fs::read_to_string(&audit_path).unwrap();
+    let looked_up: Vec<String> = audit
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["event"] == "dns")
+        .map(|event| event["hostname"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        looked_up.iter().any(|name| name == "any-name.example"),
+        "{audit}"
+    );
+    assert_eq!(upstream.requests_for("api.fake.test").len(), 1, "{audit}");
 }
