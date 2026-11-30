@@ -224,10 +224,11 @@ address.
 
 When redan stages an agent's credential files (Claude's `.credentials.json`,
 Pi's `auth.json`) into the guest, those are real secrets written to the guest
-filesystem as plaintext. They live in the session's overlay, readable only by
-the agent's user, and in the per-session share until the session ends. This is the one exception to "secrets never touch
-the guest": a deliberate fallback for agents that need their own credential
-files. The network-injected path (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
+filesystem as plaintext. They land in the agent's home, which is a host
+directory per project under `~/.local/state/redan/homes/` (the directory mode
+0700, the file 0600), and in the per-session share until the session ends. This is the one exception to
+"secrets never touch the guest": a deliberate fallback for agents that need
+their own credential files. The network-injected path (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
 keeps the secret host-side and is preferred.
 
 #### Literal secrets on disk in detached mode

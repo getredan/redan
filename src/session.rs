@@ -63,6 +63,21 @@ pub fn sessions_dir() -> PathBuf {
         .join("redan/sessions")
 }
 
+/// Host directory that holds the agent user's home for `rootfs` in `project`.
+///
+/// Sessions of the same image in the same project share it, so agent state
+/// like Claude's onboarding lasts from one session to the next, and none of
+/// it carries over to another project or image.
+#[must_use]
+pub fn agent_home_dir(rootfs: &Path, project: &Path) -> PathBuf {
+    let key = format!("{}\0{}", rootfs.display(), project.display());
+    let digest = crate::trust::fingerprint(key.as_bytes());
+    let hex = digest.trim_start_matches("sha256:");
+    sessions_dir()
+        .with_file_name("homes")
+        .join(hex.get(..16).unwrap_or(hex))
+}
+
 /// Validate session ID format (hex characters only, max 32).
 #[must_use]
 pub fn valid_session_id(id: &str) -> bool {
@@ -283,6 +298,21 @@ mod tests {
         assert!(!valid_session_id("abcd/1234"));
         assert!(!valid_session_id("abc xyz"));
         assert!(!valid_session_id("a".repeat(33).as_str()));
+    }
+
+    #[test]
+    fn agent_home_dir_is_one_per_image_and_project() {
+        let image = Path::new("/images/claude-code");
+        let project = Path::new("/src/project");
+        let home = agent_home_dir(image, project);
+
+        assert_eq!(home, agent_home_dir(image, project));
+        assert_ne!(home, agent_home_dir(image, Path::new("/src/other")));
+        assert_ne!(home, agent_home_dir(Path::new("/images/pi"), project));
+        assert_eq!(
+            home.parent(),
+            Some(sessions_dir().with_file_name("homes").as_path())
+        );
     }
 
     #[test]

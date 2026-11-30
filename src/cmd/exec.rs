@@ -245,6 +245,35 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         }
     }
 
+    // The agent user's home lasts per project and image, see
+    // `session::agent_home_dir`.
+    let home = cfg.run_as.map(|user| {
+        let project = cwd.as_deref().unwrap_or_else(|| Path::new("/"));
+        // Another spelling of the same rootfs gets the same home.
+        let rootfs = std::fs::canonicalize(cfg.rootfs).unwrap_or_else(|_| cfg.rootfs.into());
+        (
+            format!("/home/{user}"),
+            session::agent_home_dir(&rootfs, project),
+        )
+    });
+    if let Some((_, host_home)) = &home {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        if let Err(e) = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(host_home)
+        {
+            eprintln!("error: cannot create {}: {e}", host_home.display());
+            std::process::exit(1);
+        }
+        virtiofs_mounts.push((
+            vm::HOME_SHARE_TAG.into(),
+            host_home.to_string_lossy().into_owned(),
+            false,
+        ));
+    }
+
     // Everything the guest gets from this session goes through a share of
     // its own, so nothing is written into the image.
     let share = session::session_dir(&session_id).join("guest");
@@ -252,7 +281,10 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         ca_pem: ca.ca_cert_pem(),
         policy: &templates::guest_policy(allowed_hosts.as_ref()),
         stage_files: cfg.stage_files,
-        boot_script: &vm::overlay_boot_script(&guest_mounts),
+        boot_script: &vm::overlay_boot_script(
+            &guest_mounts,
+            home.as_ref().map(|(guest_home, _)| guest_home.as_str()),
+        ),
         session_script: &session_script.join("\n"),
     };
     if let Err(e) = share_files.write(&share) {

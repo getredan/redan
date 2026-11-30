@@ -96,6 +96,13 @@ injects it like any other secret. It can also stage your `~/.claude`
 credentials into the VM, though on Linux those rotate and go stale, so the
 token is the reliable choice for unattended runs.
 
+The agent's home in the guest lasts from one session to the next in the
+same project, so onboarding and `claude --continue` work as on your
+machine. Each project and image gets its own directory under
+`~/.local/state/redan/homes/`, which starts as a copy of the image's home.
+Delete it to start over. Whatever the session changes in the guest outside
+that home and your mounts is gone when it ends.
+
 `redan run` is the opinionated path: it knows each agent's image,
 command, auth, and network policy. For full manual control over the
 image and command, use `redan exec` (below).

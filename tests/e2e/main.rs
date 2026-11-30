@@ -126,8 +126,14 @@ impl Sandbox {
     /// Run `redan` with no terminal attached, adding `env` to its
     /// environment.
     fn redan(&self, args: &[&str], env: &[(&str, OsString)]) -> Output {
+        self.redan_in("project", args, env)
+    }
+
+    /// Run `redan` like [`Self::redan`], from `dir` in the sandbox.
+    fn redan_in(&self, dir: &str, args: &[&str], env: &[(&str, OsString)]) -> Output {
         let mut command = self.command(env!("CARGO_BIN_EXE_redan"));
         command
+            .current_dir(self.path(dir))
             .args(args)
             .envs(env.iter().map(|(var, value)| (var, value)))
             .stdin(Stdio::null());
@@ -585,6 +591,48 @@ fn claude_guest_env_has_placeholders_instead_of_your_credentials() {
         stdout.contains("CLAUDE_CODE_OAUTH_TOKEN=redan_ph_"),
         "{}",
         sandbox.explain(&out)
+    );
+}
+
+/// The agent's home lasts from one session to the next in the same project,
+/// starting as a copy of the image's, and a session in another project
+/// doesn't see it.
+#[test]
+#[ignore = "needs the claude-code image: mise run e2e"]
+fn agent_home_lasts_per_project() {
+    let sandbox = Sandbox::new("claude-code");
+    sandbox.write(
+        "project/redan.toml",
+        r#"command = "echo kept > ~/redan-kept; ls -a ~""#,
+    );
+    let (first, _) = run_claude(&sandbox, &fake_claude_credentials(), &[]);
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains(".bashrc"),
+        "{}",
+        sandbox.explain(&first)
+    );
+
+    sandbox.write("project/redan.toml", r#"command = "cat ~/redan-kept""#);
+    let (second, _) = run_claude(&sandbox, &fake_claude_credentials(), &[]);
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("kept"),
+        "{}",
+        sandbox.explain(&second)
+    );
+
+    sandbox.write(
+        "project/other/redan.toml",
+        r#"command = "test -e ~/redan-kept && echo leaked || echo fresh""#,
+    );
+    let other = sandbox.redan_in(
+        "project/other",
+        &["run", "claude", "--timeout", "180"],
+        &fake_claude_credentials(),
+    );
+    assert!(
+        String::from_utf8_lossy(&other.stdout).contains("fresh"),
+        "{}",
+        sandbox.explain(&other)
     );
 }
 
