@@ -69,6 +69,10 @@ pub const SESSION_SHARE_TAG: &str = "redan-session";
 /// Where the guest mounts the per-session share.
 pub const SESSION_SHARE: &str = "/run/redan/session";
 
+/// virtio-fs tag of the agent user's home, a host directory per project (see
+/// [`crate::session::agent_home_dir`]).
+pub const HOME_SHARE_TAG: &str = "redan-home";
+
 /// The command libkrun runs: mount the per-session share and run its `boot.sh`.
 ///
 /// libkrun hands it to the guest on the kernel command line, which only
@@ -89,10 +93,11 @@ pub fn bootstrap_command() -> String {
 /// below and a tmpfs above, so the session can write anywhere and none of it
 /// reaches the image or the next session. Then it mounts `mounts`
 /// (`(tag, guest_path, read_only)`) into that root and runs the share's
-/// `session.sh` in it. Guest paths must already be validated as plain
-/// absolute paths.
+/// `session.sh` in it. With `home`, the [`HOME_SHARE_TAG`] share goes there,
+/// and starts out as a copy of that directory in the image. Guest paths must
+/// already be validated as plain absolute paths.
 #[must_use]
-pub fn overlay_boot_script(mounts: &[(String, String, bool)]) -> String {
+pub fn overlay_boot_script(mounts: &[(String, String, bool)], home: Option<&str>) -> String {
     let mut lines = vec![
         "set -e".to_string(),
         "R=/run/redan/root".to_string(),
@@ -106,6 +111,14 @@ pub fn overlay_boot_script(mounts: &[(String, String, bool)]) -> String {
         format!("mkdir -p $R{SESSION_SHARE}"),
         format!("mount -o bind {SESSION_SHARE} $R{SESSION_SHARE}"),
     ];
+    if let Some(home) = home {
+        lines.push(format!("mkdir -p $R{home}"));
+        lines.push(format!("mount -t virtiofs {HOME_SHARE_TAG} $R{home}"));
+        // Outside the chroot, `/` is still the image itself.
+        lines.push(format!(
+            "[ -n \"$(ls -A $R{home})\" ] || cp -R {home}/. $R{home}/ 2>/dev/null || true"
+        ));
+    }
     for (tag, guest_path, read_only) in mounts {
         let opts = if *read_only { " -o ro" } else { "" };
         lines.push(format!("mkdir -p $R{guest_path}"));
@@ -611,10 +624,13 @@ mod tests {
 
     #[test]
     fn overlay_boot_script_mounts_shares_inside_the_overlay() {
-        let script = overlay_boot_script(&[
-            ("fs0".into(), "/workspace".into(), false),
-            ("fs1".into(), "/data".into(), true),
-        ]);
+        let script = overlay_boot_script(
+            &[
+                ("fs0".into(), "/workspace".into(), false),
+                ("fs1".into(), "/data".into(), true),
+            ],
+            None,
+        );
         let lines: Vec<&str> = script.lines().collect();
         let overlay = lines
             .iter()
@@ -632,6 +648,20 @@ mod tests {
         assert_eq!(
             lines.last(),
             Some(&"exec chroot $R /bin/sh /run/redan/session/session.sh")
+        );
+    }
+
+    #[test]
+    fn overlay_boot_script_seeds_the_home_from_the_image() {
+        let script = overlay_boot_script(&[], Some("/home/dev"));
+
+        assert!(
+            script.contains("mount -t virtiofs redan-home $R/home/dev\n"),
+            "{script}"
+        );
+        assert!(
+            script.contains("|| cp -R /home/dev/. $R/home/dev/"),
+            "{script}"
         );
     }
 
