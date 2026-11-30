@@ -93,9 +93,11 @@ pub fn bootstrap_command() -> String {
 /// below and a tmpfs above, so the session can write anywhere and none of it
 /// reaches the image or the next session. Then it mounts `mounts`
 /// (`(tag, guest_path, read_only)`) into that root and runs the share's
-/// `session.sh` in it. With `home`, the [`HOME_SHARE_TAG`] share goes there,
-/// and starts out as a copy of that directory in the image. Guest paths must
-/// already be validated as plain absolute paths.
+/// `session.sh` in it. With `home`, the [`HOME_SHARE_TAG`] share goes there.
+/// The first boot copies that directory from the image into it, and a
+/// `.redan-seeded` file records that the copy finished, so a failed copy
+/// stops the boot and is retried next time without overwriting anything.
+/// Guest paths must already be validated as plain absolute paths.
 #[must_use]
 pub fn overlay_boot_script(mounts: &[(String, String, bool)], home: Option<&str>) -> String {
     let mut lines = vec![
@@ -116,7 +118,9 @@ pub fn overlay_boot_script(mounts: &[(String, String, bool)], home: Option<&str>
         lines.push(format!("mount -t virtiofs {HOME_SHARE_TAG} $R{home}"));
         // Outside the chroot, `/` is still the image itself.
         lines.push(format!(
-            "[ -n \"$(ls -A $R{home})\" ] || cp -R {home}/. $R{home}/ 2>/dev/null || true"
+            "if [ ! -e $R{home}/.redan-seeded ]; then \
+             if [ -d {home} ]; then cp -Rn {home}/. $R{home}/; fi; \
+             touch $R{home}/.redan-seeded; fi"
         ));
     }
     for (tag, guest_path, read_only) in mounts {
@@ -660,7 +664,7 @@ mod tests {
             "{script}"
         );
         assert!(
-            script.contains("|| cp -R /home/dev/. $R/home/dev/"),
+            script.contains("cp -Rn /home/dev/. $R/home/dev/"),
             "{script}"
         );
     }

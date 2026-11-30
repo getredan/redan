@@ -249,9 +249,11 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     // `session::agent_home_dir`.
     let home = cfg.run_as.map(|user| {
         let project = cwd.as_deref().unwrap_or_else(|| Path::new("/"));
+        // Another spelling of the same rootfs gets the same home.
+        let rootfs = std::fs::canonicalize(cfg.rootfs).unwrap_or_else(|_| cfg.rootfs.into());
         (
             format!("/home/{user}"),
-            session::agent_home_dir(Path::new(cfg.rootfs), project),
+            session::agent_home_dir(&rootfs, project),
         )
     });
     if let Some((_, host_home)) = &home {
