@@ -58,7 +58,8 @@ fn end_to_end_secret_injection() {
         "{net_setup}; \
          wget -q -O /tmp/answer --header X-Auth-Token:$SECRET_TOKEN https://api.fake.test/inject; \
          wget -q -O /dev/null --header X-Auth-Token:$SECRET_TOKEN https://other.fake.test/unbound; \
-         wget -q -O /dev/null --post-file=/tmp/answer https://api.fake.test/report"
+         wget -q -O /dev/null --post-file=/tmp/answer https://api.fake.test/report; \
+         rm -f /tmp/answer"
     );
 
     let config = vm::VmConfig {
