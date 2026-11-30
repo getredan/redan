@@ -45,6 +45,11 @@ pub(crate) struct ExecConfig<'a> {
     /// `(host_path, guest_dir, filename)`, owned by `run_as` when it's set.
     /// Used for credentials the agent reads from a file.
     pub stage_files: &'a [(PathBuf, String, String)],
+    /// `[files] hide`: paths in the project the guest can't see.
+    pub hide: &'a [String],
+    /// `[files] read_only`: paths the guest can't change, on top of
+    /// `filter::BUILTIN_READ_ONLY`.
+    pub read_only: &'a [String],
     /// Session file whenever stdin is a TTY, to avoid interleaving with guest output.
     pub log_destination: LogDestination,
     /// Launch headless Chrome with CDP and an allowlist proxy.
@@ -190,7 +195,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(&session_id, &tag, &host_path, audit_log_path);
+        let filter = start_filter(&session_id, &tag, &host_path, cfg, audit_log_path);
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -198,6 +203,11 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         ));
         filters.push(filter);
         guest_mounts.push((tag, guest_path, read_only));
+    }
+    if !filters.is_empty() && !cfg.hide.is_empty() {
+        // A test that imports a hidden module fails in the guest with an
+        // error that doesn't mention redan, so say what's hidden up front.
+        eprintln!("hiding from the guest: {}", cfg.hide.join(", "));
     }
 
     // Validate run_as username before interpolating into shell commands
@@ -715,12 +725,14 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
 }
 
 /// Start the project filter for the mount `tag` of `host_path`, with the
-/// built-in read-only list. Exits the process if it can't, since the session
-/// must not see the directory unfiltered.
+/// built-in read-only list and the session's `[files]` rules. Exits the
+/// process if it can't, since the session must not see the directory
+/// unfiltered.
 fn start_filter(
     session_id: &str,
     tag: &str,
     host_path: &str,
+    cfg: &ExecConfig<'_>,
     audit_log_path: Option<&str>,
 ) -> FilterProcess {
     let mountpoint = session::session_dir(session_id).join("fuse").join(tag);
@@ -731,8 +743,18 @@ fn start_filter(
     let config = FilterConfig {
         source: host_path.into(),
         mountpoint,
-        hide: Vec::new(),
-        read_only: redan::filter::builtin_read_only(),
+        hide: cfg.hide.to_vec(),
+        // `launch` refuses `!` in config patterns, since one would make a
+        // built-in read-only path writable. Only the built-in list has them.
+        read_only: redan::filter::builtin_read_only()
+            .into_iter()
+            .chain(
+                cfg.read_only
+                    .iter()
+                    .filter(|p| !p.starts_with('!'))
+                    .cloned(),
+            )
+            .collect(),
         audit_log: audit_log_path.map(PathBuf::from),
     };
     FilterProcess::start(&config).unwrap_or_else(|e| {

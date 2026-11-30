@@ -322,6 +322,26 @@ fn guest_command_can_be_long_and_hold_any_text() {
     );
 }
 
+/// A `!` pattern in `[files]` would make a path redan keeps read-only, like
+/// the git hooks, writable again, so a repo can't ship one.
+#[test]
+fn files_pattern_with_a_bang_is_refused() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "image = \"test\"\n[files]\nread_only = [\"!.git/hooks\"]\n",
+    );
+
+    let out = sandbox.redan(&["exec", "-c", "true"], &[]);
+
+    assert!(!out.status.success(), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("[files] patterns can't start with `!`"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// Neither a repo's `.claude/settings.local.json` nor your own
 /// `~/.claude/settings.json` can turn off the allowlist with `"*"` in
 /// `allowedDomains`. redan skips each `"*"` with a warning, and the guest's
