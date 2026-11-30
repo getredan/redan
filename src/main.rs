@@ -1061,9 +1061,8 @@ fn stage_file(
     let target_dir = root.create_dir_all(guest_dir)?;
     let mut target_file = root.create(&guest_dir.join(filename))?;
     std::io::copy(&mut source, &mut target_file)?;
-    let _ = target_dir.set_permissions(std::fs::Permissions::from_mode(0o777));
-    let _ = target_file.set_permissions(std::fs::Permissions::from_mode(0o666));
-    Ok(())
+    target_dir.set_permissions(std::fs::Permissions::from_mode(0o777))?;
+    target_file.set_permissions(std::fs::Permissions::from_mode(0o666))
 }
 
 /// Single-quote a shell argument so it survives `/bin/sh -c`.

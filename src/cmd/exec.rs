@@ -260,8 +260,12 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         }
     }
 
-    // Write /etc/redan/policy in the guest rootfs
-    write_guest_policy(Path::new(cfg.rootfs), allowed_hosts.as_ref());
+    // Write /etc/redan/policy in the guest rootfs. Booting with a stale one
+    // would show the guest an allowlist the proxy doesn't enforce.
+    if let Err(e) = write_guest_policy(Path::new(cfg.rootfs), allowed_hosts.as_ref()) {
+        eprintln!("error: cannot write /etc/redan/policy into the rootfs: {e}");
+        std::process::exit(1);
+    }
 
     // Add secret placeholders as env vars
     for (name, placeholder) in &secret_env {
@@ -642,13 +646,12 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
     }
 }
 
-fn write_guest_policy(rootfs: &Path, allowed_hosts: Option<&Vec<String>>) {
+fn write_guest_policy(rootfs: &Path, allowed_hosts: Option<&Vec<String>>) -> std::io::Result<()> {
     let policy = templates::guest_policy(allowed_hosts);
-    let _ = Rootfs::open(rootfs).and_then(|root| {
-        root.create_dir_all(Path::new("etc/redan"))?;
-        root.create(Path::new("etc/redan/policy"))?
-            .write_all(policy.as_bytes())
-    });
+    let root = Rootfs::open(rootfs)?;
+    root.create_dir_all(Path::new("etc/redan"))?;
+    root.create(Path::new("etc/redan/policy"))?
+        .write_all(policy.as_bytes())
 }
 
 #[cfg(test)]
@@ -666,9 +669,25 @@ mod tests {
         std::fs::create_dir_all(rootfs.path().join("etc/redan")).unwrap();
         std::os::unix::fs::symlink(&victim, rootfs.path().join("etc/redan/policy")).unwrap();
 
-        write_guest_policy(rootfs.path(), None);
+        let _ = write_guest_policy(rootfs.path(), None);
 
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "yours");
+    }
+
+    /// A policy file with another hard link is refused, and the session must
+    /// not boot with the old policy still in place.
+    #[test]
+    fn guest_policy_reports_a_refused_write() {
+        let rootfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(rootfs.path().join("etc/redan")).unwrap();
+        std::fs::write(rootfs.path().join("old-policy"), "old").unwrap();
+        std::fs::hard_link(
+            rootfs.path().join("old-policy"),
+            rootfs.path().join("etc/redan/policy"),
+        )
+        .unwrap();
+
+        assert!(write_guest_policy(rootfs.path(), None).is_err());
     }
 
     #[test]

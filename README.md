@@ -403,7 +403,8 @@ threat model and side-channel analysis.
 
 ## Platform
 
-Linux only. Requires KVM (`/dev/kvm`). x86_64 and aarch64.
+Linux only, kernel 5.6 or later for `openat2`. Requires KVM (`/dev/kvm`).
+x86_64 and aarch64.
 
 libkrun supports macOS via Hypervisor.framework but this is untested.
 No Windows support (WSL2 with KVM passthrough may work, untested).
