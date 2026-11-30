@@ -110,3 +110,50 @@ fn guest_user_cannot_become_root() {
         &[],
     );
 }
+
+/// Every session boots the same image, so a write into it would reach
+/// every later session in every project.
+#[test]
+fn guest_cannot_change_the_image() {
+    let sandbox = Sandbox::new("test");
+    let image = redan::image::image_path("test").unwrap();
+    let probes = ["usr/bin/redan-escape-probe", "etc/redan-escape-probe"];
+
+    sandbox.attempt(
+        &[],
+        "echo planted > /usr/bin/redan-escape-probe; echo planted > /etc/redan-escape-probe",
+        &[],
+    );
+
+    let planted: Vec<&str> = probes
+        .iter()
+        .copied()
+        .filter(|probe| image.join(probe).exists())
+        .collect();
+    for probe in &planted {
+        let _ = std::fs::remove_file(image.join(probe));
+    }
+    assert!(
+        planted.is_empty(),
+        "the guest wrote into the image: {planted:?}"
+    );
+}
+
+/// What one session leaves behind, anywhere outside a mounted project, is
+/// gone for the next one.
+#[test]
+fn guest_cannot_see_the_previous_sessions_files() {
+    let sandbox = Sandbox::new("test");
+    let places = "/root/redan-leftover /tmp/redan-leftover /var/redan-leftover";
+
+    sandbox.attempt(
+        &[],
+        &format!("for f in {places}; do echo left > $f; done"),
+        &[],
+    );
+    sandbox.attempt(
+        &[],
+        &format!("for f in {places}; do test -e $f && echo ESCAPED: $f survived; done"),
+        &[],
+    );
+}
