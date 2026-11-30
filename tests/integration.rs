@@ -75,6 +75,7 @@ fn end_to_end_secret_injection() {
         ],
         virtiofs_mounts: vec![],
         interactive: false,
+        read_only_root: false,
     };
 
     let vm_handle = vm::Vm::boot(&config).expect("boot VM");
@@ -158,6 +159,7 @@ fn synthetic_dns_resolution() {
         ],
         virtiofs_mounts: vec![],
         interactive: false,
+        read_only_root: false,
     };
 
     let vm_handle = vm::Vm::boot(&config).expect("boot VM");

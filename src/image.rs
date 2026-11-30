@@ -254,6 +254,8 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
         ],
         virtiofs_mounts: vec![],
         interactive: false,
+        // The build installs into the image.
+        read_only_root: false,
     };
 
     let vm_handle = vm::Vm::boot(&config)?;

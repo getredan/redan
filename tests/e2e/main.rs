@@ -294,6 +294,28 @@ fn secret_reaches_only_the_host_it_is_bound_to() {
     );
 }
 
+/// The command goes to the guest through the per-session share, so it can
+/// be longer than the kernel command line allows and hold any text, like a
+/// prompt in another language.
+#[test]
+fn guest_command_can_be_long_and_hold_any_text() {
+    let sandbox = Sandbox::new("test");
+    let long = "x".repeat(4000);
+    let command = format!("echo café ✓ ; echo {long} | wc -c");
+
+    let out = sandbox.redan(
+        &["exec", "--image", "test", "--timeout", "60", "-c", &command],
+        &[],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("café ✓") && stdout.contains("4001"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// Neither a repo's `.claude/settings.local.json` nor your own
 /// `~/.claude/settings.json` can turn off the allowlist with `"*"` in
 /// `allowedDomains`. redan skips each `"*"` with a warning, and the guest's

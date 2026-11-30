@@ -1,12 +1,10 @@
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use redan::ca::MitmCa;
 use redan::config::ALLOW_ALL_HOSTS;
 use redan::proxy;
-use redan::rootfs::Rootfs;
 use redan::secret::SecretBinding;
 use redan::session;
 use redan::templates;
@@ -40,9 +38,10 @@ pub(crate) struct ExecConfig<'a> {
     pub session_id: Option<&'a str>,
     /// Run the user command as this OS user (via `runuser`).
     pub run_as: Option<&'a str>,
-    /// Guest directory to chown to `run_as` user before the user command runs.
-    /// Used for staged credentials that the agent needs to write back to.
-    pub chown_dir: Option<&'a str>,
+    /// Host files to copy into the guest before the user command runs, as
+    /// `(host_path, guest_dir, filename)`, owned by `run_as` when it's set.
+    /// Used for credentials the agent reads from a file.
+    pub stage_files: &'a [(PathBuf, String, String)],
     /// Session file whenever stdin is a TTY, to avoid interleaving with guest output.
     pub log_destination: LogDestination,
     /// Launch headless Chrome with CDP and an allowlist proxy.
@@ -107,13 +106,6 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     });
     log::info!("MITM CA generated");
 
-    // Install CA cert in guest rootfs
-    if let Err(e) = vm::install_ca_cert(Path::new(cfg.rootfs), ca.ca_cert_pem()) {
-        eprintln!("failed to install CA cert in rootfs: {e}");
-        std::process::exit(1);
-    }
-    log::info!("CA cert installed in guest trust store");
-
     // Parse secrets: generate placeholders, collect bindings
     let mut secrets: Vec<SecretBinding> = Vec::new();
     let mut secret_env: Vec<(String, String)> = Vec::new();
@@ -168,7 +160,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
 
     // Parse mounts
     let mut virtiofs_mounts: Vec<(String, String, bool)> = Vec::new();
-    let mut mount_commands: Vec<String> = Vec::new();
+    let mut guest_mounts: Vec<(String, String, bool)> = Vec::new();
     // The mount of the host's current directory becomes the guest working
     // directory, so the agent starts in the project (sees its git repo,
     // relative paths) instead of in `/`.
@@ -193,15 +185,8 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-
-        // The guest may have replaced a parent of guest_path with a link,
-        // and `Rootfs` keeps the mount point inside the rootfs anyway.
-        let _ = Rootfs::open(Path::new(cfg.rootfs))
-            .and_then(|root| root.create_dir_all(Path::new(&guest_path)));
-
         virtiofs_mounts.push((tag.clone(), host_path, read_only));
-        let mount_opts = if read_only { " -o ro" } else { "" };
-        mount_commands.push(format!("mount -t virtiofs{mount_opts} {tag} {guest_path}"));
+        guest_mounts.push((tag, guest_path, read_only));
     }
 
     // Validate run_as username before interpolating into shell commands
@@ -212,33 +197,30 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         std::process::exit(1);
     }
 
-    // Build guest command: network setup + CA trust + mounts + user command
-    let net_setup = vm::net_setup_commands(&proxy::GATEWAY_IP.to_string(), proxy::GUEST_IP);
-    let ca_update = vm::ca_update_commands();
-    let mount_setup = mount_commands.join("; ");
-    let ensure_user = cfg.run_as.map(ensure_user_command);
-    // `cd` runs in the boot shell after the virtio-fs mount, so the cwd
-    // resolves to the mounted directory (not the empty pre-mount inode);
-    // `runuser` then inherits it. Keeps the no-extra-`sh -c` TTY passthrough.
-    let user_command = with_workdir(wrap_run_as(cfg.command, cfg.run_as), workdir.as_deref());
-
-    let mut parts = vec![net_setup, ca_update.to_string()];
-    if !mount_setup.is_empty() {
-        parts.push(mount_setup);
+    // The session script runs in the guest's overlay root, after the boot
+    // script mounted the shares: network setup, the session's files from the
+    // share, the user and the user command.
+    let mut session_script = vec![
+        vm::net_setup_commands(&proxy::GATEWAY_IP.to_string(), proxy::GUEST_IP),
+        format!(
+            "mkdir -p /etc/redan && cp {share}/policy /etc/redan/policy",
+            share = vm::SESSION_SHARE
+        ),
+        vm::ca_install_commands(&format!("{}/ca.pem", vm::SESSION_SHARE)),
+    ];
+    if let Some(user) = cfg.run_as {
+        session_script.push(ensure_user_command(user));
     }
-    if let Some(cmd) = ensure_user {
-        parts.push(cmd);
+    for (i, (_, guest_dir, filename)) in cfg.stage_files.iter().enumerate() {
+        session_script.push(stage_file_command(i, guest_dir, filename, cfg.run_as));
     }
-    if let (Some(_), Some(dir)) = (cfg.run_as, cfg.chown_dir) {
-        // chown doesn't work through virtiofs (host user != VM root), so
-        // open permissions instead. Single-user VM, so this is safe.
-        // Use find instead of glob: shell `*` skips dotfiles like .credentials.json.
-        parts.push(format!(
-            "chmod 777 {dir} && find {dir} -maxdepth 1 -type f -exec chmod 666 {{}} +; true"
-        ));
-    }
-    parts.push(user_command);
-    let full_command = parts.join("; ");
+    // `cd` runs after the boot script mounted the shares, so the cwd resolves
+    // to the mounted directory (not the empty pre-mount inode); `runuser`
+    // then inherits it.
+    session_script.push(with_workdir(
+        wrap_run_as(cfg.command, cfg.run_as),
+        workdir.as_deref(),
+    ));
 
     let mut env: Vec<String> = vec![
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
@@ -263,12 +245,25 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         }
     }
 
-    // Write /etc/redan/policy in the guest rootfs. Booting with a stale one
-    // would show the guest an allowlist the proxy doesn't enforce.
-    if let Err(e) = write_guest_policy(Path::new(cfg.rootfs), allowed_hosts.as_ref()) {
-        eprintln!("error: cannot write /etc/redan/policy into the rootfs: {e}");
+    // Everything the guest gets from this session goes through a share of
+    // its own, so nothing is written into the image.
+    let share = session::session_dir(&session_id).join("guest");
+    let share_files = SessionShare {
+        ca_pem: ca.ca_cert_pem(),
+        policy: &templates::guest_policy(allowed_hosts.as_ref()),
+        stage_files: cfg.stage_files,
+        boot_script: &vm::overlay_boot_script(&guest_mounts),
+        session_script: &session_script.join("\n"),
+    };
+    if let Err(e) = share_files.write(&share) {
+        eprintln!("error: cannot prepare {}: {e}", share.display());
         std::process::exit(1);
     }
+    virtiofs_mounts.push((
+        vm::SESSION_SHARE_TAG.into(),
+        share.to_string_lossy().into_owned(),
+        true,
+    ));
 
     // Add secret placeholders as env vars
     for (name, placeholder) in &secret_env {
@@ -293,10 +288,11 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         rootfs: cfg.rootfs.into(),
         vcpus: 4,
         ram_mib: 4096,
-        command: full_command,
+        command: vm::bootstrap_command(),
         env,
         virtiofs_mounts,
         interactive: cfg.interactive,
+        read_only_root: true,
     };
 
     let upstream = upstream();
@@ -432,6 +428,10 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     // libkrun restores it on clean guest shutdown, but not when killed.
     let guest_code = vm_handle.shutdown();
     redan::terminal::restore_saved_terminal();
+    // The share holds copies of staged credentials.
+    if let Err(e) = std::fs::remove_dir_all(&share) {
+        log::warn!("cannot remove {}: {e}", share.display());
+    }
 
     if cfg.discover && !discovered.is_empty() {
         eprintln!("\n--- discovered hosts ---");
@@ -670,48 +670,116 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
     }
 }
 
-fn write_guest_policy(rootfs: &Path, allowed_hosts: Option<&Vec<String>>) -> std::io::Result<()> {
-    let policy = templates::guest_policy(allowed_hosts);
-    let root = Rootfs::open(rootfs)?;
-    root.create_dir_all(Path::new("etc/redan"))?;
-    root.create(Path::new("etc/redan/policy"))?
-        .write_all(policy.as_bytes())
+/// What a session hands its guest through the per-session share (see
+/// [`vm::SESSION_SHARE`]).
+struct SessionShare<'a> {
+    ca_pem: &'a str,
+    /// The guest's `/etc/redan/policy`.
+    policy: &'a str,
+    stage_files: &'a [(PathBuf, String, String)],
+    boot_script: &'a str,
+    session_script: &'a str,
+}
+
+impl SessionShare<'_> {
+    /// Write the share into `dir`, which must not exist yet. Only you can
+    /// read it, since staged files are credentials.
+    fn write(&self, dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let private_dir = |path: &Path| std::fs::DirBuilder::new().mode(0o700).create(path);
+        private_dir(dir)?;
+        std::fs::write(dir.join("ca.pem"), self.ca_pem)?;
+        std::fs::write(dir.join("policy"), self.policy)?;
+        std::fs::write(dir.join("boot.sh"), self.boot_script)?;
+        std::fs::write(dir.join("session.sh"), self.session_script)?;
+        if !self.stage_files.is_empty() {
+            private_dir(&dir.join("staged"))?;
+        }
+        for (i, (host_path, _, _)) in self.stage_files.iter().enumerate() {
+            std::fs::copy(host_path, dir.join("staged").join(i.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Shell command that copies staged file `i` from the share to
+/// `guest_dir/filename`, readable only by its owner, which is `run_as` when
+/// set. The overlay root takes `chown`, unlike a virtio-fs share.
+fn stage_file_command(i: usize, guest_dir: &str, filename: &str, run_as: Option<&str>) -> String {
+    let target = format!("{guest_dir}/{filename}");
+    let copy = format!(
+        "mkdir -p {guest_dir} && cp {}/staged/{i} {target} && chmod 600 {target}",
+        vm::SESSION_SHARE
+    );
+    match run_as {
+        Some(user) => format!("{copy} && chown -R {user} {guest_dir}"),
+        None => copy,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The guest can replace `/etc/redan/policy` with a link to one of your
-    /// files, and the next session writes the policy before boot.
-    #[test]
-    fn guest_policy_never_writes_outside_the_rootfs() {
-        let host = tempfile::tempdir().unwrap();
-        let victim = host.path().join("victim");
-        std::fs::write(&victim, "yours").unwrap();
-        let rootfs = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(rootfs.path().join("etc/redan")).unwrap();
-        std::os::unix::fs::symlink(&victim, rootfs.path().join("etc/redan/policy")).unwrap();
-
-        let _ = write_guest_policy(rootfs.path(), None);
-
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "yours");
+    fn share(stage_files: &[(PathBuf, String, String)]) -> SessionShare<'_> {
+        SessionShare {
+            ca_pem: "PEM",
+            policy: "policy",
+            stage_files,
+            boot_script: "boot",
+            session_script: "session",
+        }
     }
 
-    /// A policy file with another hard link is refused, and the session must
-    /// not boot with the old policy still in place.
     #[test]
-    fn guest_policy_reports_a_refused_write() {
-        let rootfs = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(rootfs.path().join("etc/redan")).unwrap();
-        std::fs::write(rootfs.path().join("old-policy"), "old").unwrap();
-        std::fs::hard_link(
-            rootfs.path().join("old-policy"),
-            rootfs.path().join("etc/redan/policy"),
-        )
-        .unwrap();
+    fn session_share_is_private_and_holds_the_staged_files() {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        assert!(write_guest_policy(rootfs.path(), None).is_err());
+        let host = tempfile::tempdir().unwrap();
+        let credentials = host.path().join(".credentials.json");
+        std::fs::write(&credentials, "token").unwrap();
+        let staged = [(
+            credentials,
+            "/home/dev/.claude".into(),
+            ".credentials.json".into(),
+        )];
+        let dir = host.path().join("guest");
+
+        share(&staged).write(&dir).unwrap();
+
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("staged/0")).unwrap(),
+            "token"
+        );
+        assert_eq!(std::fs::read_to_string(dir.join("ca.pem")).unwrap(), "PEM");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("session.sh")).unwrap(),
+            "session"
+        );
+    }
+
+    /// A leftover share could hold files from another session, so the share
+    /// is only ever written into a directory of its own.
+    #[test]
+    fn session_share_refuses_an_existing_directory() {
+        let host = tempfile::tempdir().unwrap();
+
+        let err = share(&[]).write(host.path()).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn stage_file_command_hands_the_file_to_the_agent_user() {
+        assert_eq!(
+            stage_file_command(0, "/home/dev/.claude", ".credentials.json", Some("dev")),
+            "mkdir -p /home/dev/.claude && cp /run/redan/session/staged/0 \
+             /home/dev/.claude/.credentials.json && chmod 600 /home/dev/.claude/.credentials.json \
+             && chown -R dev /home/dev/.claude"
+        );
     }
 
     #[test]

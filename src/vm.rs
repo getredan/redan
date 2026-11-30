@@ -56,6 +56,63 @@ pub struct VmConfig {
     /// When true, stdin/stdout/stderr are passed to the VM via
     /// virtio-console so the user gets an interactive shell.
     pub interactive: bool,
+    /// Share `rootfs` read-only, so nothing the guest does can change it.
+    /// Sessions boot this way and build a writable overlay on top (see
+    /// [`overlay_boot_script`]). Image builds need the root writable.
+    pub read_only_root: bool,
+}
+
+/// virtio-fs tag of the per-session share, which holds the boot scripts and
+/// the files a session copies into its guest. It's read-only in the guest.
+pub const SESSION_SHARE_TAG: &str = "redan-session";
+
+/// Where the guest mounts the per-session share.
+pub const SESSION_SHARE: &str = "/run/redan/session";
+
+/// The command libkrun runs: mount the per-session share and run its `boot.sh`.
+///
+/// libkrun hands it to the guest on the kernel command line, which only
+/// takes plain ASCII of limited length, so everything else, including the
+/// user's command, lives in the share.
+#[must_use]
+pub fn bootstrap_command() -> String {
+    format!(
+        "mount -t tmpfs -o mode=755 tmpfs /run && mkdir -p {SESSION_SHARE} && \
+         mount -t virtiofs -o ro {SESSION_SHARE_TAG} {SESSION_SHARE} && \
+         exec /bin/sh {SESSION_SHARE}/boot.sh"
+    )
+}
+
+/// The `boot.sh` that [`bootstrap_command`] runs.
+///
+/// It builds the session's root as an overlay, with the read-only image
+/// below and a tmpfs above, so the session can write anywhere and none of it
+/// reaches the image or the next session. Then it mounts `mounts`
+/// (`(tag, guest_path, read_only)`) into that root and runs the share's
+/// `session.sh` in it. Guest paths must already be validated as plain
+/// absolute paths.
+#[must_use]
+pub fn overlay_boot_script(mounts: &[(String, String, bool)]) -> String {
+    let mut lines = vec![
+        "set -e".to_string(),
+        "R=/run/redan/root".to_string(),
+        "mkdir -p /run/redan/upper /run/redan/work $R".to_string(),
+        "mount -t overlay overlay \
+         -o lowerdir=/,upperdir=/run/redan/upper,workdir=/run/redan/work $R"
+            .to_string(),
+        "mount -t proc proc $R/proc".to_string(),
+        "mount -t sysfs sysfs $R/sys".to_string(),
+        "mount -o rbind /dev $R/dev".to_string(),
+        format!("mkdir -p $R{SESSION_SHARE}"),
+        format!("mount -o bind {SESSION_SHARE} $R{SESSION_SHARE}"),
+    ];
+    for (tag, guest_path, read_only) in mounts {
+        let opts = if *read_only { " -o ro" } else { "" };
+        lines.push(format!("mkdir -p $R{guest_path}"));
+        lines.push(format!("mount -t virtiofs{opts} {tag} $R{guest_path}"));
+    }
+    lines.push(format!("exec chroot $R /bin/sh {SESSION_SHARE}/session.sh"));
+    lines.join("\n") + "\n"
 }
 
 /// A running VM. Owns the host end of the virtio-net socket and the
@@ -259,11 +316,25 @@ impl Vm {
         let ret = unsafe { ffi::krun_set_vm_config(ctx_id, config.vcpus, config.ram_mib) };
         krun_check!(ret >= 0, "krun_set_vm_config failed: {ret}");
 
-        // SAFETY: `ctx_id` is as above. `root` is a NUL-terminated C
-        // string owned by this frame, so it is valid for the call and
-        // stays alive until run_vm returns.
-        let ret = unsafe { ffi::krun_set_root(ctx_id, root.as_ptr()) };
-        krun_check!(ret >= 0, "krun_set_root failed: {ret}");
+        if config.read_only_root {
+            // libkrun.h documents KRUN_FS_ROOT_TAG with krun_add_virtiofs3 as
+            // the way to share a read-only root, and still injects its init
+            // for that tag. The DAX window matches krun_set_root's 512 MiB.
+            // SAFETY: `ctx_id` is as above. The tag is a NUL-terminated
+            // 'static C string and `root` is a NUL-terminated C string owned
+            // by this frame, so both are valid for the call. The rest are
+            // plain integers and a bool.
+            let ret = unsafe {
+                ffi::krun_add_virtiofs3(ctx_id, c"/dev/root".as_ptr(), root.as_ptr(), 1 << 29, true)
+            };
+            krun_check!(ret >= 0, "krun_add_virtiofs3(/dev/root) failed: {ret}");
+        } else {
+            // SAFETY: `ctx_id` is as above. `root` is a NUL-terminated C
+            // string owned by this frame, so it is valid for the call and
+            // stays alive until run_vm returns.
+            let ret = unsafe { ffi::krun_set_root(ctx_id, root.as_ptr()) };
+            krun_check!(ret >= 0, "krun_set_root failed: {ret}");
+        }
 
         // SAFETY: `ctx_id` is as above. The C string literal is
         // NUL-terminated and 'static.
@@ -424,17 +495,7 @@ pub fn install_ca_cert(rootfs: &Path, pem: &str) -> std::io::Result<()> {
     root.create(Path::new("etc/ssl/certs/redan-ca.pem"))?
         .write_all(pem.as_bytes())?;
 
-    // Drop into each distro's CA source directory.
-    // The distro's update tool reads from these and regenerates the
-    // trust store (bundle files, hash dirs, etc).
-    let source_dirs = [
-        "usr/local/share/ca-certificates", // Debian, Ubuntu, Alpine
-        "etc/pki/ca-trust/source/anchors", // Fedora, RHEL, CentOS
-        "usr/share/pki/trust/anchors",     // openSUSE
-        "etc/ca-certificates/trust-source/anchors", // Arch
-    ];
-
-    for dir in source_dirs.map(Path::new) {
+    for dir in CA_SOURCE_DIRS.map(Path::new) {
         if root.is_dir(dir) {
             root.create(&dir.join("redan-ca.crt"))?
                 .write_all(pem.as_bytes())?;
@@ -442,6 +503,32 @@ pub fn install_ca_cert(rootfs: &Path, pem: &str) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Each distro's CA source directory, relative to the root.
+///
+/// The distro's update tool reads from these and regenerates the trust
+/// store (bundle files, hash dirs, etc).
+pub const CA_SOURCE_DIRS: [&str; 4] = [
+    "usr/local/share/ca-certificates", // Debian, Ubuntu, Alpine
+    "etc/pki/ca-trust/source/anchors", // Fedora, RHEL, CentOS
+    "usr/share/pki/trust/anchors",     // openSUSE
+    "etc/ca-certificates/trust-source/anchors", // Arch
+];
+
+/// Shell commands that install the PEM CA at `pem`, a guest path, in the guest.
+///
+/// That's the standalone copy `SSL_CERT_FILE` points at, each distro's
+/// source directory that exists, and the distro's update tool.
+#[must_use]
+pub fn ca_install_commands(pem: &str) -> String {
+    let dirs = CA_SOURCE_DIRS.map(|dir| format!("/{dir}")).join(" ");
+    format!(
+        "mkdir -p /etc/ssl/certs && cp {pem} /etc/ssl/certs/redan-ca.pem; \
+         for d in {dirs}; do [ -d $d ] && cp {pem} $d/redan-ca.crt; done; \
+         {}",
+        ca_update_commands()
+    )
 }
 
 /// Shell commands to update the CA trust store inside the guest.
@@ -499,6 +586,40 @@ mod tests {
         assert_eq!(exit_code_from_wait_status(libc::SIGKILL), 137);
         assert_eq!(exit_code_from_wait_status(libc::SIGTERM), 143);
         assert_eq!(exit_code_from_wait_status(libc::SIGINT), 130);
+    }
+
+    /// libkrun puts the command on the kernel command line, which takes
+    /// plain ASCII of limited length.
+    #[test]
+    fn bootstrap_command_fits_the_kernel_command_line() {
+        let command = bootstrap_command();
+        assert!(command.is_ascii() && command.len() < 512, "{command}");
+    }
+
+    #[test]
+    fn overlay_boot_script_mounts_shares_inside_the_overlay() {
+        let script = overlay_boot_script(&[
+            ("fs0".into(), "/workspace".into(), false),
+            ("fs1".into(), "/data".into(), true),
+        ]);
+        let lines: Vec<&str> = script.lines().collect();
+        let overlay = lines
+            .iter()
+            .position(|l| l.starts_with("mount -t overlay"))
+            .unwrap();
+        let workspace = lines
+            .iter()
+            .position(|l| *l == "mount -t virtiofs fs0 $R/workspace")
+            .unwrap();
+        assert!(overlay < workspace, "{script}");
+        assert!(
+            lines.contains(&"mount -t virtiofs -o ro fs1 $R/data"),
+            "{script}"
+        );
+        assert_eq!(
+            lines.last(),
+            Some(&"exec chroot $R /bin/sh /run/redan/session/session.sh")
+        );
     }
 
     /// The guest can replace anything in its rootfs with a symlink, and the

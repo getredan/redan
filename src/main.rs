@@ -824,24 +824,6 @@ fn launch(
             std::process::exit(1);
         }
     };
-    // Stage credentials into the rootfs before boot (like CA cert install).
-    // Runs on the host, no mount or runtime copy needed.
-    let chown_dir: Option<String> = stage_files.first().map(|(_, d, _)| d.clone());
-    for (host_path, guest_dir, filename) in stage_files {
-        if let Err(e) = stage_file(
-            std::path::Path::new(&rootfs_path),
-            host_path,
-            guest_dir,
-            filename,
-        ) {
-            eprintln!(
-                "error: cannot stage credentials {} into {guest_dir}: {e}",
-                host_path.display()
-            );
-            std::process::exit(1);
-        }
-    }
-
     let command = command.unwrap_or_else(|| {
         if interactive {
             "/bin/sh".to_string()
@@ -864,7 +846,7 @@ fn launch(
             discover: args.discover,
             session_name: args.name,
             run_as,
-            chown_dir,
+            stage_files: stage_files.to_vec(),
             browser: args.browser,
         });
     } else {
@@ -884,7 +866,7 @@ fn launch(
             session_name: args.name.as_deref(),
             session_id: None,
             run_as: run_as.as_deref(),
-            chown_dir: chown_dir.as_deref(),
+            stage_files,
             log_destination,
             browser: args.browser,
         });
@@ -1043,28 +1025,6 @@ fn print_agent_auth_hint(agent: &redan::auto_detect::AgentDef) {
     }
 }
 
-/// Copy `host_path` into `guest_dir` in the rootfs as `filename`, before
-/// boot. The directory and file are world-writable so the agent's user can
-/// refresh the credentials. The VM is single-user, and the VM itself is the
-/// security boundary.
-fn stage_file(
-    rootfs: &std::path::Path,
-    host_path: &std::path::Path,
-    guest_dir: &str,
-    filename: &str,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let mut source = std::fs::File::open(host_path)?;
-    let root = redan::rootfs::Rootfs::open(rootfs)?;
-    let guest_dir = std::path::Path::new(guest_dir);
-    let target_dir = root.create_dir_all(guest_dir)?;
-    let mut target_file = root.create(&guest_dir.join(filename))?;
-    std::io::copy(&mut source, &mut target_file)?;
-    target_dir.set_permissions(std::fs::Permissions::from_mode(0o777))?;
-    target_file.set_permissions(std::fs::Permissions::from_mode(0o666))
-}
-
 /// Single-quote a shell argument so it survives `/bin/sh -c`.
 fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
@@ -1086,7 +1046,7 @@ struct DaemonConfig {
     discover: bool,
     session_name: Option<String>,
     run_as: Option<String>,
-    chown_dir: Option<String>,
+    stage_files: Vec<(std::path::PathBuf, String, String)>,
     browser: bool,
 }
 
@@ -1242,7 +1202,7 @@ fn run_daemon(session_id: &str) {
         session_name: cfg.session_name.as_deref(),
         session_id: Some(session_id),
         run_as: cfg.run_as.as_deref(),
-        chown_dir: cfg.chown_dir.as_deref(),
+        stage_files: &cfg.stage_files,
         log_destination: cmd::exec::LogDestination::Stderr,
         browser: cfg.browser,
     });
@@ -1577,56 +1537,7 @@ fn build_bundled_image(name: &str) -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use super::{kill_target, shell_quote, stage_file};
-
-    #[test]
-    fn stage_file_copies_credentials_the_agent_can_refresh() {
-        let home = tempfile::tempdir().unwrap();
-        let credentials = home.path().join(".credentials.json");
-        std::fs::write(&credentials, "token").unwrap();
-        let rootfs = tempfile::tempdir().unwrap();
-
-        stage_file(
-            rootfs.path(),
-            &credentials,
-            "/home/dev/.claude",
-            ".credentials.json",
-        )
-        .unwrap();
-
-        let dir = rootfs.path().join("home/dev/.claude");
-        let file = dir.join(".credentials.json");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "token");
-        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode();
-        assert_eq!(mode(&dir) & 0o777, 0o777);
-        assert_eq!(mode(&file) & 0o777, 0o666);
-    }
-
-    /// The agent runs as `dev` and owns `/home/dev/.claude`, so it can swap
-    /// it for a link to your home before the next session stages into it.
-    #[test]
-    fn stage_file_never_writes_or_chmods_outside_the_rootfs() {
-        let home = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let credentials = home.path().join(".credentials.json");
-        std::fs::write(&credentials, "token").unwrap();
-        let rootfs = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(rootfs.path().join("home/dev")).unwrap();
-        std::os::unix::fs::symlink(home.path(), rootfs.path().join("home/dev/.claude")).unwrap();
-
-        let _ = stage_file(
-            rootfs.path(),
-            &credentials,
-            "/home/dev/.claude",
-            ".credentials.json",
-        );
-
-        let mode = std::fs::metadata(home.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o700);
-        assert_eq!(std::fs::read_to_string(&credentials).unwrap(), "token");
-    }
+    use super::{kill_target, shell_quote};
 
     #[test]
     fn shell_quote_wraps_plain_arg() {

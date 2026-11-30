@@ -10,12 +10,18 @@ and are injected into HTTP requests at the network layer.
 
 - **Secret exfiltration via file system**: secrets never touch the guest
   filesystem. The guest sees placeholder tokens in environment variables.
-- **Writes through links in the image**: the image directory is the guest's
-  `/`, so the guest can leave symlinks in it for the next session. When
-  redan writes into the image before a boot (the CA, `/etc/redan/policy`,
-  mount points, staged credentials, the image metadata), it resolves paths
-  with `openat2(RESOLVE_IN_ROOT)`, the way the guest sees them, so a link
-  can't carry those writes to your files.
+- **Changes to the image**: every session of an image shares its
+  directory, so the guest gets it read-only, as the lower layer of an
+  overlay with a tmpfs on top. The session can write anywhere, and none of
+  it reaches the image or the next session, in this project or any other.
+  The CA, `/etc/redan/policy` and staged credentials come in through a
+  per-session share that's read-only in the guest and deleted when the
+  session ends.
+- **Writes through links in the image**: when redan writes into an image
+  outside a session (the build VM's CA, image metadata after a build or
+  import), it resolves
+  paths with `openat2(RESOLVE_IN_ROOT)`, the way the guest sees them, so a
+  link the image shipped can't carry those writes to your files.
 - **Secret exfiltration via unauthorized hosts**: the host allowlist
   gates injection. A request to `evil.com` carrying a GitHub placeholder
   gets the placeholder, not the token.
@@ -217,8 +223,9 @@ address.
 #### Staged credentials in the guest
 
 When redan stages an agent's credential files (Claude's `.credentials.json`,
-Pi's `auth.json`) into the guest rootfs, those are real secrets written to the
-guest filesystem as plaintext. This is the one exception to "secrets never touch
+Pi's `auth.json`) into the guest, those are real secrets written to the guest
+filesystem as plaintext. They live in the session's overlay, readable only by
+the agent's user, and in the per-session share until the session ends. This is the one exception to "secrets never touch
 the guest": a deliberate fallback for agents that need their own credential
 files. The network-injected path (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
 keeps the secret host-side and is preferred.
