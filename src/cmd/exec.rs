@@ -4,11 +4,14 @@ use std::time::Duration;
 
 use redan::ca::MitmCa;
 use redan::config::ALLOW_ALL_HOSTS;
+use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
 use redan::session;
 use redan::templates;
 use redan::vm;
+
+use crate::cmd::filter::FilterProcess;
 
 /// Where the host-side `redan` logs go while a session runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -158,7 +161,9 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         Some(hosts)
     };
 
-    // Parse mounts
+    // Parse mounts. Each one goes through a project filter of its own, and
+    // libkrun shares the filter's mount instead of the directory.
+    let mut filters: Vec<FilterProcess> = Vec::new();
     let mut virtiofs_mounts: Vec<(String, String, bool)> = Vec::new();
     let mut guest_mounts: Vec<(String, String, bool)> = Vec::new();
     // The mount of the host's current directory becomes the guest working
@@ -185,7 +190,13 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        virtiofs_mounts.push((tag.clone(), host_path, read_only));
+        let filter = start_filter(&session_id, &tag, &host_path, audit_log_path);
+        virtiofs_mounts.push((
+            tag.clone(),
+            filter.mountpoint().to_string_lossy().into_owned(),
+            read_only,
+        ));
+        filters.push(filter);
         guest_mounts.push((tag, guest_path, read_only));
     }
 
@@ -460,6 +471,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     // libkrun restores it on clean guest shutdown, but not when killed.
     let guest_code = vm_handle.shutdown();
     redan::terminal::restore_saved_terminal();
+    drop(filters);
     // The share holds copies of staged credentials.
     if let Err(e) = std::fs::remove_dir_all(&share) {
         log::warn!("cannot remove {}: {e}", share.display());
@@ -700,6 +712,33 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
         Some(dir) if dir != "/" => format!("cd {dir} && {command}"),
         _ => command,
     }
+}
+
+/// Start the project filter for the mount `tag` of `host_path`, with the
+/// built-in read-only list. Exits the process if it can't, since the session
+/// must not see the directory unfiltered.
+fn start_filter(
+    session_id: &str,
+    tag: &str,
+    host_path: &str,
+    audit_log_path: Option<&str>,
+) -> FilterProcess {
+    let mountpoint = session::session_dir(session_id).join("fuse").join(tag);
+    if let Err(e) = std::fs::create_dir_all(&mountpoint) {
+        eprintln!("error: cannot create {}: {e}", mountpoint.display());
+        std::process::exit(1);
+    }
+    let config = FilterConfig {
+        source: host_path.into(),
+        mountpoint,
+        hide: Vec::new(),
+        read_only: redan::filter::builtin_read_only(),
+        audit_log: audit_log_path.map(PathBuf::from),
+    };
+    FilterProcess::start(&config).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    })
 }
 
 /// What a session hands its guest through the per-session share (see

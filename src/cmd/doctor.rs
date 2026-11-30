@@ -58,6 +58,32 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
         ok = false;
     }
 
+    // The project filter mounts through FUSE as you, with fusermount3.
+    let fuse = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse");
+    let fusermount = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("fusermount3"))
+            .find(|candidate| candidate.is_file())
+    });
+    match (fuse, fusermount) {
+        (Ok(_), Some(fusermount)) => {
+            println!("[ok]   fuse: /dev/fuse and {}", fusermount.display());
+        }
+        (Err(e), _) => {
+            println!("[err]  fuse: /dev/fuse not accessible: {e}");
+            println!("       load the fuse module: sudo modprobe fuse");
+            ok = false;
+        }
+        (Ok(_), None) => {
+            println!("[err]  fuse: fusermount3 not found");
+            println!("       install fuse3 from your distro packages");
+            ok = false;
+        }
+    }
+
     // Images
     let images = image::list();
     if images.is_empty() {

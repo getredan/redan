@@ -636,6 +636,51 @@ fn agent_home_lasts_per_project() {
     );
 }
 
+/// The project filter keeps most of `.git` read-only, but the guest's
+/// everyday git still works: commits, branches, stashes and merges.
+#[test]
+#[ignore = "needs the claude-code image: mise run e2e"]
+fn git_works_in_the_guest_behind_the_project_filter() {
+    let sandbox = Sandbox::new("claude-code");
+    sandbox.git(&["init", "-q", "-b", "main"]);
+    sandbox.git(&["config", "user.email", "test@example.com"]);
+    sandbox.git(&["config", "user.name", "test"]);
+    sandbox.write("project/a.txt", "a");
+    sandbox.git(&["add", "a.txt"]);
+    sandbox.git(&["commit", "-q", "-m", "first"]);
+    sandbox.write("project/work.sh", GUEST_GIT_WORK);
+    sandbox.write("project/redan.toml", r#"command = "sh work.sh""#);
+
+    let (out, _) = run_claude(&sandbox, &fake_claude_credentials(), &[]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("third second first git-ok"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// What an agent does with git in a day, for
+/// [`git_works_in_the_guest_behind_the_project_filter`].
+const GUEST_GIT_WORK: &str = r#"set -e
+git config --global --add safe.directory '*'
+echo b > b.txt
+git add b.txt
+git commit -q -m second
+git switch -q -c feature
+echo c > c.txt
+git add c.txt
+git commit -q -m third
+echo d > a.txt
+git stash -q
+git stash pop -q
+git checkout -q a.txt
+git switch -q main
+git merge -q --ff-only feature
+echo "$(git log --format=%s | tr '\n' ' ')git-ok"
+"#;
+
 /// `redan run` allows the hosts of your git remotes, and the guest can edit
 /// `.git/config` through `/workspace`. A remote at `https://*/repo.git` must
 /// not turn the allowlist off for the next session.
