@@ -290,6 +290,8 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         interactive: cfg.interactive,
     };
 
+    let upstream = upstream();
+
     // libkrun handles raw terminal mode inside krun_start_enter via its
     // implicit console setup (setup_terminal_raw_mode). Calling cfmakeraw
     // here before libkrun breaks console output due to interaction between
@@ -413,6 +415,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         audit_log_path,
         discover: cfg.discover,
         forwards: &forwards,
+        upstream,
     });
 
     // Reap the VM child (kills it first if the proxy hit its timeout
@@ -442,6 +445,24 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
 }
 
 /// Redact a secret spec for error messages. Shows `ENV_VAR=<redacted>:hosts`.
+/// Where the proxy connects upstream. `test-support` builds take fake
+/// servers from the environment, so the end-to-end tests can reach them.
+#[cfg(feature = "test-support")]
+fn upstream() -> redan::tls::Upstream {
+    match redan::tls::Upstream::from_test_env(|var| std::env::var(var).ok()) {
+        Ok(upstream) => upstream.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(feature = "test-support"))]
+fn upstream() -> redan::tls::Upstream {
+    redan::tls::Upstream::default()
+}
+
 fn redact_secret_spec(spec: &str) -> String {
     let Some((name, rest)) = spec.split_once('=') else {
         return "<malformed>".into();

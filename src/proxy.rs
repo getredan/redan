@@ -234,6 +234,15 @@ pub struct ProxyConfig<'a> {
     /// TCP port forwards: guest connects to `gateway:guest_port`,
     /// redan relays to `127.0.0.1:host_port`.
     pub forwards: &'a [ForwardSpec],
+    /// Where HTTPS connections go upstream. Tests point it at fake servers.
+    pub upstream: tls::Upstream,
+}
+
+/// Both ends of an intercepted TLS connection: the config the guest's
+/// handshake meets, and where the proxy connects upstream.
+struct TlsEnds {
+    guest: Arc<rustls::ServerConfig>,
+    upstream: tls::Upstream,
 }
 
 /// Hosts observed during a discover-mode run.
@@ -254,11 +263,15 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         audit_log_path,
         discover,
         forwards,
+        upstream,
     } = cfg;
     let resolver = Arc::new(MitmCertResolver {
         ca: Arc::clone(&ca),
     });
-    let server_config = ca::mitm_server_config(resolver);
+    let tls_ends = Arc::new(TlsEnds {
+        guest: ca::mitm_server_config(resolver),
+        upstream,
+    });
     let secrets: Arc<[SecretBinding]> = secrets.into();
 
     // In discover mode, allow all connections so we can observe what
@@ -465,7 +478,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                             ProxyConn::new(
                                 handle,
                                 conn_kind,
-                                &server_config,
+                                &tls_ends,
                                 &secrets,
                                 allowed_hosts.as_ref(),
                                 &audit_log,
@@ -645,7 +658,7 @@ impl ProxyConn {
     fn new(
         handle: SocketHandle,
         kind: ConnKind,
-        server_config: &Arc<rustls::ServerConfig>,
+        tls_ends: &Arc<TlsEnds>,
         secrets: &Arc<[SecretBinding]>,
         allowed_hosts: Option<&Arc<[String]>>,
         audit_log: &AuditLog,
@@ -676,7 +689,7 @@ impl ProxyConn {
                 conn.from_thread = Some(from_rx);
                 conn.state = ConnState::Shuttling;
 
-                let config = Arc::clone(server_config);
+                let tls_ends = Arc::clone(tls_ends);
                 let secrets = Arc::clone(secrets);
                 let allowed = allowed_hosts.cloned();
                 let alog = audit_log.clone();
@@ -685,7 +698,7 @@ impl ProxyConn {
                     if let Err(e) = tls_connection_thread(
                         to_rx,
                         from_tx,
-                        config,
+                        &tls_ends,
                         &secrets,
                         allowed.as_deref(),
                         &alog,
@@ -932,7 +945,7 @@ impl Write for ChannelStream {
 fn tls_connection_thread(
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::SyncSender<Vec<u8>>,
-    server_config: Arc<rustls::ServerConfig>,
+    tls_ends: &TlsEnds,
     secrets: &[SecretBinding],
     allowed_hosts: Option<&[String]>,
     audit_log: &AuditLog,
@@ -944,7 +957,7 @@ fn tls_connection_thread(
     const MAX_SCRUB_SECRET_LEN: usize = 8192;
 
     let stream = ChannelStream::new(rx, tx);
-    let server_conn = rustls::ServerConnection::new(server_config)?;
+    let server_conn = rustls::ServerConnection::new(Arc::clone(&tls_ends.guest))?;
     let mut tls = rustls::StreamOwned::new(server_conn, stream);
 
     // Read the full HTTP request through TLS. The first read() drives
@@ -1107,7 +1120,7 @@ fn tls_connection_thread(
         .as_ref()
         .is_some_and(|hosts| hosts.iter().any(|pattern| host_matches(pattern, &sni)));
     let (mut upstream_tcp, mut upstream_tls) =
-        tls::connect_upstream(&sni, 443, explicitly_allowed)?;
+        tls::connect_upstream(&sni, 443, explicitly_allowed, &tls_ends.upstream)?;
 
     // Set timeouts before handshake to prevent slowloris-style stalls
     upstream_tcp.set_nonblocking(false)?;

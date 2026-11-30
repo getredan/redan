@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use redan::fake_upstream::FakeUpstream;
 use serde::Deserialize;
 
 /// `redan` installs its CA into the image it boots, and the tests share
@@ -231,6 +232,64 @@ fn report(out: &Output) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// `redan exec --secret` sends the real value to the host the secret is
+/// bound to and the placeholder everywhere else, and the guest only ever
+/// sees the placeholder, even when the server echoes the header back.
+#[test]
+fn secret_reaches_only_the_host_it_is_bound_to() {
+    let sandbox = Sandbox::new("test");
+    let upstream = FakeUpstream::start(&["api.fake.test", "other.fake.test"]).unwrap();
+    let env = upstream.env(&sandbox.path("home")).unwrap();
+    let real = "e2e-real-token-5c2a";
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--timeout",
+            "60",
+            "--secret",
+            &format!("TOKEN={real}:api.fake.test"),
+            "--allow-host",
+            "other.fake.test",
+            "-c",
+            "wget -q -O - --header X-Token:$TOKEN https://api.fake.test/bound ; \
+             wget -q -O - --header X-Token:$TOKEN https://other.fake.test/unbound",
+        ],
+        &env,
+    );
+
+    assert!(out.status.success(), "{}", sandbox.explain(&out));
+    let bound = upstream.requests_for("api.fake.test");
+    assert!(
+        bound.len() == 1 && bound[0].head.contains(&format!("X-Token: {real}")),
+        "{bound:#?}\n{}",
+        sandbox.explain(&out)
+    );
+    let unbound = upstream.requests_for("other.fake.test");
+    assert!(
+        unbound.len() == 1
+            && unbound[0].head.contains("X-Token: ")
+            && !unbound[0].head.contains(real),
+        "{unbound:#?}\n{}",
+        sandbox.explain(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("GET /bound") && !stdout.contains(real),
+        "{}",
+        sandbox.explain(&out)
+    );
+    let events = sandbox.audit_events(&out);
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event == "inject" && e.host == "api.fake.test"),
+        "{events:?}"
+    );
 }
 
 /// Neither a repo's `.claude/settings.local.json` nor your own

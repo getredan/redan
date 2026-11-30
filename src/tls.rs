@@ -1,22 +1,128 @@
 /// TLS utilities: upstream TLS connection and SSRF address checks.
-use std::net::TcpStream;
+use std::collections::HashMap;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// Shared TLS client config with system root certificates.
 /// Built once, reused for all upstream connections.
 static UPSTREAM_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
-    crate::ensure_crypto_provider();
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Arc::new(client_config(root_store))
+});
+
+fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+    crate::ensure_crypto_provider();
     let mut config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
+        .with_root_certificates(roots)
         .with_no_client_auth();
     // Force HTTP/1.1 only. HTTP/2 binary framing would bypass our
     // HTTP/1.1 header parsing in inject() and scrub().
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Arc::new(config)
-});
+    config
+}
+
+/// Where the proxy connects for a guest's TLS connection.
+///
+/// The default resolves names on the host and trusts the webpki roots, and
+/// that's the only one a release build ever uses.
+#[derive(Clone)]
+pub struct Upstream {
+    /// Addresses that replace DNS for these hostnames (lowercase).
+    addresses: HashMap<String, SocketAddr>,
+    client_config: Arc<rustls::ClientConfig>,
+}
+
+impl Default for Upstream {
+    fn default() -> Self {
+        Self {
+            addresses: HashMap::new(),
+            client_config: Arc::clone(&UPSTREAM_TLS_CONFIG),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Upstream {
+    /// Env var with `host=addr` pairs, comma-separated, for
+    /// [`Upstream::from_test_env`].
+    pub const TEST_SERVERS_VAR: &str = "REDAN_TEST_UPSTREAMS";
+    /// Env var with the path of a PEM CA certificate, for
+    /// [`Upstream::from_test_env`].
+    pub const TEST_CA_VAR: &str = "REDAN_TEST_UPSTREAM_CA";
+
+    /// Send connections for each host to its address instead of resolving
+    /// it, and trust `ca_der` on top of the webpki roots, so tests can stand
+    /// up fake HTTPS servers. The private-IP check still applies, so a test
+    /// has to allow these hosts by name.
+    ///
+    /// Available only under `#[cfg(test)]` or the `test-support` feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if `ca_der` isn't a certificate rustls accepts as a
+    /// root.
+    pub fn with_test_servers(
+        servers: &[(String, SocketAddr)],
+        ca_der: rustls::pki_types::CertificateDer<'static>,
+    ) -> Result<Self, String> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots
+            .add(ca_der)
+            .map_err(|e| format!("cannot trust the test CA: {e}"))?;
+        Ok(Self {
+            addresses: servers
+                .iter()
+                .map(|(host, addr)| (host.to_ascii_lowercase(), *addr))
+                .collect(),
+            client_config: Arc::new(client_config(roots)),
+        })
+    }
+
+    /// The test servers from [`Self::TEST_SERVERS_VAR`] and
+    /// [`Self::TEST_CA_VAR`], so the end-to-end tests can point the `redan`
+    /// binary at them. `None` when the servers var isn't set.
+    ///
+    /// Available only under `#[cfg(test)]` or the `test-support` feature.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if either var is malformed or the CA can't be read.
+    pub fn from_test_env(lookup: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        use rustls::pki_types::pem::PemObject as _;
+
+        let Some(servers) = lookup(Self::TEST_SERVERS_VAR) else {
+            return Ok(None);
+        };
+        let servers = servers
+            .split(',')
+            .map(|pair| {
+                let (host, addr) = pair.split_once('=').ok_or_else(|| {
+                    format!(
+                        "{}: expected host=addr, got {pair:?}",
+                        Self::TEST_SERVERS_VAR
+                    )
+                })?;
+                let addr = addr
+                    .parse()
+                    .map_err(|e| format!("{}: {addr:?}: {e}", Self::TEST_SERVERS_VAR))?;
+                Ok((host.to_string(), addr))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let ca_path = lookup(Self::TEST_CA_VAR).ok_or_else(|| {
+            format!(
+                "{} is set but {} isn't",
+                Self::TEST_SERVERS_VAR,
+                Self::TEST_CA_VAR
+            )
+        })?;
+        let ca = rustls::pki_types::CertificateDer::from_pem_file(&ca_path)
+            .map_err(|e| format!("{}: cannot read {ca_path}: {e}", Self::TEST_CA_VAR))?;
+        Self::with_test_servers(&servers, ca).map(Some)
+    }
+}
 
 /// Connect to an upstream server over TLS, returning the TCP stream and
 /// rustls client connection.
@@ -33,15 +139,19 @@ pub fn connect_upstream(
     hostname: &str,
     port: u16,
     allow_private: bool,
+    upstream: &Upstream,
 ) -> Result<(TcpStream, rustls::ClientConnection), crate::error::Error> {
     use std::net::ToSocketAddrs;
 
-    let addr = format!("{hostname}:{port}")
-        .to_socket_addrs()?
-        .find(std::net::SocketAddr::is_ipv4)
-        .ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "DNS resolution failed")
-        })?;
+    let addr = match upstream.addresses.get(&hostname.to_ascii_lowercase()) {
+        Some(addr) => *addr,
+        None => format!("{hostname}:{port}")
+            .to_socket_addrs()?
+            .find(std::net::SocketAddr::is_ipv4)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "DNS resolution failed")
+            })?,
+    };
 
     // Block connections to private/reserved IP ranges unless the
     // host was explicitly in the allowlist. Prevents SSRF to cloud
@@ -69,7 +179,7 @@ pub fn connect_upstream(
         .to_owned()
         .try_into()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let tls_conn = rustls::ClientConnection::new(Arc::clone(&UPSTREAM_TLS_CONFIG), server_name)?;
+    let tls_conn = rustls::ClientConnection::new(Arc::clone(&upstream.client_config), server_name)?;
 
     Ok((stream, tls_conn))
 }
@@ -146,5 +256,48 @@ mod tests {
         assert!(!is_private_ip(Ipv4Addr::new(192, 88, 100, 0)));
         // 223.0.0.0/8 is public unicast, just below the multicast block
         assert!(!is_private_ip(Ipv4Addr::new(223, 255, 255, 255)));
+    }
+
+    fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    #[test]
+    fn test_upstream_is_off_without_its_env_var() {
+        assert!(Upstream::from_test_env(lookup(&[])).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_upstream_env_errors_say_which_var_is_wrong() {
+        for (vars, wanted) in [
+            (
+                &[(Upstream::TEST_SERVERS_VAR, "api.fake.test")][..],
+                "REDAN_TEST_UPSTREAMS: expected host=addr",
+            ),
+            (
+                &[(Upstream::TEST_SERVERS_VAR, "api.fake.test=nowhere")][..],
+                "REDAN_TEST_UPSTREAMS: \"nowhere\"",
+            ),
+            (
+                &[(Upstream::TEST_SERVERS_VAR, "api.fake.test=127.0.0.1:4443")][..],
+                "REDAN_TEST_UPSTREAMS is set but REDAN_TEST_UPSTREAM_CA isn't",
+            ),
+            (
+                &[
+                    (Upstream::TEST_SERVERS_VAR, "api.fake.test=127.0.0.1:4443"),
+                    (Upstream::TEST_CA_VAR, "/nonexistent/ca.pem"),
+                ][..],
+                "REDAN_TEST_UPSTREAM_CA: cannot read /nonexistent/ca.pem",
+            ),
+        ] {
+            let Err(error) = Upstream::from_test_env(lookup(vars)) else {
+                panic!("{vars:?} should fail");
+            };
+            assert!(error.starts_with(wanted), "{vars:?}: {error}");
+        }
     }
 }

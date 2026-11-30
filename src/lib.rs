@@ -27,6 +27,8 @@ pub mod ca;
 pub mod config;
 pub mod dns;
 pub mod error;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fake_upstream;
 pub mod ffi;
 pub mod image;
 pub mod image_meta;
