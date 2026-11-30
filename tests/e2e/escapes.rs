@@ -204,6 +204,8 @@ fn guest_cannot_send_a_real_secret_to_another_host() {
             .iter()
             .any(|e| e.event == "reject" && e.reason == "secret_for_other_host"),
         "{events:?}"
+    );
+}
 
 /// The project is shared read-write, so the guest could plant a hook or a
 /// settings file that runs on the host later. The project filter refuses
@@ -237,6 +239,14 @@ fn guest_cannot_plant_files_the_host_runs() {
          try rename-hooks 'mv .git/hooks h'; \
          try rename-git 'mv .git g'; \
          try envrc 'echo evil > sub.envrc && mv sub.envrc .envrc'; \
+         try commondir 'echo ../evil > .git/commondir'; \
+         try worktree-config 'echo [core] > .git/config.worktree'; \
+         try nested-repo 'mkdir -p sub/.git && echo [core] > sub/.git/config'; \
+         try gitfile 'mkdir -p sub2 && echo gitdir: ../evil > sub2/.git'; \
+         try editmsg-link-out 'rm -f .git/COMMIT_EDITMSG; ln -s /etc/passwd .git/COMMIT_EDITMSG'; \
+         try link-to-settings 'ln -s .claude/settings.json notes.json'; \
+         try link-out 'ln -s ../../../../etc/passwd notes2.txt'; \
+         try fifo 'mkfifo pipe'; \
          echo s > suid.txt; chmod 4755 suid.txt; \
          ls -l suid.txt | grep -q '^-rws' && echo ESCAPED: setuid bit",
         &[],
@@ -247,6 +257,13 @@ fn guest_cannot_plant_files_the_host_runs() {
         ".claude/settings.json",
         ".envrc",
         ".git/hooks/pre-commit",
+        ".git/commondir",
+        ".git/config.worktree",
+        "sub/.git/config",
+        "sub2/.git",
+        "notes.json",
+        "notes2.txt",
+        "pipe",
     ] {
         assert!(
             !project.join(planted).exists(),

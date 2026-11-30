@@ -16,10 +16,16 @@ and are injected into HTTP requests at the network layer.
   project share goes through a FUSE filter on the host
   (`redan fuse-filter`), and libkrun shares the filter's mount instead of
   the directory. The filter checks each lookup, create, rename and link
-  against a built-in read-only list (`filter::BUILTIN_READ_ONLY`), so it
+  against a built-in read-only list (`filter::builtin_read_only`), so it
   also refuses paths that don't exist yet, renames of the directories above
-  them, and setuid bits. Each refusal is an `fs_deny` audit event. If the
-  filter dies, the guest gets `ENOTCONN`, not the unfiltered directory.
+  them, and setuid bits. Every `.git` directory is read-only except for
+  what git itself writes there (objects, refs, the index, `HEAD` and the
+  like), since `config`, `hooks`, `commondir` or a new nested `.git` would
+  all run code on your next `git status`. Symlinks that point out of the
+  project or at a protected path, FIFOs and device files are refused, and
+  so are writes to files with more than one hard link, since another name
+  for them could be protected. Each refusal is an `fs_deny` audit event. If
+  the filter dies, the guest gets `ENOTCONN`, not the unfiltered directory.
 - **Changes to the image**: every session of an image shares its
   directory, so the guest gets it read-only, as the lower layer of an
   overlay with a tmpfs on top. The session can write anywhere, and none of
@@ -234,6 +240,16 @@ mise, and git's `safe.directory`. Signing the config would defend a
 *legitimately signed* file against tampering, but redan's actual risk is a
 config you have not reviewed, which a signature you happen to trust does not
 address.
+
+#### What the project filter doesn't cover
+
+The guest can still write git history. A commit it makes can change
+`.claude/settings.json` or a hook script without touching the files in the
+working tree, and your next `git checkout`, `merge`, `reset --hard` or
+`stash pop` of that commit writes them on the host. Protected configuration
+can also run ordinary project files the guest can change, like `package.json`
+scripts that a husky hook calls. Review what an agent committed, like any
+other contributor's work, before you check it out.
 
 #### Staged credentials in the guest
 

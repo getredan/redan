@@ -14,7 +14,9 @@ const READY: &str = "ready";
 /// mount the filter and serve it until the session kills this process.
 /// Returns the exit code.
 pub(crate) fn serve() -> i32 {
-    // Die with the session process, so a filter never outlives it.
+    // Die with the session process, so a filter never outlives it. The
+    // signal comes when the thread that started this process exits, which
+    // is the session's main thread.
     // SAFETY: prctl(PR_SET_PDEATHSIG) takes an option and a signal number as
     // integers and touches no memory. SIGKILL is a valid signal.
     let ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };

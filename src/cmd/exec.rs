@@ -732,10 +732,7 @@ fn start_filter(
         source: host_path.into(),
         mountpoint,
         hide: Vec::new(),
-        read_only: redan::filter::BUILTIN_READ_ONLY
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        read_only: redan::filter::builtin_read_only(),
         audit_log: audit_log_path.map(PathBuf::from),
     };
     FilterProcess::start(&config).unwrap_or_else(|e| {

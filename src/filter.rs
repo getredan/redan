@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -33,18 +33,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, audit};
 
-/// Paths the host runs or reads as configuration without asking, so a
-/// hijacked agent could plant code there that runs as you. They're read-only
-/// in every session.
+/// Paths the host runs or reads as configuration without asking.
+///
+/// A hijacked agent could plant code there that runs as you, so they're
+/// read-only in every session, together with every `.git` directory (see
+/// [`builtin_read_only`]).
 pub const BUILTIN_READ_ONLY: &[&str] = &[
-    "/.git/hooks",
-    "/.git/config",
-    "/.git/modules/**/hooks",
-    "/.git/modules/**/config",
-    ".envrc",
+    ".envrc*",
     "**/.vscode/tasks.json",
     "**/.vscode/settings.json",
+    "*.code-workspace",
+    "**/.devcontainer/",
     "**/.claude/settings*.json",
+    "**/.claude/hooks/",
     ".mcp.json",
     ".codex/",
     ".opencode/",
@@ -52,12 +53,64 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     "redan.toml",
     ".pre-commit-config.yaml",
     ".husky/",
+    "lefthook*.yml",
+    ".lefthook*.yml",
+    ".lefthook/",
     "mise.toml",
     "mise.*.toml",
     ".mise.toml",
     ".mise.*.toml",
+    "**/.mise/",
+    "/mise/config.toml",
     "**/.config/mise/",
+    "**/.config/mise.toml",
 ];
+
+/// What git writes inside a `.git` directory or a submodule's git
+/// directory. Everything else there, `config`, `hooks`, `commondir`,
+/// `info` and `worktrees` among it, decides what git runs on the host.
+const GIT_WRITES: &[&str] = &[
+    "objects",
+    "refs",
+    "logs",
+    "index",
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "MERGE_HEAD",
+    "MERGE_MSG",
+    "MERGE_MODE",
+    "MERGE_RR",
+    "AUTO_MERGE",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_*",
+    "COMMIT_EDITMSG",
+    "SQUASH_MSG",
+    "TAG_EDITMSG",
+    "packed-refs",
+    "shallow",
+    "index.*",
+    "*.lock",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "rr-cache",
+    "gc.pid",
+    "gc.log",
+];
+
+/// [`BUILTIN_READ_ONLY`], plus every `.git` directory at any depth and every
+/// submodule's git directory, except for [`GIT_WRITES`].
+#[must_use]
+pub fn builtin_read_only() -> Vec<String> {
+    let mut patterns: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
+    patterns.push("**/.git".to_string());
+    for git_dir in ["**/.git", "**/.git/modules/**"] {
+        patterns.extend(GIT_WRITES.iter().map(|path| format!("!{git_dir}/{path}")));
+    }
+    patterns
+}
 
 /// Hide and read-only rules, as gitignore-style patterns relative to the
 /// share's root.
@@ -65,14 +118,16 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
 /// A pattern without a `/`, or with one only at the end, matches at any
 /// depth. Any other pattern is anchored at the root, and a leading `/` only
 /// makes that explicit. `*` doesn't cross a `/`, `**` does, and a pattern also
-/// covers everything below what it matches.
+/// covers everything below what it matches. A read-only pattern starting
+/// with `!` makes what it matches writable again.
 pub struct Rules {
     hide: GlobSet,
     read_only: GlobSet,
-    /// The directories above each read-only pattern. Renaming or removing
-    /// one would move the protected paths below it away and let the guest
-    /// put its own in place.
-    read_only_parents: GlobSet,
+    writable: GlobSet,
+    /// The directories above each anchored hide or read-only pattern.
+    /// Renaming or removing one would move what's below it out of the
+    /// rule's reach, and let the guest put its own in place.
+    parents: GlobSet,
 }
 
 /// The glob a pattern turns into, with the leading `/` and trailing `/`
@@ -113,19 +168,30 @@ impl Rules {
     ///
     /// Returns a message naming the pattern if one isn't a valid glob.
     pub fn new(hide: &[String], read_only: &[String]) -> Result<Self, String> {
-        let parents = read_only.iter().flat_map(|pattern| {
-            let base = base_glob(pattern);
-            let parts: Vec<&str> = base.split('/').collect();
-            (1..parts.len())
-                .map(|n| parts[..n].join("/"))
-                .filter(|parent| parent != "**")
-                .map(|parent| (pattern.as_str(), parent))
-                .collect::<Vec<_>>()
-        });
+        let (writable, read_only): (Vec<&String>, Vec<&String>) = read_only
+            .iter()
+            .partition(|pattern| pattern.starts_with('!'));
+        let parents = hide
+            .iter()
+            .chain(read_only.iter().copied())
+            .flat_map(|pattern| {
+                let base = base_glob(pattern);
+                let parts: Vec<&str> = base.split('/').collect();
+                (1..parts.len())
+                    .map(|n| parts[..n].join("/"))
+                    .filter(|parent| parent != "**")
+                    .map(|parent| (pattern.as_str(), parent))
+                    .collect::<Vec<_>>()
+            });
         Ok(Self {
             hide: glob_set(hide.iter().flat_map(|p| with_children(p)))?,
             read_only: glob_set(read_only.iter().flat_map(|p| with_children(p)))?,
-            read_only_parents: glob_set(parents)?,
+            writable: glob_set(
+                writable
+                    .iter()
+                    .flat_map(|p| with_children(p.strip_prefix('!').unwrap_or(p))),
+            )?,
+            parents: glob_set(parents)?,
         })
     }
 
@@ -138,14 +204,14 @@ impl Rules {
     /// Whether `path`, relative to the root, is read-only.
     #[must_use]
     pub fn read_only(&self, path: &str) -> bool {
-        self.read_only.is_match(path)
+        self.read_only.is_match(path) && !self.writable.is_match(path)
     }
 
     /// Whether `path` mustn't be created, removed or renamed: it's
-    /// read-only, or it's a directory above something read-only.
+    /// read-only, or it's a directory above something a rule covers.
     #[must_use]
     pub fn fixed(&self, path: &str) -> bool {
-        self.read_only(path) || self.read_only_parents.is_match(path)
+        self.read_only(path) || self.parents.is_match(path)
     }
 }
 
@@ -327,11 +393,10 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     }
 
     fn report(&self, path: &str, op: &str, reason: &str) {
-        let first = self
-            .reported
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(path.to_string());
+        let first = {
+            let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
+            reported.len() < MAX_REPORTED && reported.insert(path.to_string())
+        };
         if first {
             log::info!("project filter refused {op} on {path}: {reason}");
             audit(
@@ -365,27 +430,98 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
         Ok(())
     }
 
-    fn rename_known(&self, old: &str, new: &str) {
-        let prefix = format!("{old}/");
+    /// Move the paths the filter knows from `old` to `new`, and the other
+    /// way round too when `exchange` says the two swapped places.
+    fn rename_known(&self, old: &str, new: &str, exchange: bool) {
+        let rename = |path: &str, from: &str, to: &str| {
+            if path == from {
+                Some(to.to_string())
+            } else {
+                path.strip_prefix(&format!("{from}/"))
+                    .map(|rest| format!("{to}/{rest}"))
+            }
+        };
         let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
         for entry in known.values_mut() {
-            if entry.path == old {
-                entry.path = new.to_string();
-            } else if let Some(rest) = entry.path.strip_prefix(&prefix) {
-                entry.path = format!("{new}/{rest}");
+            let moved = rename(&entry.path, old, new)
+                .or_else(|| exchange.then(|| rename(&entry.path, new, old)).flatten());
+            if let Some(moved) = moved {
+                entry.path = moved;
             }
         }
     }
 
-    fn join(dir: &str, name: &[u8]) -> String {
-        let name = String::from_utf8_lossy(name);
-        if dir.is_empty() {
-            name.into_owned()
+    /// `dir/name`, or `None` for a name that isn't UTF-8, which `lookup`
+    /// refuses and listings leave out.
+    fn join(dir: &str, name: &[u8]) -> Option<String> {
+        let name = std::str::from_utf8(name).ok()?;
+        Some(if dir.is_empty() {
+            name.to_string()
         } else {
             format!("{dir}/{name}")
+        })
+    }
+
+    /// Refuse a symlink at `path` to `target` that a host tool following it
+    /// could use to read or write somewhere the rules protect: an absolute
+    /// target, one that climbs out of the share, or one that names a hidden
+    /// or fixed path. Git never makes links inside `.git`, so none go there.
+    fn check_symlink(&self, path: &str, target: &CStr) -> io::Result<()> {
+        if in_git_dir(path) {
+            self.report(path, "symlink", "read_only");
+            return Err(err(libc::EACCES));
+        }
+        let resolved = target.to_str().ok().and_then(|target| {
+            if target.starts_with('/') {
+                return None;
+            }
+            let mut parts: Vec<&str> = path.split('/').collect();
+            parts.pop();
+            for part in target.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop()?;
+                    }
+                    name => parts.push(name),
+                }
+            }
+            Some(parts.join("/"))
+        });
+        match resolved {
+            Some(resolved) if !self.rules.hidden(&resolved) && !self.rules.fixed(&resolved) => {
+                Ok(())
+            }
+            _ => {
+                self.report(path, "symlink", "link_target");
+                Err(err(libc::EACCES))
+            }
         }
     }
+
+    /// Refuse to change a regular file with more than one link: another
+    /// name for it could be a protected path, and the filter only knows the
+    /// name the guest used.
+    fn check_single_link(&self, ctx: &Context, inode: u64, path: &str, op: &str) -> io::Result<()> {
+        let (attr, _) = self.inner.getattr(ctx, inode, None)?;
+        if attr.st_mode & libc::S_IFMT == libc::S_IFREG && attr.st_nlink > 1 {
+            self.report(path, op, "hard_link");
+            return Err(err(libc::EACCES));
+        }
+        Ok(())
+    }
 }
+
+/// Whether `path` is inside a `.git` directory.
+fn in_git_dir(path: &str) -> bool {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    parts.contains(&".git")
+}
+
+/// Most paths the filter reports once, so a loop over a hidden dir doesn't
+/// flood the audit log. Past this many it stops remembering them.
+const MAX_REPORTED: usize = 10_000;
 
 impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
     type Inode = u64;
@@ -439,7 +575,9 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         handle: Option<u64>,
         valid: SetattrValid,
     ) -> io::Result<(stat64, Duration)> {
-        self.check_write(&self.path(inode)?, "setattr")?;
+        let path = self.path(inode)?;
+        self.check_write(&path, "setattr")?;
+        self.check_single_link(ctx, inode, &path, "setattr")?;
         attr.st_mode &= !SETID;
         self.inner.setattr(ctx, inode, attr, handle, valid)
     }
@@ -457,6 +595,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
     ) -> io::Result<Entry> {
         let path = self.child(parent, name)?;
         self.check_write(&path, "symlink")?;
+        self.check_symlink(&path, linkname)?;
         let entry = self.inner.symlink(ctx, linkname, parent, name)?;
         self.remember(entry.inode, path);
         Ok(entry)
@@ -473,6 +612,16 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
     ) -> io::Result<Entry> {
         let path = self.child(parent, name)?;
         self.check_write(&path, "mknod")?;
+        // A FIFO or device in the project could hang or misdirect host
+        // tools that open it. Sockets and plain files are fine.
+        if matches!(
+            mode & libc::S_IFMT,
+            libc::S_IFIFO | libc::S_IFCHR | libc::S_IFBLK
+        ) || in_git_dir(&path)
+        {
+            self.report(&path, "mknod", "special_file");
+            return Err(err(libc::EACCES));
+        }
         let entry = self
             .inner
             .mknod(ctx, parent, name, mode & !SETID, rdev, umask)?;
@@ -520,14 +669,23 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         self.check_write(&new, "rename")?;
         self.inner
             .rename(ctx, olddir, oldname, newdir, newname, flags)?;
-        self.rename_known(&old, &new);
+        self.rename_known(&old, &new, flags & libc::RENAME_EXCHANGE != 0);
         Ok(())
     }
 
     fn link(&self, ctx: &Context, inode: u64, newparent: u64, newname: &CStr) -> io::Result<Entry> {
         self.check_write(&self.path(inode)?, "link")?;
+        let source = self.path(inode)?;
         let path = self.child(newparent, newname)?;
         self.check_write(&path, "link")?;
+        // Git moves new objects into place with a hard link from a temporary
+        // file next to them. A link from anywhere else could make a file git
+        // writes on the host, like `COMMIT_EDITMSG`, another name for a
+        // project file.
+        if in_git_dir(&path) && !in_git_dir(&source) {
+            self.report(&path, "link", "read_only");
+            return Err(err(libc::EACCES));
+        }
         let entry = self.inner.link(ctx, inode, newparent, newname)?;
         self.remember(entry.inode, path);
         Ok(entry)
@@ -547,6 +705,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         }
         if wants_write(flags) {
             self.check_write(&path, "open")?;
+            self.check_single_link(ctx, inode, &path, "open")?;
         }
         self.inner.open(ctx, inode, flags, fuse_flags)
     }
@@ -700,10 +859,9 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         self.inner
             .readdir(ctx, inode, handle, size, offset, &mut |entry: DirEntry| {
                 // Any non-zero count tells the passthrough to carry on.
-                if self.rules.hidden(&Self::join(&dir, entry.name)) {
-                    Ok(1)
-                } else {
-                    add_entry(entry)
+                match Self::join(&dir, entry.name) {
+                    Some(path) if !self.rules.hidden(&path) => add_entry(entry),
+                    _ => Ok(1),
                 }
             })
     }
@@ -726,8 +884,8 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
             offset,
             &mut |dir_entry: DirEntry, entry: Entry| {
                 let dot = matches!(dir_entry.name, b"." | b"..");
-                let path = Self::join(&dir, dir_entry.name);
-                if !dot && self.rules.hidden(&path) {
+                let path = Self::join(&dir, dir_entry.name).unwrap_or_default();
+                if !dot && (path.is_empty() || self.rules.hidden(&path)) {
                     // The passthrough took a lookup for this entry that the
                     // kernel will never get, and so never forget.
                     self.inner.forget(ctx, entry.inode, 1);
@@ -835,18 +993,15 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
     fn notify_reply(&self) -> io::Result<()> {
         self.inner.notify_reply()
     }
-}
 
-/// Whether `mountpoint` is still served by a filter, as far as the mount
-/// table says.
-#[must_use]
-pub fn is_mounted(mountpoint: &Path) -> bool {
-    std::fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
-        mounts
-            .lines()
-            .filter_map(|line| line.split(' ').nth(1))
-            .any(|mounted| Path::new(mounted) == mountpoint)
-    })
+    /// The filter runs as you, so files the guest creates are yours
+    /// whatever user asked for them. With uid 0 the passthrough doesn't try
+    /// to switch to the caller's uid and back, which only works as root.
+    fn id_remap(&self, ctx: &mut Context) -> io::Result<()> {
+        ctx.uid = 0;
+        ctx.gid = 0;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -902,12 +1057,26 @@ mod tests {
 
     #[test]
     fn builtin_list_covers_what_the_host_runs() {
-        let builtin: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
-        let rules = Rules::new(&[], &builtin).unwrap();
+        let rules = Rules::new(&[], &builtin_read_only()).unwrap();
         for path in [
             ".git/hooks/pre-commit",
             ".git/config",
+            ".git/config.worktree",
+            ".git/commondir",
+            ".git/info/attributes",
+            ".git/worktrees/x/commondir",
             ".git/modules/vendor/lib/hooks/post-checkout",
+            ".git/modules/vendor/lib/config",
+            "vendor/x/.git/hooks/pre-commit",
+            "sub/.git",
+            "sub/.git/config",
+            ".envrc.local",
+            ".devcontainer/devcontainer.json",
+            "app.code-workspace",
+            ".claude/hooks/check.sh",
+            "lefthook.yml",
+            "mise/config.toml",
+            ".mise/config.toml",
             ".envrc",
             "web/.envrc",
             ".vscode/tasks.json",
@@ -929,11 +1098,43 @@ mod tests {
         for path in [
             "src/main.rs",
             ".git/HEAD",
+            ".git/index",
+            ".git/index.lock",
             ".git/objects/ab/cdef",
+            ".git/refs/heads/main",
+            ".git/logs/HEAD",
+            ".git/COMMIT_EDITMSG",
+            ".git/modules/vendor/lib/objects/ab/cd",
+            "vendor/x/.git/refs/heads/main",
             ".claude/commands/x.md",
         ] {
             assert!(!rules.fixed(path), "{path}");
         }
+    }
+
+    /// Renaming a parent would take an anchored hidden path out of its
+    /// rule's reach.
+    #[test]
+    fn the_directories_above_an_anchored_hide_pattern_are_fixed() {
+        let rules = rules(&["config/local.toml"], &[]);
+        assert!(rules.fixed("config"));
+        assert!(!rules.fixed("config/other.toml"));
+    }
+
+    #[test]
+    fn a_bang_pattern_makes_part_of_a_read_only_path_writable() {
+        let rules = rules(&[], &["/build/", "!/build/cache"]);
+        assert!(rules.read_only("build/out.txt"));
+        assert!(!rules.read_only("build/cache/x"));
+        assert!(rules.read_only("build"));
+    }
+
+    #[test]
+    fn in_git_dir_looks_at_the_parents_only() {
+        assert!(in_git_dir(".git/x"));
+        assert!(in_git_dir("sub/.git/hooks/x"));
+        assert!(!in_git_dir(".git"));
+        assert!(!in_git_dir("src/x"));
     }
 
     #[test]
