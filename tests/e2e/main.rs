@@ -17,6 +17,8 @@
 //! a terminal, so the interactive session you get from a bare
 //! `redan run claude` isn't covered. The trust prompt is, through `script`.
 
+mod escapes;
+
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::PathBuf;
@@ -79,7 +81,7 @@ impl Sandbox {
         assert!(kvm.is_ok(), "KVM required: {kvm:?}");
         assert!(
             redan::image::list().iter().any(|name| name == image),
-            "{image} image not found, see the top of tests/e2e.rs for how to create it"
+            "{image} image not found, see the top of tests/e2e/main.rs for how to create it"
         );
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("project")).unwrap();
