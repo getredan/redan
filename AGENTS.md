@@ -9,7 +9,7 @@ Secure, local-first AI agent execution environment. Rust + libkrun microVMs + ne
 
 ## Dev Setup
 
-Requires: Rust 1.99 (pinned in `rust-toolchain.toml`), libkrun 1.17+, KVM (`/dev/kvm`), Docker, curl, mise.
+Requires: Rust 1.99 (pinned in `rust-toolchain.toml`), libkrun 1.17+, KVM (`/dev/kvm`), fuse3 (`fusermount3`), Docker, curl, mise.
 
 ```bash
 mise trust
@@ -84,10 +84,12 @@ internet (only allowed hosts)
 
 | Module | What |
 |--------|------|
+| `audit.rs` | Session audit log: JSON lines from the proxy and the project filter |
 | `ca.rs` | Ephemeral MITM CA, per-hostname leaf certs |
 | `config.rs` | `redan.toml` parsing: `[secrets]`, `[network]`, `[mount]`, `[env]` |
 | `dns.rs` | Synthetic DNS (A queries -> gateway IP) |
 | `error.rs` | Error types |
+| `filter.rs` | Project filter: FUSE passthrough with hide and read-only rules, served by `redan fuse-filter` |
 | `ffi.rs` | libkrun FFI bindings |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
 | `net.rs` | smoltcp Device for virtio-net socket |

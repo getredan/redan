@@ -15,7 +15,7 @@
 /// The poll loop shuttles encrypted bytes between smoltcp TCP sockets
 /// and per-connection channels. No manual TLS state machine.
 use std::collections::HashMap;
-use std::io::{BufWriter, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
 
+use crate::audit::{AuditLog, audit};
 use crate::ca::{self, MitmCa, MitmCertResolver};
 use crate::dns;
 use crate::net::VirtioNetDevice;
@@ -168,49 +169,6 @@ const MAX_RESPONSE_SIZE: usize = 256 * 1024 * 1024;
 /// 128 connections = ~1GB stack memory worst case.
 const MAX_CONNECTIONS: usize = 128;
 
-/// Shared audit log writer. None = no audit logging.
-type AuditLog = Option<Arc<Mutex<BufWriter<std::fs::File>>>>;
-
-/// OWASP-style severity for an audit event. Denied access and anomalies are
-/// warnings; normal activity is info. Kept in one place so the classification
-/// stays consistent across all events.
-fn event_severity(event: &str) -> &'static str {
-    match event {
-        "reject" | "warn" => "warning",
-        _ => "info",
-    }
-}
-
-/// Write a JSON-lines audit event. Logs a warning on write failure.
-///
-/// Flushes after each event so the log is tailable in real time (`redan
-/// logs`) and durable if the VM dies mid-session. Events are per-connection,
-/// not per-packet, so the flush cost is negligible.
-fn audit(log: &AuditLog, event: &str, fields: &[(&str, &str)]) {
-    let Some(log) = log else { return };
-    let ts = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    let mut map = serde_json::Map::new();
-    map.insert("ts".into(), serde_json::Value::String(ts));
-    map.insert("event".into(), serde_json::Value::String(event.into()));
-    map.insert(
-        "severity".into(),
-        serde_json::Value::String(event_severity(event).into()),
-    );
-    for (k, v) in fields {
-        map.insert((*k).into(), serde_json::Value::String((*v).into()));
-    }
-    if let Ok(mut w) = log.lock() {
-        let wrote = serde_json::to_writer(&mut *w, &serde_json::Value::Object(map)).is_ok()
-            && writeln!(w).is_ok()
-            && w.flush().is_ok();
-        if !wrote {
-            log::warn!("failed to write audit event: {event}");
-        }
-    }
-}
-
 fn reap_done(connections: &mut HashMap<SocketHandle, ProxyConn>, sockets: &mut SocketSet) {
     connections.retain(|handle, conn| {
         if conn.state == ConnState::Done {
@@ -284,15 +242,10 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
     let discovered: DiscoveredHosts = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
 
     let audit_log: AuditLog = audit_log_path.map(|path| {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .unwrap_or_else(|e| {
-                eprintln!("cannot open audit log {path}: {e}");
-                std::process::exit(1);
-            });
-        Arc::new(Mutex::new(BufWriter::new(file)))
+        crate::audit::open(std::path::Path::new(path)).unwrap_or_else(|e| {
+            eprintln!("cannot open audit log {path}: {e}");
+            std::process::exit(1);
+        })
     });
 
     let mut device = match VirtioNetDevice::new(host_sock) {

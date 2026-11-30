@@ -40,6 +40,8 @@ getrandom = "0.4"
 base64 = "0.22.1"
 # Already in the tree via rustls; used directly for SHA-256 of trusted configs.
 ring = "0.17"
+globset = "0.4.22"
+fuse-backend-rs = { version = "0.14", default-features = false, features = ["fusedev"] }
 
 [features]
 test-support = []

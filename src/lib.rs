@@ -21,6 +21,7 @@ pub fn check_kvm() -> std::io::Result<()> {
     Ok(())
 }
 
+pub mod audit;
 pub mod auto_detect;
 pub mod browser;
 pub mod ca;
@@ -30,6 +31,7 @@ pub mod error;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_upstream;
 pub mod ffi;
+pub mod filter;
 pub mod image;
 pub mod image_meta;
 pub mod logfmt;

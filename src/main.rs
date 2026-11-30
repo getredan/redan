@@ -307,6 +307,10 @@ enum Cli {
         /// Path to the config (default: ./redan.toml)
         path: Option<String>,
     },
+
+    /// Serve a session's project filter. A session starts this itself.
+    #[command(hide = true)]
+    FuseFilter,
 }
 
 #[derive(clap::Subcommand)]
@@ -519,6 +523,7 @@ fn main() {
         Cli::Init { claude } => cmd::init::run(claude),
         Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref()),
         Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref()),
+        Cli::FuseFilter => std::process::exit(cmd::filter::serve()),
         Cli::Sessions { action } => match action {
             None => {
                 let sessions = session::list_sessions();

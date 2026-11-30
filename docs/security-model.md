@@ -10,6 +10,16 @@ and are injected into HTTP requests at the network layer.
 
 - **Secret exfiltration via file system**: secrets never touch the guest
   filesystem. The guest sees placeholder tokens in environment variables.
+- **Planting files the host runs**: the project is shared read-write, so
+  the guest could write a git hook, `.claude/settings.json`, `.mcp.json`,
+  `.envrc` or a VS Code task that runs as you on the host later. Every
+  project share goes through a FUSE filter on the host
+  (`redan fuse-filter`), and libkrun shares the filter's mount instead of
+  the directory. The filter checks each lookup, create, rename and link
+  against a built-in read-only list (`filter::BUILTIN_READ_ONLY`), so it
+  also refuses paths that don't exist yet, renames of the directories above
+  them, and setuid bits. Each refusal is an `fs_deny` audit event. If the
+  filter dies, the guest gets `ENOTCONN`, not the unfiltered directory.
 - **Changes to the image**: every session of an image shares its
   directory, so the guest gets it read-only, as the lower layer of an
   overlay with a tmpfs on top. The session can write anywhere, and none of

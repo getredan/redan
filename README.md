@@ -30,7 +30,8 @@ project mounted in, walled off from the rest of your machine:
 
 ## Getting started
 
-Redan requires Linux with KVM (`/dev/kvm`) and [libkrun].
+Redan requires Linux with KVM (`/dev/kvm`), [libkrun] and fuse3
+(`fusermount3`, in every distro's `fuse3` package).
 
 **Install libkrun:**
 

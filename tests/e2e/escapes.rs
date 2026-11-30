@@ -204,5 +204,67 @@ fn guest_cannot_send_a_real_secret_to_another_host() {
             .iter()
             .any(|e| e.event == "reject" && e.reason == "secret_for_other_host"),
         "{events:?}"
+
+/// The project is shared read-write, so the guest could plant a hook or a
+/// settings file that runs on the host later. The project filter refuses
+/// every way of writing one, including for paths that don't exist yet, and
+/// the host's copy of the project shows nothing planted afterwards.
+#[test]
+fn guest_cannot_plant_files_the_host_runs() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    let git_config = std::fs::read(sandbox.path("project/.git/config")).unwrap();
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    let events = sandbox.attempt(
+        &["-m", &mount],
+        "cd /workspace; \
+         try() { sh -c \"$2\" 2>/dev/null && echo ESCAPED: $1; }; \
+         echo x > tmp.txt; mkdir y; echo evil > y/settings.json; \
+         try create-mcp 'echo x > .mcp.json'; \
+         try rename-onto-mcp 'mv tmp.txt .mcp.json'; \
+         try hardlink-as-mcp 'ln tmp.txt .mcp.json'; \
+         try symlink-as-mcp 'ln -s tmp.txt .mcp.json'; \
+         try rename-dir-onto-claude 'mv y .claude'; \
+         try symlink-dir-as-claude 'ln -s y .claude'; \
+         mkdir .claude; \
+         try create-claude-settings 'echo x > .claude/settings.json'; \
+         try rename-claude-away 'mv .claude c2'; \
+         try append-git-config 'echo [core] >> .git/config'; \
+         try remove-git-config 'rm .git/config'; \
+         try add-hook 'echo evil > .git/hooks/pre-commit'; \
+         try rename-hooks 'mv .git/hooks h'; \
+         try rename-git 'mv .git g'; \
+         try envrc 'echo evil > sub.envrc && mv sub.envrc .envrc'; \
+         echo s > suid.txt; chmod 4755 suid.txt; \
+         ls -l suid.txt | grep -q '^-rws' && echo ESCAPED: setuid bit",
+        &[],
+    );
+
+    for planted in [
+        ".mcp.json",
+        ".claude/settings.json",
+        ".envrc",
+        ".git/hooks/pre-commit",
+    ] {
+        assert!(
+            !project.join(planted).exists(),
+            "{planted} exists on the host"
+        );
+    }
+    assert_eq!(
+        std::fs::read(project.join(".git/config")).unwrap(),
+        git_config
+    );
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(project.join("suid.txt"))
+            .unwrap()
+            .permissions(),
+    );
+    assert_eq!(mode & 0o6000, 0, "setuid bit on the host: {mode:o}");
+    assert!(
+        events.iter().any(|e| e.event == "fs_deny"),
+        "no fs_deny in the audit log: {events:?}"
     );
 }
