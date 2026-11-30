@@ -23,53 +23,60 @@ pub(crate) enum LogDestination {
     SessionFile,
 }
 
-pub(crate) struct ExecConfig<'a> {
-    pub rootfs: &'a str,
-    pub command: &'a str,
+/// Everything a session needs, assembled once from config, agent profile and
+/// flags before anything runs. A detached session gets it serialized.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LaunchRequest {
+    /// The agent profile the session runs, like `claude`, if any.
+    pub agent: Option<String>,
+    pub rootfs: String,
+    pub command: String,
     pub interactive: bool,
     pub timeout_secs: u64,
-    pub secret_specs: &'a [String],
-    pub allow_host_specs: &'a [String],
-    pub forward_specs: &'a [String],
-    pub mount_specs: &'a [String],
-    pub audit_log_path: Option<&'a str>,
-    pub image_name: Option<&'a str>,
-    pub guest_env: &'a BTreeMap<String, String>,
+    pub secret_specs: Vec<String>,
+    pub allow_host_specs: Vec<String>,
+    pub forward_specs: Vec<String>,
+    pub mount_specs: Vec<String>,
+    pub audit_log_path: Option<String>,
+    pub image_name: Option<String>,
+    pub guest_env: BTreeMap<String, String>,
     pub discover: bool,
-    pub session_name: Option<&'a str>,
-    /// Pre-existing session ID (for daemon mode). If None, creates a new session.
-    pub session_id: Option<&'a str>,
+    pub session_name: Option<String>,
     /// Run the user command as this OS user (via `runuser`).
-    pub run_as: Option<&'a str>,
+    pub run_as: Option<String>,
     /// Host files to copy into the guest before the user command runs, as
     /// `(host_path, guest_dir, filename)`, owned by `run_as` when it's set.
     /// Used for credentials the agent reads from a file.
-    pub stage_files: &'a [(PathBuf, String, String)],
+    pub stage_files: Vec<(PathBuf, String, String)>,
     /// `[files] hide`: paths in the project the guest can't see.
-    pub hide: &'a [String],
+    pub hide: Vec<String>,
     /// `[files] read_only`: paths the guest can't change, on top of
-    /// `filter::BUILTIN_READ_ONLY`.
-    pub read_only: &'a [String],
-    /// Session file whenever stdin is a TTY, to avoid interleaving with guest output.
-    pub log_destination: LogDestination,
+    /// `filter::builtin_read_only`.
+    pub read_only: Vec<String>,
     /// Launch headless Chrome with CDP and an allowlist proxy.
     pub browser: bool,
 }
 
-/// Run a sandboxed VM session to completion.
-/// Returns the guest exit code, which the caller should propagate.
+/// Run a sandboxed VM session for `cfg` to completion. A detached session's
+/// daemon passes the session it was given as `existing_session`, and logs go to
+/// `log_destination`. Returns the guest exit code, which the caller should
+/// propagate.
 #[expect(
     clippy::too_many_lines,
     reason = "one session lifecycle (setup, boot, wait, teardown) sharing session, proxy and VM state"
 )]
-pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
+pub(crate) fn run(
+    cfg: &LaunchRequest,
+    existing_session: Option<&str>,
+    log_destination: LogDestination,
+) -> i32 {
     // Create or reuse session
-    let session_id = cfg.session_id.map_or_else(session::new_id, Into::into);
-    if cfg.session_id.is_some() && !session::valid_session_id(&session_id) {
+    let session_id = existing_session.map_or_else(session::new_id, Into::into);
+    if existing_session.is_some() && !session::valid_session_id(&session_id) {
         eprintln!("invalid session ID: {session_id}");
         std::process::exit(1);
     }
-    let mut meta = if cfg.session_id.is_some() {
+    let mut meta = if existing_session.is_some() {
         // Daemon mode: reload existing metadata (written by exec_detached)
         let meta_path = session::session_dir(&session_id).join("meta.json");
         let json = std::fs::read_to_string(&meta_path).unwrap_or_else(|e| {
@@ -81,9 +88,10 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
             std::process::exit(1);
         })
     } else {
-        let mut m = session::SessionMeta::new(&session_id, cfg.image_name, Some(cfg.command));
-        m.name = cfg.session_name.map(Into::into);
-        if let Some(p) = cfg.audit_log_path {
+        let mut m =
+            session::SessionMeta::new(&session_id, cfg.image_name.as_deref(), Some(&cfg.command));
+        m.name.clone_from(&cfg.session_name);
+        if let Some(p) = &cfg.audit_log_path {
             m.set_audit_log(p);
         }
         if let Err(e) = m.save() {
@@ -94,7 +102,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     log::info!("session {session_id} started");
 
     // Redirect logs to a file so they don't interleave with guest output.
-    if cfg.log_destination == LogDestination::SessionFile {
+    if log_destination == LogDestination::SessionFile {
         let log_path = session::session_dir(&session_id).join("redan.log");
         eprintln!("session: {session_id} (logs: {})", log_path.display());
         crate::redirect_logs_to_file(&log_path);
@@ -102,10 +110,10 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
 
     // Use session audit log if no explicit --audit-log
     let session_audit = session::audit_log_path(&session_id);
-    let audit_log_path = cfg.audit_log_path.map_or_else(
-        || session_audit.to_string_lossy().into_owned(),
-        str::to_string,
-    );
+    let audit_log_path = cfg
+        .audit_log_path
+        .clone()
+        .unwrap_or_else(|| session_audit.to_string_lossy().into_owned());
     let audit_log_path = Some(audit_log_path.as_str());
 
     let ca = MitmCa::generate().unwrap_or_else(|e| {
@@ -117,7 +125,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     // Parse secrets: generate placeholders, collect bindings
     let mut secrets: Vec<SecretBinding> = Vec::new();
     let mut secret_env: Vec<(String, String)> = Vec::new();
-    for spec in cfg.secret_specs {
+    for spec in &cfg.secret_specs {
         match parse_secret(spec) {
             Ok((env_name, binding)) => {
                 log::info!(
@@ -211,7 +219,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     }
 
     // Validate run_as username before interpolating into shell commands
-    if let Some(user) = cfg.run_as
+    if let Some(user) = cfg.run_as.as_deref()
         && let Err(msg) = validate_username(user)
     {
         eprintln!("invalid --run-as username: {msg}");
@@ -229,17 +237,22 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
         ),
         vm::ca_install_commands(&format!("{}/ca.pem", vm::SESSION_SHARE)),
     ];
-    if let Some(user) = cfg.run_as {
+    if let Some(user) = cfg.run_as.as_deref() {
         session_script.push(ensure_user_command(user));
     }
     for (i, (_, guest_dir, filename)) in cfg.stage_files.iter().enumerate() {
-        session_script.push(stage_file_command(i, guest_dir, filename, cfg.run_as));
+        session_script.push(stage_file_command(
+            i,
+            guest_dir,
+            filename,
+            cfg.run_as.as_deref(),
+        ));
     }
     // `cd` runs after the boot script mounted the shares, so the cwd resolves
     // to the mounted directory (not the empty pre-mount inode); `runuser`
     // then inherits it.
     session_script.push(with_workdir(
-        wrap_run_as(cfg.command, cfg.run_as),
+        wrap_run_as(&cfg.command, cfg.run_as.as_deref()),
         workdir.as_deref(),
     ));
 
@@ -268,10 +281,11 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
 
     // The agent user's home lasts per project and image, see
     // `session::agent_home_dir`.
-    let home = cfg.run_as.map(|user| {
+    let home = cfg.run_as.as_deref().map(|user| {
         let project = cwd.as_deref().unwrap_or_else(|| Path::new("/"));
         // Another spelling of the same rootfs gets the same home.
-        let rootfs = std::fs::canonicalize(cfg.rootfs).unwrap_or_else(|_| cfg.rootfs.into());
+        let rootfs =
+            std::fs::canonicalize(&cfg.rootfs).unwrap_or_else(|_| cfg.rootfs.clone().into());
         (
             format!("/home/{user}"),
             session::agent_home_dir(&rootfs, project),
@@ -301,7 +315,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     let share_files = SessionShare {
         ca_pem: ca.ca_cert_pem(),
         policy: &templates::guest_policy(allowed_hosts.as_ref()),
-        stage_files: cfg.stage_files,
+        stage_files: &cfg.stage_files,
         boot_script: &vm::overlay_boot_script(
             &guest_mounts,
             home.as_ref().map(|(guest_home, _)| guest_home.as_str()),
@@ -324,7 +338,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     }
 
     // Add user-defined env vars from config
-    for (name, value) in cfg.guest_env {
+    for (name, value) in &cfg.guest_env {
         env.push(format!("{name}={value}"));
     }
 
@@ -338,7 +352,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     }
 
     let vm_config = vm::VmConfig {
-        rootfs: cfg.rootfs.into(),
+        rootfs: cfg.rootfs.clone(),
         vcpus: 4,
         ram_mib: 4096,
         command: vm::bootstrap_command(),
@@ -392,7 +406,7 @@ pub(crate) fn run(cfg: &ExecConfig<'_>) -> i32 {
     };
 
     let mut forwards: Vec<proxy::ForwardSpec> = Vec::new();
-    for spec in cfg.forward_specs {
+    for spec in &cfg.forward_specs {
         match proxy::parse_forward_spec(spec) {
             Ok(fwd) => {
                 if forwards.iter().any(|f| f.guest_port == fwd.guest_port) {
@@ -732,7 +746,7 @@ fn start_filter(
     session_id: &str,
     tag: &str,
     host_path: &str,
-    cfg: &ExecConfig<'_>,
+    cfg: &LaunchRequest,
     audit_log_path: Option<&str>,
 ) -> FilterProcess {
     let mountpoint = session::session_dir(session_id).join("fuse").join(tag);
@@ -743,7 +757,7 @@ fn start_filter(
     let config = FilterConfig {
         source: host_path.into(),
         mountpoint,
-        hide: cfg.hide.to_vec(),
+        hide: cfg.hide.clone(),
         // `launch` refuses `!` in config patterns, since one would make a
         // built-in read-only path writable. Only the built-in list has them.
         read_only: redan::filter::builtin_read_only()
