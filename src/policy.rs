@@ -115,11 +115,12 @@ pub fn load(path: &Path, owner: u32, checked_from: &Path) -> Result<Option<Loade
 
 fn check_owner(path: &Path, meta: &std::fs::Metadata, owner: u32) -> Result<(), String> {
     if meta.uid() != owner {
-        return Err(format!(
-            "{} belongs to uid {}, not {owner}",
-            path.display(),
-            meta.uid()
-        ));
+        let expected = if owner == 0 {
+            "root"
+        } else {
+            "the expected user"
+        };
+        return Err(format!("{} doesn't belong to {expected}", path.display()));
     }
     if meta.mode() & 0o022 != 0 {
         return Err(format!(
@@ -215,7 +216,7 @@ mod tests {
 
         let err = load(&path, uid + 1, dir.path()).unwrap_err();
 
-        assert!(err.contains(&format!("belongs to uid {uid}")), "{err}");
+        assert!(err.contains("doesn't belong to the expected user"), "{err}");
     }
 
     #[test]
