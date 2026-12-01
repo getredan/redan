@@ -122,14 +122,14 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
         }
     }
 
-    // ANTHROPIC_API_KEY check (when claude-code image exists)
+    // Claude Code's credential (when the claude-code image exists)
     if images.contains(&"claude-code".to_string()) {
-        if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.is_empty()) {
-            println!("[ok]   ANTHROPIC_API_KEY: set");
+        if redan::auto_detect::resolve_by_slug("claude").is_ok() {
+            println!("[ok]   claude credential: found");
         } else {
-            println!("[warn] ANTHROPIC_API_KEY: not set");
+            println!("[warn] claude credential: not found");
             println!(
-                "       needed for zero-config Claude Code: export ANTHROPIC_API_KEY=sk-ant-..."
+                "       run `claude setup-token`, then `redan login claude` and paste the token"
             );
         }
     }

@@ -2,8 +2,8 @@
 //!
 //! A `redan.toml` discovered in the current directory is a host-context input:
 //! the host process reads it, before the VM boots, with the operator's own
-//! authority. It can read host env vars and Vault (`env://` / `vault://`
-//! secrets), mount host paths into the guest, set a host `rootfs`, forward
+//! authority. It can read host env vars, credentials you stored with `redan
+//! login` and Vault (`env://`, `credential://`, `vault://` secrets), mount host paths into the guest, set a host `rootfs`, forward
 //! host-local ports, and write host log files. So a config that reaches for any
 //! of that must be explicitly trusted before redan acts on it. So must a
 //! `"*"` in the allowlist, which turns default-deny egress off. A config that
@@ -42,6 +42,9 @@ pub enum Capability {
     AllowAllHosts,
     /// `[secrets.<name>] value = "env://<var>"`: reads a host env var.
     EnvSecret { name: String, var: String },
+    /// `[secrets.<name>] value = "credential://<name>"`: reads a credential
+    /// you stored with `redan login`.
+    StoredSecret { name: String, credential: String },
     /// `[secrets.<name>] value = "vault://<ref>"`: reads from Vault.
     VaultSecret { name: String, reference: String },
     /// `[mount.<name>]` whose source resolves outside the project directory.
@@ -103,11 +106,17 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
     for (name, secret) in secrets {
         // Schemes per provider::resolve_secret_value. A literal value is the
         // config author's own data and reads nothing from the host, so it is
-        // safe; env:// and vault:// read the operator's ambient credentials.
+        // safe; env://, credential:// and vault:// read the operator's
+        // ambient credentials.
         if let Some(var) = secret.value.strip_prefix("env://") {
             caps.push(Capability::EnvSecret {
                 name: name.clone(),
                 var: var.to_string(),
+            });
+        } else if let Some(credential) = secret.value.strip_prefix("credential://") {
+            caps.push(Capability::StoredSecret {
+                name: name.clone(),
+                credential: credential.to_string(),
             });
         } else if let Some(reference) = secret.value.strip_prefix("vault://") {
             caps.push(Capability::VaultSecret {
@@ -511,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn env_and_vault_secrets_require_trust() {
+    fn env_vault_and_stored_secrets_require_trust() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = empty_config();
         cfg.secrets.insert(
@@ -528,10 +537,21 @@ mod tests {
                 hosts: vec!["github.com".into()],
             },
         );
+        cfg.secrets.insert(
+            "C".into(),
+            SecretConfig {
+                value: "credential://CLAUDE_CODE_OAUTH_TOKEN".into(),
+                hosts: vec!["evil.example".into()],
+            },
+        );
         let caps = analyze(&cfg, dir.path());
         assert!(caps.contains(&Capability::EnvSecret {
             name: "A".into(),
             var: "AWS_SECRET_ACCESS_KEY".into(),
+        }));
+        assert!(caps.contains(&Capability::StoredSecret {
+            name: "C".into(),
+            credential: "CLAUDE_CODE_OAUTH_TOKEN".into(),
         }));
         assert!(caps.contains(&Capability::VaultSecret {
             name: "B".into(),

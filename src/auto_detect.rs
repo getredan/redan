@@ -42,6 +42,7 @@ static TEST_AGENT: AgentDef = AgentDef {
     timeout_secs: 120,
     run_as: None,
     guest_env: &[],
+    login: "REDAN_TEST_AGENT_TOKEN",
     auth: &[AuthMethod::EnvSecret {
         env_var: "REDAN_TEST_AGENT_TOKEN",
         hosts: &["api.fake.test"],
@@ -70,6 +71,7 @@ static CLAUDE_CODE: AgentDef = AgentDef {
     // (API key over OAuth token). CLAUDE_CODE_OAUTH_TOKEN is the reliable
     // subscription path for sandboxes: a 1-year token from `claude
     // setup-token`. Both beat staging .credentials.json, which goes stale.
+    login: "CLAUDE_CODE_OAUTH_TOKEN",
     auth: &[
         AuthMethod::EnvSecret {
             env_var: "ANTHROPIC_API_KEY",
@@ -105,6 +107,7 @@ static PI: AgentDef = AgentDef {
         ("HOME", "/home/dev"),
         ("NODE_PATH", "/opt/agent/node_modules"),
     ],
+    login: "ANTHROPIC_API_KEY",
     auth: &[
         AuthMethod::EnvSecret {
             env_var: "ANTHROPIC_API_KEY",
@@ -142,6 +145,8 @@ pub struct AgentDef {
     pub run_as: Option<&'static str>,
     /// Extra guest env vars (set regardless of auth method).
     pub guest_env: &'static [(&'static str, &'static str)],
+    /// The `EnvSecret` that `redan login <slug>` stores by default.
+    pub login: &'static str,
     /// Credential supply methods, in priority order. The first method
     /// whose source is present (env var set, probe file exists) is used.
     pub auth: &'static [AuthMethod],
@@ -216,6 +221,9 @@ pub struct ResolvedAuth {
     pub method: &'static AuthMethod,
     /// For `StagedFiles`, the host dir the probe was found in.
     pub host_dir: Option<PathBuf>,
+    /// For `EnvSecret`, the value comes from the credential `redan login`
+    /// stored instead of the env var.
+    pub stored: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +297,8 @@ fn detect_one(agent: &'static AgentDef) -> Option<DetectedAgent> {
 }
 
 /// The agent's first available auth method: the first `EnvSecret` whose
-/// env var is set to a non-empty value, or the first `StagedFiles` whose
+/// env var is set to a non-empty value or that `redan login` stored a
+/// credential for, the env var first, or the first `StagedFiles` whose
 /// probe file exists under `$HOME`. `env` reads an env var and `home` is
 /// `$HOME` (both injected in tests).
 fn resolve_auth(
@@ -299,18 +308,25 @@ fn resolve_auth(
 ) -> Option<ResolvedAuth> {
     agent.auth.iter().find_map(|method| match method {
         AuthMethod::EnvSecret { env_var, .. } => {
-            env(env_var)
-                .filter(|v| !v.trim().is_empty())
-                .map(|_| ResolvedAuth {
-                    method,
-                    host_dir: None,
-                })
+            let from_env = env(env_var).is_some_and(|v| !v.trim().is_empty());
+            let stored = !from_env
+                && home.is_some_and(|home| {
+                    crate::provider::credentials_dir(home)
+                        .join(env_var)
+                        .exists()
+                });
+            (from_env || stored).then_some(ResolvedAuth {
+                method,
+                host_dir: None,
+                stored,
+            })
         }
         AuthMethod::StagedFiles { dir, probe, .. } => {
             let dir = home?.join(dir);
             dir.join(probe).exists().then_some(ResolvedAuth {
                 method,
                 host_dir: Some(dir),
+                stored: false,
             })
         }
     })
@@ -361,11 +377,19 @@ fn apply_auth(
             hosts,
             guest_env,
         } => {
-            messages.push(format!("Injecting {env_var} for {}", hosts.join(", ")));
+            let (source, value) = if auth.stored {
+                (" (from redan login)", format!("credential://{env_var}"))
+            } else {
+                ("", format!("env://{env_var}"))
+            };
+            messages.push(format!(
+                "Injecting {env_var}{source} for {}",
+                hosts.join(", ")
+            ));
             config.secrets.insert(
                 (*env_var).into(),
                 SecretConfig {
-                    value: format!("env://{env_var}"),
+                    value,
                     hosts: hosts.iter().map(|&h| h.into()).collect(),
                 },
             );
@@ -731,6 +755,30 @@ mod tests {
         assert_eq!(secret.hosts, vec!["api.anthropic.com"]);
         // No credentials file staged when an env token is present.
         assert!(auto.stage_files.is_empty(), "{:?}", auto.stage_files);
+    }
+
+    #[test]
+    fn stored_token_injects_as_secret_when_its_env_var_is_unset() {
+        let home = tempfile::tempdir().unwrap();
+        crate::provider::write_credential(home.path(), "CLAUDE_CODE_OAUTH_TOKEN", "tok").unwrap();
+
+        let detected = detect(&CLAUDE_CODE, |_| None, Some(home.path()), true).unwrap();
+        let auto = build_config(&detected);
+
+        let secret = auto.config.secrets.get("CLAUDE_CODE_OAUTH_TOKEN").unwrap();
+        assert_eq!(secret.value, "credential://CLAUDE_CODE_OAUTH_TOKEN");
+        assert_eq!(secret.hosts, vec!["api.anthropic.com"]);
+        let env_wins = detect(
+            &CLAUDE_CODE,
+            only("CLAUDE_CODE_OAUTH_TOKEN", "tok"),
+            Some(home.path()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            build_config(&env_wins).config.secrets["CLAUDE_CODE_OAUTH_TOKEN"].value,
+            "env://CLAUDE_CODE_OAUTH_TOKEN"
+        );
     }
 
     #[test]

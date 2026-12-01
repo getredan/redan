@@ -206,10 +206,11 @@ fn check_profile(
         .auth
         .iter()
         .filter_map(|method| match method {
-            AuthMethod::EnvSecret { env_var, hosts, .. } => {
-                Some(format!("{env_var}=env://{env_var}:{}", hosts.join(",")))
-            }
+            AuthMethod::EnvSecret { env_var, hosts, .. } => Some((env_var, hosts.join(","))),
             AuthMethod::StagedFiles { .. } => None,
+        })
+        .flat_map(|(env_var, hosts)| {
+            ["env", "credential"].map(|scheme| format!("{env_var}={scheme}://{env_var}:{hosts}"))
         })
         .collect();
     if let Some(spec) = request

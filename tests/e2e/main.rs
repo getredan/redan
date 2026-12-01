@@ -21,7 +21,7 @@ mod escapes;
 mod policy;
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -166,6 +166,12 @@ impl Sandbox {
     /// comes back as stdout. The `args` go through a shell, so keep them to
     /// plain words.
     fn redan_in_terminal(&self, args: &[&str], input: &str) -> Output {
+        self.redan_in_terminal_at_prompt(args, "", input)
+    }
+
+    /// Like [`Self::redan_in_terminal`], but type `input` only once redan
+    /// has printed `prompt`.
+    fn redan_in_terminal_at_prompt(&self, args: &[&str], prompt: &str, input: &str) -> Output {
         let command_line = format!("'{}' {}", env!("CARGO_BIN_EXE_redan"), args.join(" "));
         let _turn = vm_turn();
         let mut child = self
@@ -176,13 +182,26 @@ impl Sandbox {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !String::from_utf8_lossy(&seen).contains(prompt) {
+            let n = stdout.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&chunk[..n]);
+        }
         child
             .stdin
             .take()
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        child.wait_with_output().unwrap()
+        stdout.read_to_end(&mut seen).unwrap();
+        let mut out = child.wait_with_output().unwrap();
+        out.stdout = seen;
+        out
     }
 
     /// Run `git` in the project, without your git config.
@@ -317,6 +336,48 @@ fn secret_reaches_only_the_host_it_is_bound_to() {
             .iter()
             .any(|e| e.event == "inject" && e.host == "api.fake.test"),
         "{events:?}"
+    );
+}
+
+/// `redan login` stores the token you type without echoing it, and an agent
+/// session started without the env var injects it from there.
+#[test]
+fn login_stores_a_token_that_run_injects() {
+    let sandbox = Sandbox::new("test");
+    let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
+    let env = upstream.env(&sandbox.path("home")).unwrap();
+    let real = "e2e-login-token-3b8e";
+
+    let login = sandbox.redan_in_terminal_at_prompt(
+        &["login", "test"],
+        "REDAN_TEST_AGENT_TOKEN for Test agent: ",
+        &format!("{real}\n"),
+    );
+
+    assert!(login.status.success(), "{}", sandbox.explain(&login));
+    assert!(
+        !String::from_utf8_lossy(&login.stdout).contains(real),
+        "the token was echoed\n{}",
+        sandbox.explain(&login)
+    );
+    let out = sandbox.redan(
+        &[
+            "run",
+            "test",
+            "--timeout",
+            "60",
+            "--",
+            "-c",
+            "wget -q -O - --header X-Token:$REDAN_TEST_AGENT_TOKEN https://api.fake.test/agent",
+        ],
+        &env,
+    );
+    assert!(out.status.success(), "{}", sandbox.explain(&out));
+    let requests = upstream.requests_for("api.fake.test");
+    assert!(
+        requests.len() == 1 && requests[0].head.contains(&format!("X-Token: {real}")),
+        "{requests:#?}\n{}",
+        sandbox.explain(&out)
     );
 }
 

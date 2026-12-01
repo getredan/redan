@@ -93,7 +93,7 @@ internet (only allowed hosts)
 | `ffi.rs` | libkrun FFI bindings |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
 | `net.rs` | smoltcp Device for virtio-net socket |
-| `provider.rs` | Secret providers (literal, env, Vault KV v2) |
+| `provider.rs` | Secret providers (literal, env, stored credentials from `redan login`, Vault KV v2) |
 | `proxy.rs` | smoltcp event loop, connection state machine, host allowlist |
 | `rootfs.rs` | Host-side writes into a guest rootfs, kept inside it with `openat2(RESOLVE_IN_ROOT)` |
 | `secret.rs` | Injection and scrubbing |

@@ -66,12 +66,13 @@ redan doctor
 ## Run an agent (zero-config)
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
+claude setup-token     # prints a token that lasts a year
+redan login claude     # paste it, nothing is echoed
 cd ~/my-project
 redan run claude
 ```
 
-That's it. `redan run claude` picks up your API key, builds the
+That's it. `redan run claude` picks up your token, builds the
 `claude-code` image if needed, mounts the current directory, allows
 Anthropic's API hosts, drops privileges to a non-root user, and drops
 you into an interactive Claude Code session. It prints what it chose so
@@ -79,7 +80,7 @@ nothing is silent:
 
 ```text
   Using image: claude-code
-  Injecting ANTHROPIC_API_KEY for api.anthropic.com
+  Injecting CLAUDE_CODE_OAUTH_TOKEN (from redan login) for api.anthropic.com
   Mounting current directory → /workspace
 ```
 
@@ -91,11 +92,16 @@ redan run claude -- "fix the failing test in api/users.py"
 ```
 
 Git remote hosts are added to the network allowlist automatically so
-git push/pull works out of the box. No API key? For Claude subscription
-auth, set `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) and redan
-injects it like any other secret. It can also stage your `~/.claude`
-credentials into the VM, though on Linux those rotate and go stale, so the
-token is the reliable choice for unattended runs.
+git push/pull works out of the box.
+
+`redan login` keeps the token in `~/.config/redan/credentials`, readable
+only by you, so it doesn't sit in the environment of every process your
+shell starts. For an API key, run `redan login claude --env
+ANTHROPIC_API_KEY`. An env var you export (`ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN`) still wins over the stored credential, and
+either way the guest only sees a placeholder. redan can also stage your
+`~/.claude` credentials into the VM, though on Linux those rotate and go
+stale, so the token is the reliable choice for unattended runs.
 
 The agent's home in the guest lasts from one session to the next in the
 same project, so onboarding and `claude --continue` work as on your
@@ -170,8 +176,9 @@ side. The agent only sees placeholder tokens. Format:
 --secret-file .redan-secrets
 ```
 
-`env://` and `vault://` keep secrets out of process listings. Vault
-falls back to `~/.vault-token` if `VAULT_TOKEN` is not set.
+`env://`, `credential://` and `vault://` keep secrets out of process
+listings. `credential://NAME` reads what `redan login` stored as `NAME`.
+Vault falls back to `~/.vault-token` if `VAULT_TOKEN` is not set.
 
 **Note:** Redan injects into HTTP headers only. Auth patterns that need
 secrets in request bodies (OAuth token exchanges, AWS SigV4), TLS
@@ -317,7 +324,8 @@ hosts in `[network] allow`, a literal secret, or a mount inside the project)
 loads with no prompt. A config that reaches for host authority has to be
 trusted first:
 
-- reading host env vars or Vault (`env://` / `vault://` secrets)
+- reading host env vars, stored credentials or Vault (`env://`,
+  `credential://` and `vault://` secrets)
 - mounting a path outside the project, or setting `rootfs`
 - forwarding a host-local port, or writing a host `audit_log` / `log_file`
 - turning the network allowlist off with `allow = ["*"]`
