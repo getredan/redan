@@ -1061,9 +1061,7 @@ fn tls_connection_thread(
         return Ok(());
     }
 
-    // A push goes to `git-receive-pack`, both for the ref advertisement
-    // (`info/refs?service=git-receive-pack`) and the push itself.
-    if intercept.deny_git_push && request_target_has(&request, b"git-receive-pack") {
+    if intercept.deny_git_push && is_git_push(&request) {
         log::warn!("rejected a git push to {sni}");
         audit(
             audit_log,
@@ -1606,15 +1604,46 @@ fn request_has_upgrade(data: &[u8]) -> bool {
         .any(|header| header.name.eq_ignore_ascii_case("upgrade"))
 }
 
-/// Whether the request line's target contains `needle`.
-fn request_target_has(request: &[u8], needle: &[u8]) -> bool {
-    let line_end = request
-        .windows(2)
-        .position(|w| w == b"\r\n")
+/// Whether `request` is part of a git push over HTTPS. Both the ref
+/// advertisement (`info/refs?service=git-receive-pack`) and the push itself
+/// (a POST to `git-receive-pack` with `Content-Type:
+/// application/x-git-receive-pack-request`) name the service, so the request
+/// line and headers are matched after percent-decoding and lowercasing,
+/// which a server may do before it routes.
+fn is_git_push(request: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"git-receive-pack";
+    let head_end = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .unwrap_or(request.len());
-    request
-        .get(..line_end)
-        .is_some_and(|line| line.windows(needle.len()).any(|w| w == needle))
+    let head = request.get(..head_end).unwrap_or(request);
+    let decoded = percent_decode_lowercase(head);
+    decoded.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
+/// `bytes` with every `%XX` escape decoded and ASCII letters lowercased.
+/// A `%` without two hex digits after it stays as it is.
+fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let hex = |offset: usize| {
+            bytes
+                .get(i.saturating_add(offset))
+                .and_then(|d| char::from(*d).to_digit(16))
+        };
+        if b == b'%'
+            && let (Some(high), Some(low)) = (hex(1), hex(2))
+            && let Ok(decoded) = u8::try_from(high * 16 + low)
+        {
+            out.push(decoded.to_ascii_lowercase());
+            i = i.saturating_add(3);
+        } else {
+            out.push(b.to_ascii_lowercase());
+            i = i.saturating_add(1);
+        }
+    }
+    out
 }
 
 /// Whether `name` is a DNS hostname without a trailing dot.
@@ -1710,6 +1739,37 @@ fn rewrite_connection_close(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_git_push_sees_every_spelling_of_receive_pack() {
+        for request in [
+            "GET /g/r.git/info/refs?service=git-receive-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/git-receive%2Dpack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/GIT-RECEIVE-PACK HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/x HTTP/1.1\r\nContent-Type: application/x-git-receive-pack-request\r\n\r\n",
+        ] {
+            assert!(is_git_push(request.as_bytes()), "{request}");
+        }
+    }
+
+    #[test]
+    fn is_git_push_lets_fetches_and_bodies_through() {
+        for request in [
+            "GET /g/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/git-upload-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /api HTTP/1.1\r\nHost: h\r\n\r\nthe body mentions git-receive-pack",
+            "GET /100%25 HTTP/1.1\r\nHost: h\r\n\r\n%",
+        ] {
+            assert!(!is_git_push(request.as_bytes()), "{request}");
+        }
+    }
+
+    #[test]
+    fn percent_decode_lowercase_leaves_broken_escapes_alone() {
+        assert_eq!(percent_decode_lowercase(b"A%2Db%zz%4"), b"a-b%zz%4");
+        assert_eq!(percent_decode_lowercase(b"%"), b"%");
+    }
 
     // --- audit ---
 
