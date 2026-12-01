@@ -130,7 +130,10 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
             caps.push(Capability::OutOfTreeMount {
                 name: name.clone(),
                 source: m.source.clone(),
-                target: m.target.clone().unwrap_or_else(|| "/workspace".into()),
+                target: m
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| crate::spec::DEFAULT_GUEST_MOUNT.into()),
             });
         }
     }

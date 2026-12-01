@@ -347,19 +347,28 @@ impl Vault {
 /// empty (`InvalidData`), and for a `credential://` reference when
 /// [`read_credential`] refuses the file. Literal values never fail.
 pub fn resolve_secret_value(reference: &str) -> Result<String, io::Error> {
-    // SAFETY: getuid(2) takes no arguments and always succeeds.
-    let uid = unsafe { libc::getuid() };
-    resolve_secret_value_with(reference, |name| std::env::var(name).ok(), uid)
+    resolve(SecretRef::parse(reference))
 }
 
-/// Same as [`resolve_secret_value`], with the `env://` lookup supplied by the
-/// caller so tests don't have to touch the process environment.
-fn resolve_secret_value_with(
-    reference: &str,
+/// The real value behind `reference`.
+///
+/// # Errors
+///
+/// The same as [`resolve_secret_value`].
+pub fn resolve(reference: SecretRef<'_>) -> Result<String, io::Error> {
+    // SAFETY: getuid(2) takes no arguments and always succeeds.
+    let uid = unsafe { libc::getuid() };
+    resolve_with(reference, |name| std::env::var(name).ok(), uid)
+}
+
+/// Same as [`resolve`], with the `env://` lookup supplied by the caller so
+/// tests don't have to touch the process environment.
+fn resolve_with(
+    reference: SecretRef<'_>,
     env_lookup: impl FnOnce(&str) -> Option<String>,
     uid: u32,
 ) -> Result<String, io::Error> {
-    match SecretRef::parse(reference) {
+    match reference {
         SecretRef::Literal(value) => Ok(value.to_string()),
         SecretRef::Env(var) => resolve_env_with(var, env_lookup),
         SecretRef::Credential(name) => {
@@ -476,7 +485,11 @@ mod tests {
         let home_str = home.path().to_str().unwrap().to_string();
         let vars = [("HOME", home_str.as_str())];
 
-        let value = resolve_secret_value_with("credential://TOKEN", lookup_in(&vars), own_uid());
+        let value = resolve_with(
+            SecretRef::parse("credential://TOKEN"),
+            lookup_in(&vars),
+            own_uid(),
+        );
 
         assert_eq!(value.unwrap(), "tok");
     }
@@ -582,15 +595,24 @@ mod tests {
     fn resolve_env_scheme() {
         let vars = [("_REDAN_TEST_SCHEME", "from-env")];
         assert_eq!(
-            resolve_secret_value_with("env://_REDAN_TEST_SCHEME", lookup_in(&vars), 0).unwrap(),
+            resolve_with(
+                SecretRef::parse("env://_REDAN_TEST_SCHEME"),
+                lookup_in(&vars),
+                0
+            )
+            .unwrap(),
             "from-env"
         );
     }
 
     #[test]
     fn resolve_env_scheme_unset_errors() {
-        let err = resolve_secret_value_with("env://_REDAN_TEST_SCHEME_UNSET", lookup_in(&[]), 0)
-            .unwrap_err();
+        let err = resolve_with(
+            SecretRef::parse("env://_REDAN_TEST_SCHEME_UNSET"),
+            lookup_in(&[]),
+            0,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("not set"));
     }
 

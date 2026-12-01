@@ -100,6 +100,7 @@ internet (only allowed hosts)
 | `rootfs.rs` | Host-side writes into a guest rootfs, kept inside it with `openat2(RESOLVE_IN_ROOT)` |
 | `secret.rs` | Injection and scrubbing |
 | `session.rs` | Session lifecycle, metadata, listing |
+| `spec.rs` | What `--secret`, `--mount` and `--forward` take, parsed with `FromStr` |
 | `templates.rs` | Minijinja templates (`templates/*.j2`, embedded via `include_str!`) |
 | `tls.rs` | SNI extraction, upstream relay |
 | `vm.rs` | VM lifecycle |
