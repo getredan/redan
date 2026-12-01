@@ -11,7 +11,7 @@ use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Where the policy lives. It's fixed, since an env var or flag that could
 /// point elsewhere could point at a missing file, which means no policy.
@@ -29,9 +29,18 @@ const MAX_POLICY_BYTES: u64 = 1 << 20;
 /// version = 1
 /// min_redan = "0.4.0"
 ///
+/// [agents]
+/// allow = ["claude"]
+///
+/// [network]
+/// allow = ["api.anthropic.com", "registry.npmjs.org"]
+/// forward_ports = [5432]
+///
 /// [files]
 /// hide = [".env", "*.key"]
 /// ```
+///
+/// Leaving a list out allows nothing: no agent, no host, no forwarded port.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -40,7 +49,53 @@ pub struct Policy {
     /// The oldest redan that enforces everything in this policy.
     pub min_redan: Option<String>,
     #[serde(default)]
+    pub agents: AgentsPolicy,
+    #[serde(default)]
+    pub network: NetworkPolicy,
+    #[serde(default)]
     pub files: FilesPolicy,
+}
+
+/// `[agents]`: the agent profiles sessions may run.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsPolicy {
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+/// `[network]`: the ceiling for every session's allowlist and forwards.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPolicy {
+    /// Hostnames and `*.domain` patterns a session may reach. Nothing else
+    /// can add to them.
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Host ports a session may forward into the guest.
+    #[serde(default)]
+    pub forward_ports: Vec<u16>,
+}
+
+impl NetworkPolicy {
+    /// Whether the allowlist entry `entry`, a hostname or `*.domain`
+    /// pattern, stays inside the ceiling.
+    #[must_use]
+    pub fn covers(&self, entry: &str) -> bool {
+        let entry = entry.to_ascii_lowercase();
+        self.allow.iter().any(|ceiling| {
+            let ceiling = ceiling.to_ascii_lowercase();
+            if ceiling == entry {
+                return true;
+            }
+            let Some(suffix) = ceiling.strip_prefix("*.") else {
+                return false;
+            };
+            // A narrower pattern, or a host under the ceiling's pattern.
+            let host = entry.strip_prefix("*.").unwrap_or(&entry);
+            host.ends_with(&format!(".{suffix}")) || (entry.starts_with("*.") && host == suffix)
+        })
+    }
 }
 
 /// `[files]`: added to every session's own `[files]` rules.
@@ -163,6 +218,16 @@ fn parse(content: &str) -> Result<Policy, String> {
     let policy: Policy = toml::from_str(content).map_err(|e| e.message().to_string())?;
     crate::filter::Rules::new(&policy.files.hide, &policy.files.read_only)
         .map_err(|e| format!("[files] has an {e}"))?;
+    if let Some(entry) = policy
+        .network
+        .allow
+        .iter()
+        .find(|entry| !crate::proxy::is_host_pattern(entry))
+    {
+        return Err(format!(
+            "[network] allow takes hostnames and *.domain patterns, got {entry:?}"
+        ));
+    }
     Ok(policy)
 }
 
@@ -253,11 +318,40 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_refused() {
-        let (dir, path, uid) = policy_file("version = 1\n[network]\nallow = []\n");
+        let (dir, path, uid) = policy_file("version = 1\n[protected]\nremotes = []\n");
 
         let err = load(&path, uid, dir.path()).unwrap_err();
 
-        assert!(err.contains("unknown field `network`"), "{err}");
+        assert!(err.contains("unknown field `protected`"), "{err}");
+    }
+
+    #[test]
+    fn the_ceiling_covers_hosts_and_narrower_patterns() {
+        let network = NetworkPolicy {
+            allow: vec!["api.anthropic.com".into(), "*.npmjs.org".into()],
+            forward_ports: vec![],
+        };
+        for entry in [
+            "api.anthropic.com",
+            "API.Anthropic.com",
+            "registry.npmjs.org",
+            "*.npmjs.org",
+            "*.cdn.npmjs.org",
+        ] {
+            assert!(network.covers(entry), "{entry}");
+        }
+        for entry in ["npmjs.org", "*.org", "anthropic.com", "evil.com", "*"] {
+            assert!(!network.covers(entry), "{entry}");
+        }
+    }
+
+    #[test]
+    fn a_ceiling_entry_that_is_not_a_host_is_refused() {
+        let (dir, path, uid) = policy_file("version = 1\n[network]\nallow = [\"*\"]\n");
+
+        let err = load(&path, uid, dir.path()).unwrap_err();
+
+        assert!(err.contains("[network] allow takes hostnames"), "{err}");
     }
 
     #[test]

@@ -61,6 +61,9 @@ pub(crate) struct LaunchRequest {
     pub browser: bool,
     /// Relay SSH to allowed hosts.
     pub ssh: bool,
+    /// An admin policy's ceiling: allowlist entries outside it are dropped,
+    /// whatever added them.
+    pub host_ceiling: Option<redan::policy::NetworkPolicy>,
 }
 
 /// Run a sandboxed VM session for `cfg` to completion. A detached session's
@@ -171,6 +174,15 @@ pub(crate) fn run(
                     hosts.push(lower);
                 }
             }
+        }
+        if let Some(ceiling) = &cfg.host_ceiling {
+            hosts.retain(|host| {
+                let covered = ceiling.covers(host);
+                if !covered {
+                    eprintln!("warning: not allowing {host}: the admin policy's [network] allow doesn't cover it");
+                }
+                covered
+            });
         }
         if hosts.is_empty() {
             log::info!("network: default-deny (no hosts allowed)");

@@ -691,6 +691,8 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
             for msg in &auto.messages {
                 eprintln!("  {msg}");
             }
+            let mut auto = auto;
+            allow_git_remote_hosts(&mut auto, policy);
             let run_as = auto.run_as.map(Into::into);
             (
                 auto.config,
@@ -719,6 +721,20 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
     };
 
     launch(&cfg, policy, agent, run_as, &stage_files, args);
+}
+
+/// Allow the hosts of the project's git remotes, so git push and pull work
+/// out of the box. An admin policy's ceiling is the only source of hosts, so
+/// under one they aren't added.
+fn allow_git_remote_hosts(
+    auto: &mut redan::auto_detect::AutoDetected,
+    policy: Option<&redan::policy::Loaded>,
+) {
+    if policy.is_some() || auto.git_hosts.is_empty() {
+        return;
+    }
+    eprintln!("  Allowing git remote hosts: {}", auto.git_hosts.join(", "));
+    auto.config.network.allow.append(&mut auto.git_hosts);
 }
 
 /// Build an agent's image if auto-detect flagged it missing.
@@ -753,6 +769,12 @@ fn launch(
     args: ExecArgs,
 ) {
     let run_as = args.run_as.or(detected_run_as);
+    if let Some(loaded) = policy
+        && let Err(e) = cmd::policy::check_typed(loaded, &args.allow_hosts, &args.forwards)
+    {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
 
     let mut all_secrets =
         cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref());
@@ -888,6 +910,7 @@ fn launch(
         read_only: cfg.files.read_only.clone(),
         browser: args.browser,
         ssh: true,
+        host_ceiling: None,
     };
     cmd::policy::apply_or_exit(policy, &mut request);
     if let Some(loaded) = policy {
@@ -973,6 +996,8 @@ fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
     for msg in &auto.messages {
         eprintln!("  {msg}");
     }
+    let mut auto = auto;
+    allow_git_remote_hosts(&mut auto, policy);
 
     let run_as = auto.run_as.map(Into::into);
     let stage_files = auto.stage_files;
