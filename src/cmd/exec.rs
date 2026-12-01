@@ -200,6 +200,13 @@ pub(crate) fn run(
             eprintln!("mount source does not exist: {host_path}");
             std::process::exit(1);
         }
+        if std::fs::canonicalize(&host_path).is_ok_and(|p| in_git_dir(&p)) {
+            eprintln!(
+                "mount source is inside a .git directory, whose config and hooks host git \
+                 runs: {host_path}"
+            );
+            std::process::exit(1);
+        }
         if workdir.is_none()
             && let Some(cwd) = &cwd
             && std::fs::canonicalize(&host_path).is_ok_and(|p| &p == cwd)
@@ -647,6 +654,13 @@ pub(crate) fn collect_secret_specs(
 
 /// Parse a mount spec: `host[:guest[:ro]]`.
 /// Returns `(host_path, guest_path, read_only)`.
+/// Whether `path` is a `.git` directory or inside one. The filter only
+/// protects a `.git` it sees by name, so a mount of the directory itself
+/// would hand the guest its `config` and `hooks`.
+fn in_git_dir(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
 pub(crate) fn parse_mount(spec: &str) -> (String, String, bool) {
     let (base, read_only) = spec
         .strip_suffix(":ro")
@@ -955,6 +969,14 @@ mod tests {
         // Wildcard secret hosts never inject (injection is exact-match on SNI),
         // so the spec must be rejected rather than silently no-op.
         assert!(parse_secret("KEY=val:*.github.com").is_err());
+    }
+
+    #[test]
+    fn in_git_dir_finds_git_anywhere_in_the_path() {
+        assert!(in_git_dir(Path::new("/home/me/project/.git")));
+        assert!(in_git_dir(Path::new("/home/me/project/.git/modules/lib")));
+        assert!(!in_git_dir(Path::new("/home/me/project")));
+        assert!(!in_git_dir(Path::new("/home/me/project/.github")));
     }
 
     #[test]

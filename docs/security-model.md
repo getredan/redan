@@ -21,7 +21,9 @@ and are injected into HTTP requests at the network layer.
   them, and setuid bits. Every `.git` directory is read-only except for
   what git writes there in daily use (objects, refs, the index, `HEAD` and
   the like), since `config`, `hooks`, `commondir`, a rebase's todo list or a
-  new nested `.git` would all run code on your next git command. Nothing
+  new nested `.git` would all run code on your next git command. redan refuses a
+  mount whose source is a `.git` directory or inside one, since the filter
+  only knows `.git` by name. Nothing
   made outside a `.git` directory can be moved or linked into one. Symlinks
   that point out of the project or at a protected path, FIFOs and device
   files are refused. Each refusal is an `fs_deny` audit event. If the filter

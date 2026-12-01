@@ -362,6 +362,27 @@ fn files_pattern_with_a_bang_is_refused() {
     );
 }
 
+/// The filter protects `.git` by name, so a repo's `redan.toml` mounting the
+/// `.git` directory itself would hand the guest its config and hooks.
+#[test]
+fn mount_of_a_git_directory_is_refused() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.write(
+        "project/redan.toml",
+        "image = \"test\"\n[mount.g]\nsource = \".git\"\ntarget = \"/g\"\n",
+    );
+
+    let out = sandbox.redan(&["exec", "-c", "true"], &[]);
+
+    assert!(!out.status.success(), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("mount source is inside a .git directory"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// Neither a repo's `.claude/settings.local.json` nor your own
 /// `~/.claude/settings.json` can turn off the allowlist with `"*"` in
 /// `allowedDomains`. redan skips each `"*"` with a warning, and the guest's
