@@ -364,7 +364,7 @@ fn handle_proxy_connection(mut client: TcpStream, allowed_hosts: Option<&[String
             Ok(0) | Err(_) => return,
             Ok(n) => {
                 filled += n;
-                if crate::secret::find_header_end(&buf[..filled]).is_some() {
+                if crate::http::header_end(&buf[..filled]).is_some() {
                     break;
                 }
             }

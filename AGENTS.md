@@ -92,6 +92,7 @@ internet (only allowed hosts)
 | `filter.rs` | Project filter: FUSE passthrough with hide and read-only rules, served by `redan fuse-filter` |
 | `ffi.rs` | libkrun FFI bindings |
 | `host.rs` | Hostnames and allowlist patterns: what a name is and how patterns match |
+| `http.rs` | HTTP/1.1 request heads, parsed once for every check the proxy refuses requests on |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
 | `net.rs` | smoltcp Device for virtio-net socket |
 | `provider.rs` | Secret providers (literal, env, stored credentials from `redan login`, Vault KV v2) |
