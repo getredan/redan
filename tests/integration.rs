@@ -92,6 +92,7 @@ fn end_to_end_secret_injection() {
         forwards: &[],
         upstream: upstream.upstream().unwrap(),
         ssh: false,
+        deny_git_push: false,
     });
 
     let api = upstream.requests_for("api.fake.test");
@@ -177,6 +178,7 @@ fn synthetic_dns_resolution() {
         forwards: &[],
         upstream: upstream.upstream().unwrap(),
         ssh: false,
+        deny_git_push: false,
     });
 
     let audit = std::fs::read_to_string(&audit_path).unwrap();

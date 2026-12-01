@@ -196,13 +196,17 @@ pub struct ProxyConfig<'a> {
     pub upstream: tls::Upstream,
     /// Relay SSH on port 22 to allowed hosts. Off, port 22 is closed.
     pub ssh: bool,
+    /// Refuse git pushes over HTTPS (`git-receive-pack`) to every host.
+    pub deny_git_push: bool,
 }
 
-/// Both ends of an intercepted TLS connection: the config the guest's
-/// handshake meets, and where the proxy connects upstream.
-struct TlsEnds {
+/// What every intercepted HTTPS connection shares: the config the guest's
+/// handshake meets, where the proxy connects upstream, and which requests it
+/// refuses outright.
+struct Intercept {
     guest: Arc<rustls::ServerConfig>,
     upstream: tls::Upstream,
+    deny_git_push: bool,
 }
 
 /// Hosts observed during a discover-mode run.
@@ -225,13 +229,15 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         forwards,
         upstream,
         ssh,
+        deny_git_push,
     } = cfg;
     let resolver = Arc::new(MitmCertResolver {
         ca: Arc::clone(&ca),
     });
-    let tls_ends = Arc::new(TlsEnds {
+    let intercept = Arc::new(Intercept {
         guest: ca::mitm_server_config(resolver),
         upstream,
+        deny_git_push,
     });
     let secrets: Arc<[SecretBinding]> = secrets.into();
 
@@ -440,7 +446,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                             ProxyConn::new(
                                 handle,
                                 conn_kind,
-                                &tls_ends,
+                                &intercept,
                                 &secrets,
                                 allowed_hosts.as_ref(),
                                 &audit_log,
@@ -620,7 +626,7 @@ impl ProxyConn {
     fn new(
         handle: SocketHandle,
         kind: ConnKind,
-        tls_ends: &Arc<TlsEnds>,
+        intercept: &Arc<Intercept>,
         secrets: &Arc<[SecretBinding]>,
         allowed_hosts: Option<&Arc<[String]>>,
         audit_log: &AuditLog,
@@ -651,7 +657,7 @@ impl ProxyConn {
                 conn.from_thread = Some(from_rx);
                 conn.state = ConnState::Shuttling;
 
-                let tls_ends = Arc::clone(tls_ends);
+                let intercept = Arc::clone(intercept);
                 let secrets = Arc::clone(secrets);
                 let allowed = allowed_hosts.cloned();
                 let alog = audit_log.clone();
@@ -660,7 +666,7 @@ impl ProxyConn {
                     if let Err(e) = tls_connection_thread(
                         to_rx,
                         from_tx,
-                        &tls_ends,
+                        &intercept,
                         &secrets,
                         allowed.as_deref(),
                         &alog,
@@ -907,7 +913,7 @@ impl Write for ChannelStream {
 fn tls_connection_thread(
     rx: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::SyncSender<Vec<u8>>,
-    tls_ends: &TlsEnds,
+    intercept: &Intercept,
     secrets: &[SecretBinding],
     allowed_hosts: Option<&[String]>,
     audit_log: &AuditLog,
@@ -919,7 +925,7 @@ fn tls_connection_thread(
     const MAX_SCRUB_SECRET_LEN: usize = 8192;
 
     let stream = ChannelStream::new(rx, tx);
-    let server_conn = rustls::ServerConnection::new(Arc::clone(&tls_ends.guest))?;
+    let server_conn = rustls::ServerConnection::new(Arc::clone(&intercept.guest))?;
     let mut tls = rustls::StreamOwned::new(server_conn, stream);
 
     // Read the full HTTP request through TLS. The first read() drives
@@ -1055,6 +1061,17 @@ fn tls_connection_thread(
         return Ok(());
     }
 
+    if intercept.deny_git_push && is_git_push(&request) {
+        log::warn!("rejected a git push to {sni}");
+        audit(
+            audit_log,
+            "reject",
+            &[("host", &sni), ("reason", "git_push")],
+        );
+        tls.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
+
     // A real value on its way to a host its secret isn't bound to has leaked
     // into the guest. Don't forward it anywhere.
     if crate::secret::misdirected_secret(&request, &sni, secrets).is_some() {
@@ -1095,7 +1112,7 @@ fn tls_connection_thread(
         .as_ref()
         .is_some_and(|hosts| hosts.iter().any(|pattern| host_matches(pattern, &sni)));
     let (mut upstream_tcp, mut upstream_tls) =
-        tls::connect_upstream(&sni, 443, explicitly_allowed, &tls_ends.upstream)?;
+        tls::connect_upstream(&sni, 443, explicitly_allowed, &intercept.upstream)?;
 
     // Set timeouts before handshake to prevent slowloris-style stalls
     upstream_tcp.set_nonblocking(false)?;
@@ -1587,6 +1604,48 @@ fn request_has_upgrade(data: &[u8]) -> bool {
         .any(|header| header.name.eq_ignore_ascii_case("upgrade"))
 }
 
+/// Whether `request` is part of a git push over HTTPS. Both the ref
+/// advertisement (`info/refs?service=git-receive-pack`) and the push itself
+/// (a POST to `git-receive-pack` with `Content-Type:
+/// application/x-git-receive-pack-request`) name the service, so the request
+/// line and headers are matched after percent-decoding and lowercasing,
+/// which a server may do before it routes.
+fn is_git_push(request: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"git-receive-pack";
+    let head_end = request
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(request.len());
+    let head = request.get(..head_end).unwrap_or(request);
+    let decoded = percent_decode_lowercase(head);
+    decoded.windows(NEEDLE.len()).any(|w| w == NEEDLE)
+}
+
+/// `bytes` with every `%XX` escape decoded and ASCII letters lowercased.
+/// A `%` without two hex digits after it stays as it is.
+fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        let hex = |offset: usize| {
+            bytes
+                .get(i.saturating_add(offset))
+                .and_then(|d| char::from(*d).to_digit(16))
+        };
+        if b == b'%'
+            && let (Some(high), Some(low)) = (hex(1), hex(2))
+            && let Ok(decoded) = u8::try_from(high * 16 + low)
+        {
+            out.push(decoded.to_ascii_lowercase());
+            i = i.saturating_add(3);
+        } else {
+            out.push(b.to_ascii_lowercase());
+            i = i.saturating_add(1);
+        }
+    }
+    out
+}
+
 /// Whether `name` is a DNS hostname without a trailing dot.
 ///
 /// Labels are letters, digits, hyphens and underscores, and none is empty. TLS
@@ -1680,6 +1739,37 @@ fn rewrite_connection_close(data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_git_push_sees_every_spelling_of_receive_pack() {
+        for request in [
+            "GET /g/r.git/info/refs?service=git-receive-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/git-receive-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/git-receive%2Dpack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/GIT-RECEIVE-PACK HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/x HTTP/1.1\r\nContent-Type: application/x-git-receive-pack-request\r\n\r\n",
+        ] {
+            assert!(is_git_push(request.as_bytes()), "{request}");
+        }
+    }
+
+    #[test]
+    fn is_git_push_lets_fetches_and_bodies_through() {
+        for request in [
+            "GET /g/r.git/info/refs?service=git-upload-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /g/r.git/git-upload-pack HTTP/1.1\r\nHost: h\r\n\r\n",
+            "POST /api HTTP/1.1\r\nHost: h\r\n\r\nthe body mentions git-receive-pack",
+            "GET /100%25 HTTP/1.1\r\nHost: h\r\n\r\n%",
+        ] {
+            assert!(!is_git_push(request.as_bytes()), "{request}");
+        }
+    }
+
+    #[test]
+    fn percent_decode_lowercase_leaves_broken_escapes_alone() {
+        assert_eq!(percent_decode_lowercase(b"A%2Db%zz%4"), b"a-b%zz%4");
+        assert_eq!(percent_decode_lowercase(b"%"), b"%");
+    }
 
     // --- audit ---
 

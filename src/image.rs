@@ -272,6 +272,7 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
         forwards: &[],
         upstream: crate::tls::Upstream::default(),
         ssh: false,
+        deny_git_push: false,
     });
 
     // Reap the build VM (kills it if the proxy timed out instead).
