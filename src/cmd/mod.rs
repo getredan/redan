@@ -14,6 +14,7 @@ pub(crate) mod trust;
 /// Why a subcommand failed, as the line you see. `main` prints it to stderr
 /// and exits with status 1, so whatever a handler holds is dropped on the
 /// way out, like a mounted filter or a raw terminal.
+#[derive(Debug)]
 pub(crate) struct Failure(String);
 
 impl Failure {
