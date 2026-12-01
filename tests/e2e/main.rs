@@ -554,6 +554,31 @@ fn redan_toml_allow_all_is_refused_until_trusted() {
     );
 }
 
+/// `redan trust <path>` judges a config's mounts from the config's own
+/// directory, where it runs, not from wherever you typed the command. A
+/// mount of the directory you're in is out of tree for a config elsewhere.
+#[test]
+fn trusting_a_config_elsewhere_shows_its_out_of_tree_mounts() {
+    let sandbox = Sandbox::new("test");
+    let project = sandbox.path("project");
+    sandbox.write(
+        "other/redan.toml",
+        &format!(
+            "[mount.here]\nsource = {:?}\n",
+            project.display().to_string()
+        ),
+    );
+
+    let out = sandbox.redan(&["trust", "../other/redan.toml"], &[]);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.contains("would be allowed to") && stderr.contains("mount"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.

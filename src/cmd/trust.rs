@@ -39,8 +39,7 @@ pub(crate) fn load_config(
         return Ok(Some((path, config, source)));
     }
 
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let caps = trust::analyze(&config, &project_root);
+    let caps = trust::analyze(&config, config_dir(&path));
     let already_trusted = trust::is_trusted(&path, content.as_bytes(), dirs);
     let interactive = redan::terminal::stdin_is_tty();
 
@@ -80,8 +79,7 @@ pub(crate) fn trust_cmd(path_arg: Option<&str>, dirs: &Dirs) -> Result<(), Failu
     let cfg: config::Config = toml::from_str(&content)
         .map_err(|e| Failure::from(format!("error: failed to parse {}: {e}", path.display())))?;
 
-    let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let caps = trust::analyze(&cfg, &project_root);
+    let caps = trust::analyze(&cfg, config_dir(&path));
     if caps.is_empty() {
         eprintln!(
             "{} uses only safe settings (no host access).",
@@ -104,6 +102,14 @@ pub(crate) fn untrust_cmd(path_arg: Option<&str>, dirs: &Dirs) -> Result<(), Fai
         .map_err(|e| Failure::from(format!("error: cannot update trust store: {e}")))?;
     eprintln!("no longer trusting {}", path.display());
     Ok(())
+}
+
+/// The directory a config's relative paths are read from and its mounts
+/// judged against: the one it sits in.
+fn config_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn resolve_config_path(path_arg: Option<&str>) -> PathBuf {
