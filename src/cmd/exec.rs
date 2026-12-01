@@ -38,6 +38,11 @@ pub(crate) struct LaunchRequest {
     pub timeout_secs: u64,
     pub secret_specs: Vec<String>,
     pub allow_host_specs: Vec<String>,
+    /// The allowlist entries you or an agent profile named, on the command
+    /// line, in your own config or in the profile. Only these may reach a
+    /// private address, the rest came from the project.
+    #[serde(default)]
+    pub named_hosts: Vec<String>,
     pub forward_specs: Vec<String>,
     pub mount_specs: Vec<String>,
     pub audit_log_path: Option<String>,
@@ -518,7 +523,7 @@ pub(crate) fn run(
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(cfg.timeout_secs),
-        allowed_hosts,
+        allowlist: redan::host::Allowlist::new(allowed_hosts, &cfg.named_hosts),
         audit_log_path,
         discover: cfg.discover,
         forwards: &forwards,
@@ -607,14 +612,26 @@ pub(crate) fn parse_secret(spec: &str) -> Result<(String, SecretBinding), String
     let real_value = redan::provider::resolve_secret_value(value_ref)
         .map_err(|e| format!("failed to resolve secret: {e}"))?;
 
-    let allowed_hosts: Vec<String> = hosts
-        .split(',')
-        .map(|host| host.trim().to_string())
-        .collect();
+    let allowed_hosts = split_hosts(hosts);
     let binding =
         SecretBinding::new(env_name, real_value, allowed_hosts).map_err(|e| e.to_string())?;
 
     Ok((env_name.to_string(), binding))
+}
+
+/// The hosts a `--secret` spec binds its value to, empty for a spec without
+/// any.
+pub(crate) fn secret_spec_hosts(spec: &str) -> Vec<String> {
+    spec.rsplit_once(':')
+        .map(|(_, hosts)| split_hosts(hosts))
+        .unwrap_or_default()
+}
+
+fn split_hosts(hosts: &str) -> Vec<String> {
+    hosts
+        .split(',')
+        .map(|host| host.trim().to_string())
+        .collect()
 }
 
 /// Read secret specs from a file. One spec per line, `#` comments, blank lines skipped.

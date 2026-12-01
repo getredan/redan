@@ -86,7 +86,10 @@ fn end_to_end_secret_injection() {
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(45),
-        allowed_hosts: Some(vec!["api.fake.test".into(), "other.fake.test".into()]),
+        allowlist: redan::host::Allowlist::new(
+            Some(vec!["api.fake.test".into(), "other.fake.test".into()]),
+            &["api.fake.test".into(), "other.fake.test".into()],
+        ),
         audit_log_path: None,
         discover: false,
         forwards: &[],
@@ -172,7 +175,10 @@ fn synthetic_dns_resolution() {
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &[],
         timeout: Duration::from_secs(20),
-        allowed_hosts: Some(vec!["api.fake.test".into()]),
+        allowlist: redan::host::Allowlist::new(
+            Some(vec!["api.fake.test".into()]),
+            &["api.fake.test".into()],
+        ),
         audit_log_path: audit_path.to_str(),
         discover: false,
         forwards: &[],

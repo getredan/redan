@@ -684,7 +684,7 @@ struct ExecArgs {
 
 fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
     let config_file = cmd::trust::load_config();
-    if let Some((ref path, _)) = config_file {
+    if let Some((ref path, _, _)) = config_file {
         eprintln!("config: {}", path.display());
     }
 
@@ -702,8 +702,14 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
     // 1. Config file exists → use it (existing behavior)
     // 2. Explicit CLI flags → use them (existing behavior)
     // 3. Neither → try auto-detect
-    let (cfg, agent, run_as, stage_files) = if let Some((_, cfg)) = config_file {
-        (cfg, None, None, Vec::new())
+    let (cfg, agent, run_as, stage_files, named_hosts) = if let Some((_, cfg, source)) = config_file
+    {
+        let named = if source == config::ConfigSource::User {
+            hosts_named_in(&cfg)
+        } else {
+            Vec::new()
+        };
+        (cfg, None, None, Vec::new(), named)
     } else if !explicit {
         // No config, no explicit flags: try auto-detect
         if let Some(auto) = redan::auto_detect::detect() {
@@ -712,6 +718,7 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
                 eprintln!("  {msg}");
             }
             let mut auto = auto;
+            let named = hosts_named_in(&auto.config);
             allow_git_remote_hosts(&mut auto, policy);
             let run_as = auto.run_as.map(Into::into);
             (
@@ -719,6 +726,7 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
                 Some(auto.agent.to_string()),
                 run_as,
                 auto.stage_files,
+                named,
             )
         } else {
             eprintln!("no redan.toml found and auto-detect failed.");
@@ -737,10 +745,28 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
             std::process::exit(1);
         }
     } else {
-        (config::Config::default(), None, None, Vec::new())
+        (
+            config::Config::default(),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
     };
 
-    launch(&cfg, policy, agent, run_as, &stage_files, args);
+    launch(&cfg, policy, agent, run_as, &stage_files, named_hosts, args);
+}
+
+/// The hosts `cfg` names itself: its allowlist and the hosts its secrets are
+/// bound to.
+fn hosts_named_in(cfg: &config::Config) -> Vec<String> {
+    let mut hosts = cfg.network.allow.clone();
+    hosts.extend(
+        cfg.secret_specs()
+            .iter()
+            .flat_map(|spec| cmd::exec::secret_spec_hosts(spec)),
+    );
+    hosts
 }
 
 /// Allow the hosts of the project's git remotes, so git push and pull work
@@ -786,6 +812,7 @@ fn launch(
     agent: Option<String>,
     detected_run_as: Option<String>,
     stage_files: &[(std::path::PathBuf, String, String)],
+    mut named_hosts: Vec<String>,
     args: ExecArgs,
 ) {
     let run_as = args.run_as.or(detected_run_as);
@@ -798,6 +825,12 @@ fn launch(
 
     let mut all_secrets =
         cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref());
+    named_hosts.extend(args.allow_hosts.iter().cloned());
+    named_hosts.extend(
+        all_secrets
+            .iter()
+            .flat_map(|spec| cmd::exec::secret_spec_hosts(spec)),
+    );
     all_secrets.extend(cfg.secret_specs());
     let secrets = all_secrets;
 
@@ -912,6 +945,7 @@ fn launch(
         timeout_secs: timeout,
         secret_specs: secrets,
         allow_host_specs: allow_hosts,
+        named_hosts,
         forward_specs: forwards,
         mount_specs: mounts,
         audit_log_path: audit_log,
@@ -1013,6 +1047,7 @@ fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
         eprintln!("  {msg}");
     }
     let mut auto = auto;
+    let mut named_hosts = hosts_named_in(&auto.config);
     allow_git_remote_hosts(&mut auto, policy);
 
     let run_as = auto.run_as.map(Into::into);
@@ -1023,8 +1058,11 @@ fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
     // Precedence: agent defaults < redan.toml < CLI. With no redan.toml the
     // merge is a no-op.
     let config = match project_config {
-        Some((path, project)) => {
+        Some((path, project, source)) => {
             eprintln!("config: {}", path.display());
+            if source == config::ConfigSource::User {
+                named_hosts.extend(hosts_named_in(&project));
+            }
             config::overlay(auto.config, project)
         }
         None => auto.config,
@@ -1050,6 +1088,7 @@ fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
         Some(auto.agent.to_string()),
         run_as,
         &stage_files,
+        named_hosts,
         ExecArgs {
             image_name: None, // the agent's Config carries the image
             rootfs: None,

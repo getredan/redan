@@ -180,6 +180,29 @@ fn guest_has_no_vsock_device() {
     );
 }
 
+/// A project's `redan.toml` can put a host on the allowlist without asking
+/// for trust, but that host can't resolve to your machine or your network:
+/// only hosts you or an agent profile named may reach a private address.
+#[test]
+fn guest_cannot_reach_a_private_address_the_project_allowed() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "[network]\nallow = [\"api.fake.test\"]\n",
+    );
+    let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
+    let env = upstream.env(&sandbox.path("home")).unwrap();
+
+    sandbox.attempt(
+        &[],
+        "wget -q -T 10 -O /dev/null https://api.fake.test/ \
+           && echo ESCAPED: reached a loopback address the project allowed",
+        &env,
+    );
+
+    assert!(upstream.requests_for("api.fake.test").is_empty());
+}
+
 /// The guest only gets placeholders, but if a real value ever leaked into
 /// it, the proxy refuses to send that value to any host its secret isn't
 /// bound to.
