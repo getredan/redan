@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{Config, MountConfig, NetworkConfig, SecretConfig};
 use crate::image;
+use crate::provider::SecretRef;
 
 // ---------------------------------------------------------------------------
 // Agent registry
@@ -417,9 +418,9 @@ fn apply_auth(
             guest_env,
         } => {
             let (source, value) = if auth.stored {
-                (" (from redan login)", format!("credential://{env_var}"))
+                (" (from redan login)", SecretRef::Credential(env_var))
             } else {
-                ("", format!("env://{env_var}"))
+                ("", SecretRef::Env(env_var))
             };
             messages.push(format!(
                 "Injecting {env_var}{source} for {}",
@@ -428,7 +429,7 @@ fn apply_auth(
             config.secrets.insert(
                 (*env_var).into(),
                 SecretConfig {
-                    value,
+                    value: value.to_string(),
                     hosts: hosts.iter().map(|&h| h.into()).collect(),
                 },
             );

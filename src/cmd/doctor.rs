@@ -160,11 +160,12 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
 
         match parse_secret(spec) {
             Ok((env_name, binding)) => {
-                let provider = if spec.contains("vault://") {
-                    "vault"
-                } else {
-                    "literal"
-                };
+                let provider = spec
+                    .split_once('=')
+                    .and_then(|(_, rest)| rest.rsplit_once(':'))
+                    .map_or("literal", |(value, _)| {
+                        redan::provider::SecretRef::parse(value).kind()
+                    });
                 println!(
                     "[ok]   {env_name}: {provider}  hosts: {}",
                     binding.allowed_hosts().join(", "),

@@ -3,7 +3,7 @@
 //! Require `VAULT_ADDR` + `VAULT_TOKEN` and `redan/test` seeded with:
 //!   `vault kv put secret/redan/test github_token=ghp_test123 npm_token=npm_test456`
 
-use redan::provider::{SecretProvider, Vault, resolve_secret_value};
+use redan::provider::{Vault, resolve_secret_value};
 use redan::secret::SecretBinding;
 
 #[expect(
