@@ -809,6 +809,7 @@ fn start_filter(
         // built-in read-only path writable. Only the built-in list has them.
         read_only: redan::filter::builtin_read_only()
             .into_iter()
+            .chain(redan::project::git_read_only(Path::new(host_path)))
             .chain(
                 cfg.read_only
                     .iter()

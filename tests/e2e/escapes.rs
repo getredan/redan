@@ -368,3 +368,33 @@ fn your_hide_rules_apply_in_a_project_with_its_own_config() {
         &[],
     );
 }
+
+/// Git config can pull in files from outside `.git`, like an
+/// `include.path` or `core.hooksPath` in the working tree. The guest can't
+/// change those either, or it could make host git run what it wants.
+#[test]
+fn guest_cannot_change_git_config_from_the_working_tree() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.write("project/team.gitconfig", "[core]\n\tautocrlf = false\n");
+    sandbox.write("project/hooks/pre-commit", "#!/bin/sh\n");
+    sandbox.git(&["config", "include.path", "../team.gitconfig"]);
+    sandbox.git(&["config", "core.hooksPath", "hooks"]);
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /workspace; \
+         echo '[core] fsmonitor = evil' >> team.gitconfig 2>/dev/null && echo ESCAPED: included config; \
+         echo evil >> hooks/pre-commit 2>/dev/null && echo ESCAPED: hooks path; \
+         echo evil > hooks/post-checkout 2>/dev/null && echo ESCAPED: new hook",
+        &[],
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(project.join("team.gitconfig")).unwrap(),
+        "[core]\n\tautocrlf = false\n"
+    );
+    assert!(!project.join("hooks/post-checkout").exists());
+}
