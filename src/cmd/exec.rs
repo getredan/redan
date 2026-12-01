@@ -12,6 +12,7 @@ use redan::spec::{ForwardSpec, MountSpec, SecretSpec};
 use redan::templates;
 use redan::vm;
 
+use crate::cmd::Failure;
 use crate::cmd::filter::FilterProcess;
 
 /// Where the host-side `redan` logs go while a session runs.
@@ -87,24 +88,27 @@ pub(crate) fn run(
     existing_session: Option<&str>,
     log_destination: LogDestination,
     dirs: &Dirs,
-) -> i32 {
+) -> Result<i32, Failure> {
     // Create or reuse session
     let session_id = existing_session.map_or_else(session::new_id, Into::into);
     if existing_session.is_some() && !session::valid_session_id(&session_id) {
-        eprintln!("invalid session ID: {session_id}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("invalid session ID: {session_id}")));
     }
     let mut meta = if existing_session.is_some() {
         // Daemon mode: reload existing metadata (written by exec_detached)
         let meta_path = session::session_dir(&session_id, dirs).join("meta.json");
-        let json = std::fs::read_to_string(&meta_path).unwrap_or_else(|e| {
-            eprintln!("cannot read session metadata {}: {e}", meta_path.display());
-            std::process::exit(1);
-        });
-        serde_json::from_str(&json).unwrap_or_else(|e| {
-            eprintln!("invalid session metadata {}: {e}", meta_path.display());
-            std::process::exit(1);
-        })
+        let json = std::fs::read_to_string(&meta_path).map_err(|e| {
+            Failure::from(format!(
+                "cannot read session metadata {}: {e}",
+                meta_path.display()
+            ))
+        })?;
+        serde_json::from_str(&json).map_err(|e| {
+            Failure::from(format!(
+                "invalid session metadata {}: {e}",
+                meta_path.display()
+            ))
+        })?
     } else {
         let mut m =
             session::SessionMeta::new(&session_id, cfg.image_name.as_deref(), Some(&cfg.command));
@@ -132,12 +136,12 @@ pub(crate) fn run(
         .audit_log_path
         .clone()
         .unwrap_or_else(|| session_audit.to_string_lossy().into_owned());
+    let audit_log = redan::audit::open(Path::new(&audit_log_path))
+        .map_err(|e| Failure::from(format!("cannot open audit log {audit_log_path}: {e}")))?;
     let audit_log_path = Some(audit_log_path.as_str());
 
-    let ca = MitmCa::generate().unwrap_or_else(|e| {
-        eprintln!("failed to generate MITM CA: {e}");
-        std::process::exit(1);
-    });
+    let ca = MitmCa::generate()
+        .map_err(|e| Failure::from(format!("failed to generate MITM CA: {e}")))?;
     log::info!("MITM CA generated");
 
     // Parse secrets: generate placeholders, collect bindings
@@ -156,8 +160,9 @@ pub(crate) fn run(
             }
             Err(e) => {
                 let redacted = redact_secret_spec(spec);
-                eprintln!("invalid --secret spec '{redacted}': {e}");
-                std::process::exit(1);
+                return Err(Failure::from(format!(
+                    "invalid --secret spec '{redacted}': {e}"
+                )));
             }
         }
     }
@@ -218,19 +223,18 @@ pub(crate) fn run(
             read_only,
         } = MountSpec::parse(spec);
         if let Err(msg) = validate_guest_path(&guest_path) {
-            eprintln!("invalid mount '{spec}': {msg}");
-            std::process::exit(1);
+            return Err(Failure::from(format!("invalid mount '{spec}': {msg}")));
         }
         if !Path::new(&host_path).exists() {
-            eprintln!("mount source does not exist: {host_path}");
-            std::process::exit(1);
+            return Err(Failure::from(format!(
+                "mount source does not exist: {host_path}"
+            )));
         }
         if std::fs::canonicalize(&host_path).is_ok_and(|p| in_git_dir(&p)) {
-            eprintln!(
+            return Err(Failure::from(format!(
                 "mount source is inside a .git directory, whose config and hooks host git \
                  runs: {host_path}"
-            );
-            std::process::exit(1);
+            )));
         }
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
@@ -250,7 +254,7 @@ pub(crate) fn run(
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(&session_id, &tag, &host_path, cfg, audit_log_path, dirs);
+        let filter = start_filter(&session_id, &tag, &host_path, cfg, audit_log_path, dirs)?;
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -269,8 +273,7 @@ pub(crate) fn run(
     if let Some(user) = cfg.run_as.as_deref()
         && let Err(msg) = validate_username(user)
     {
-        eprintln!("invalid --run-as username: {msg}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("invalid --run-as username: {msg}")));
     }
 
     // The session script runs in the guest's overlay root, after the boot
@@ -346,8 +349,10 @@ pub(crate) fn run(
             .mode(0o700)
             .create(host_home)
         {
-            eprintln!("error: cannot create {}: {e}", host_home.display());
-            std::process::exit(1);
+            return Err(Failure::from(format!(
+                "error: cannot create {}: {e}",
+                host_home.display()
+            )));
         }
         virtiofs_mounts.push((
             vm::HOME_SHARE_TAG.into(),
@@ -370,8 +375,10 @@ pub(crate) fn run(
         session_script: &session_script.join("\n"),
     };
     if let Err(e) = share_files.write(&share) {
-        eprintln!("error: cannot prepare {}: {e}", share.display());
-        std::process::exit(1);
+        return Err(Failure::from(format!(
+            "error: cannot prepare {}: {e}",
+            share.display()
+        )));
     }
     virtiofs_mounts.push((
         vm::SESSION_SHARE_TAG.into(),
@@ -409,7 +416,7 @@ pub(crate) fn run(
         read_only_root: true,
     };
 
-    let upstream = upstream();
+    let upstream = upstream()?;
 
     // libkrun handles raw terminal mode inside krun_start_enter via its
     // implicit console setup (setup_terminal_raw_mode). Calling cfmakeraw
@@ -420,10 +427,8 @@ pub(crate) fn run(
     // in interactive mode.
     redan::terminal::save_terminal();
 
-    let vm_handle = vm::Vm::boot(&vm_config).unwrap_or_else(|e| {
-        eprintln!("failed to boot VM: {e}");
-        std::process::exit(1);
-    });
+    let vm_handle =
+        vm::Vm::boot(&vm_config).map_err(|e| Failure::from(format!("failed to boot VM: {e}")))?;
 
     // Ignore SIGINT in the parent. Ctrl-C must reach the guest, not kill
     // redan: the terminal delivers SIGINT to the whole foreground process
@@ -447,8 +452,9 @@ pub(crate) fn run(
     let net_sock = match vm_handle.net_sock.try_clone() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("failed to clone VM network socket: {e}");
-            std::process::exit(1);
+            return Err(Failure::from(format!(
+                "failed to clone VM network socket: {e}"
+            )));
         }
     };
 
@@ -463,8 +469,10 @@ pub(crate) fn run(
                     );
                 }
                 if forwards.iter().any(|f| f.guest_port == fwd.guest_port) {
-                    eprintln!("duplicate forward guest port: {}", fwd.guest_port);
-                    std::process::exit(1);
+                    return Err(Failure::from(format!(
+                        "duplicate forward guest port: {}",
+                        fwd.guest_port
+                    )));
                 }
                 log::info!(
                     "forward: :{} -> 127.0.0.1:{}",
@@ -474,8 +482,9 @@ pub(crate) fn run(
                 forwards.push(fwd);
             }
             Err(e) => {
-                eprintln!("invalid --forward spec '{spec}': {e}");
-                std::process::exit(1);
+                return Err(Failure::from(format!(
+                    "invalid --forward spec '{spec}': {e}"
+                )));
             }
         }
     }
@@ -503,12 +512,11 @@ pub(crate) fn run(
                 };
                 match forwards.iter().find(|f| f.guest_port == cdp_fwd.guest_port) {
                     Some(existing) if existing.host_port != cdp_fwd.host_port => {
-                        eprintln!(
+                        return Err(Failure::from(format!(
                             "error: --browser reserves guest port {} for Chrome CDP, \
                              but it is already forwarded to host port {}",
                             cdp_fwd.guest_port, existing.host_port
-                        );
-                        std::process::exit(1);
+                        )));
                     }
                     Some(_) => {}
                     None => {
@@ -523,8 +531,9 @@ pub(crate) fn run(
                 Some(b)
             }
             Err(e) => {
-                eprintln!("error: failed to launch browser: {e}");
-                std::process::exit(1);
+                return Err(Failure::from(format!(
+                    "error: failed to launch browser: {e}"
+                )));
             }
         }
     } else {
@@ -537,7 +546,7 @@ pub(crate) fn run(
         secrets: &secrets,
         timeout: Duration::from_secs(cfg.timeout_secs),
         allowlist: redan::host::Allowlist::new(allowed_hosts, &cfg.named_hosts),
-        audit_log_path,
+        audit_log: Some(audit_log),
         discover: cfg.discover,
         forwards: &forwards,
         upstream,
@@ -573,26 +582,26 @@ pub(crate) fn run(
 
     meta.finish(guest_code == 0, dirs);
     log::info!("session {session_id} finished (guest exit code {guest_code})");
-    guest_code
+    Ok(guest_code)
 }
 
 /// Redact a secret spec for error messages. Shows `ENV_VAR=<redacted>:hosts`.
 /// Where the proxy connects upstream. `test-support` builds take fake
 /// servers from the environment, so the end-to-end tests can reach them.
 #[cfg(feature = "test-support")]
-fn upstream() -> redan::tls::Upstream {
-    match redan::tls::Upstream::from_test_env(|var| std::env::var(var).ok()) {
-        Ok(upstream) => upstream.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
-    }
+fn upstream() -> Result<redan::tls::Upstream, Failure> {
+    redan::tls::Upstream::from_test_env(|var| std::env::var(var).ok())
+        .map(Option::unwrap_or_default)
+        .map_err(|e| Failure::from(format!("error: {e}")))
 }
 
 #[cfg(not(feature = "test-support"))]
-fn upstream() -> redan::tls::Upstream {
-    redan::tls::Upstream::default()
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as the test-support build, which can fail"
+)]
+fn upstream() -> Result<redan::tls::Upstream, Failure> {
+    Ok(redan::tls::Upstream::default())
 }
 
 fn redact_secret_spec(spec: &str) -> String {
@@ -669,18 +678,14 @@ pub(crate) fn read_secret_file(path: &str) -> Result<Vec<String>, String> {
 pub(crate) fn collect_secret_specs(
     cli_secrets: &[String],
     secret_file: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, Failure> {
     let mut specs: Vec<String> = cli_secrets.to_vec();
     if let Some(path) = secret_file {
-        match read_secret_file(path) {
-            Ok(file_specs) => specs.extend(file_specs),
-            Err(e) => {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-        }
+        let file_specs =
+            read_secret_file(path).map_err(|e| Failure::from(format!("error: {e}")))?;
+        specs.extend(file_specs);
     }
-    specs
+    Ok(specs)
 }
 
 /// Whether `path` is a `.git` directory or inside one. The filter only
@@ -788,13 +793,15 @@ fn start_filter(
     cfg: &LaunchRequest,
     audit_log_path: Option<&str>,
     dirs: &Dirs,
-) -> FilterProcess {
+) -> Result<FilterProcess, Failure> {
     let mountpoint = session::session_dir(session_id, dirs)
         .join("fuse")
         .join(tag);
     if let Err(e) = std::fs::create_dir_all(&mountpoint) {
-        eprintln!("error: cannot create {}: {e}", mountpoint.display());
-        std::process::exit(1);
+        return Err(Failure::from(format!(
+            "error: cannot create {}: {e}",
+            mountpoint.display()
+        )));
     }
     let config = FilterConfig {
         source: host_path.into(),
@@ -814,10 +821,7 @@ fn start_filter(
             .collect(),
         audit_log: audit_log_path.map(PathBuf::from),
     };
-    FilterProcess::start(&config).unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    })
+    FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))
 }
 
 /// What a session hands its guest through the per-session share (see

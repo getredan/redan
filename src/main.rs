@@ -1,5 +1,9 @@
+use std::process::ExitCode;
+
 use clap::Parser;
 use redan::dirs::Dirs;
+
+use crate::cmd::Failure;
 
 mod cmd;
 mod logging;
@@ -322,42 +326,47 @@ enum ImageAction {
     },
 }
 
+fn main() -> ExitCode {
+    redan::ensure_crypto_provider();
+    match run(Cli::parse()) {
+        Ok(code) => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(failure) => {
+            failure.print();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Run the subcommand `cli` names. Returns its exit code, the guest's for a
+/// session.
 #[expect(
     clippy::too_many_lines,
     reason = "one match arm per subcommand that unpacks clap fields into a handler call"
 )]
-fn main() {
-    redan::ensure_crypto_provider();
-
-    let cli = Cli::parse();
-
+fn run(cli: Cli) -> Result<i32, Failure> {
     let log_file = match &cli {
         Cli::Exec { log_file, .. } => log_file.clone(),
         _ => None,
     };
-    logging::init(log_file.as_deref());
+    logging::init(log_file.as_deref())?;
     if matches!(cli, Cli::FuseFilter) {
-        std::process::exit(cmd::filter::serve());
+        return Ok(cmd::filter::serve());
     }
-    let dirs = Dirs::current().unwrap_or_else(|e| {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    });
+    let dirs = Dirs::current().map_err(|e| Failure::from(format!("error: {e}")))?;
     // `redan doctor` reports a broken policy instead of stopping on it.
     let policy = match cli {
         Cli::Doctor { .. } | Cli::FuseFilter => None,
-        _ => cmd::policy::load(),
+        _ => cmd::policy::load()?,
     };
 
-    let outcome = match cli {
+    match cli {
         Cli::Doctor {
             secrets,
             secret_file,
             image,
         } => {
-            let all_secrets = cmd::exec::collect_secret_specs(&secrets, secret_file.as_deref());
-            cmd::doctor::run(&all_secrets, image.as_deref(), &dirs);
-            Ok(())
+            let all_secrets = cmd::exec::collect_secret_specs(&secrets, secret_file.as_deref())?;
+            Ok(cmd::doctor::run(&all_secrets, image.as_deref(), &dirs))
         }
         Cli::Exec {
             image: image_name,
@@ -376,31 +385,28 @@ fn main() {
             discover,
             detach,
             name,
-        } => {
-            cmd::launch::exec(
-                cmd::launch::ExecArgs {
-                    image_name,
-                    rootfs,
-                    command,
-                    interactive,
-                    timeout,
-                    secrets,
-                    secret_file,
-                    allow_hosts,
-                    mounts,
-                    audit_log,
-                    forwards,
-                    discover,
-                    mode: cmd::launch::LaunchMode::from_detach_flag(detach),
-                    name,
-                    run_as: None,
-                    browser,
-                },
-                policy.as_ref(),
-                &dirs,
-            );
-            Ok(())
-        }
+        } => cmd::launch::exec(
+            cmd::launch::ExecArgs {
+                image_name,
+                rootfs,
+                command,
+                interactive,
+                timeout,
+                secrets,
+                secret_file,
+                allow_hosts,
+                mounts,
+                audit_log,
+                forwards,
+                discover,
+                mode: cmd::launch::LaunchMode::from_detach_flag(detach),
+                name,
+                run_as: None,
+                browser,
+            },
+            policy.as_ref(),
+            &dirs,
+        ),
         Cli::Run {
             agent,
             allow_hosts,
@@ -415,34 +421,28 @@ fn main() {
             detach,
             name,
             extra,
-        } => {
-            cmd::launch::run(
-                cmd::launch::RunArgs {
-                    agent,
-                    allow_hosts,
-                    browser,
-                    mounts,
-                    forwards,
-                    secrets,
-                    secret_file,
-                    audit_log,
-                    timeout,
-                    discover,
-                    detach,
-                    name,
-                    extra,
-                },
-                policy.as_ref(),
-                &dirs,
-            );
-            Ok(())
-        }
-        Cli::Attach { session } => cmd::session::attach(session.as_deref(), &dirs),
-        Cli::Stop { session } => cmd::session::stop(session.as_deref(), &dirs),
-        Cli::Daemon { session } => {
-            cmd::daemon::serve(&session, policy.as_ref(), &dirs);
-            Ok(())
-        }
+        } => cmd::launch::run(
+            cmd::launch::RunArgs {
+                agent,
+                allow_hosts,
+                browser,
+                mounts,
+                forwards,
+                secrets,
+                secret_file,
+                audit_log,
+                timeout,
+                discover,
+                detach,
+                name,
+                extra,
+            },
+            policy.as_ref(),
+            &dirs,
+        ),
+        Cli::Attach { session } => cmd::session::attach(session.as_deref(), &dirs).map(|()| 0),
+        Cli::Stop { session } => cmd::session::stop(session.as_deref(), &dirs).map(|()| 0),
+        Cli::Daemon { session } => cmd::daemon::serve(&session, policy.as_ref(), &dirs),
 
         Cli::Image { action } => match action {
             ImageAction::Create {
@@ -463,20 +463,19 @@ fn main() {
                 devcontainer,
                 force,
             } => cmd::image::import(&name, from, dockerfile, devcontainer, force, &dirs),
-        },
+        }
+        .map(|()| 0),
         Cli::Logs {
             session,
             follow,
             json,
-        } => cmd::logs::run(session.as_deref(), follow, json, &dirs),
-        Cli::Init { claude } => cmd::init::run(claude),
-        Cli::Login { agent, env } => {
-            std::process::exit(cmd::login::run(&agent, env.as_deref(), &dirs))
-        }
-        Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref(), &dirs),
-        Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref(), &dirs),
+        } => cmd::logs::run(session.as_deref(), follow, json, &dirs).map(|()| 0),
+        Cli::Init { claude } => cmd::init::run(claude).map(|()| 0),
+        Cli::Login { agent, env } => Ok(cmd::login::run(&agent, env.as_deref(), &dirs)),
+        Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref(), &dirs).map(|()| 0),
+        Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref(), &dirs).map(|()| 0),
         // Served above, before the directories it doesn't need.
-        Cli::FuseFilter => Ok(()),
+        Cli::FuseFilter => Ok(0),
         Cli::Sessions { action } => match action {
             None => {
                 cmd::session::list(&dirs);
@@ -484,9 +483,7 @@ fn main() {
             }
             Some(SessionAction::Show { id }) => cmd::session::show(&id, &dirs),
             Some(SessionAction::Remove { id }) => cmd::session::remove(id, &dirs),
-        },
-    };
-    if let Err(failure) = outcome {
-        failure.exit();
+        }
+        .map(|()| 0),
     }
 }

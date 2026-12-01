@@ -5,17 +5,18 @@ use redan::dirs::Dirs;
 use redan::policy::Loaded;
 use redan::provider::SecretRef;
 
+use crate::cmd::Failure;
 use crate::cmd::exec::LaunchRequest;
 
-/// The policy on this machine, if there is one. Exits if the file is there
+/// The policy on this machine, if there is one. Fails if the file is there
 /// but fails a check, since running without it would ignore what the admin
 /// set.
-pub(crate) fn load() -> Option<Loaded> {
+pub(crate) fn load() -> Result<Option<Loaded>, Failure> {
     let (path, owner, checked_from) = location();
-    redan::policy::load(&path, owner, &checked_from).unwrap_or_else(|e| {
-        eprintln!("error: the admin policy can't be used: {e}");
-        eprintln!("       run `redan doctor` for details");
-        std::process::exit(1);
+    redan::policy::load(&path, owner, &checked_from).map_err(|e| {
+        Failure::from(format!(
+            "error: the admin policy can't be used: {e}\n       run `redan doctor` for details"
+        ))
     })
 }
 
@@ -311,13 +312,16 @@ fn only_quoted_args(rest: &str) -> bool {
     true
 }
 
-/// Apply `loaded` to `request`, or exit with the reason.
-pub(crate) fn apply_or_exit(loaded: Option<&Loaded>, request: &mut LaunchRequest, dirs: &Dirs) {
-    let Some(loaded) = loaded else { return };
-    if let Err(e) = apply(loaded, request, dirs) {
-        eprintln!("error: {e}");
-        std::process::exit(1);
-    }
+/// Apply the policy, if there is one, to `request`, or say why it refuses.
+pub(crate) fn enforce(
+    loaded: Option<&Loaded>,
+    request: &mut LaunchRequest,
+    dirs: &Dirs,
+) -> Result<(), Failure> {
+    let Some(loaded) = loaded else {
+        return Ok(());
+    };
+    apply(loaded, request, dirs).map_err(|e| Failure::from(format!("error: {e}")))
 }
 
 /// Print what the policy allows for `redan doctor`. Returns false if the

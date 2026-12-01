@@ -10,7 +10,7 @@ use redan::image_meta::ImageMeta;
     clippy::too_many_lines,
     reason = "one linear sequence of independent environment checks, splitting it would only scatter them"
 )]
-pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>, dirs: &Dirs) {
+pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>, dirs: &Dirs) -> i32 {
     let mut ok = true;
 
     // KVM
@@ -185,8 +185,9 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>, dirs: &Dir
 
     if ok {
         println!("\nready to go");
+        0
     } else {
         println!("\nsome checks failed");
-        std::process::exit(1);
+        1
     }
 }

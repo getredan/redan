@@ -5,7 +5,7 @@ use redan::config;
 use redan::dirs::Dirs;
 use redan::image;
 
-use crate::cmd;
+use crate::cmd::{self, Failure};
 
 /// Whether a session runs attached to this process or in a background daemon.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,8 +43,12 @@ pub(crate) struct ExecArgs {
     pub(crate) browser: bool,
 }
 
-pub(crate) fn exec(args: ExecArgs, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
-    let config_file = cmd::trust::load_config(dirs).unwrap_or_else(|failure| failure.exit());
+pub(crate) fn exec(
+    args: ExecArgs,
+    policy: Option<&redan::policy::Loaded>,
+    dirs: &Dirs,
+) -> Result<i32, Failure> {
+    let config_file = cmd::trust::load_config(dirs)?;
     if let Some((ref path, _, _)) = config_file {
         eprintln!("config: {}", path.display());
     }
@@ -74,7 +78,7 @@ pub(crate) fn exec(args: ExecArgs, policy: Option<&redan::policy::Loaded>, dirs:
     } else if !explicit {
         // No config, no explicit flags: try auto-detect
         if let Some(auto) = redan::auto_detect::detect(dirs) {
-            build_image_if_needed(&auto, dirs);
+            build_image_if_needed(&auto, dirs)?;
             for msg in &auto.messages {
                 eprintln!("  {msg}");
             }
@@ -102,8 +106,9 @@ pub(crate) fn exec(args: ExecArgs, policy: Option<&redan::policy::Loaded>, dirs:
             eprintln!();
             eprintln!("  Or specify an image directly:");
             eprintln!("    redan exec --image <name> -- <command>");
-            eprintln!("    redan image list    show available images");
-            std::process::exit(1);
+            return Err(Failure::from(
+                "    redan image list    show available images",
+            ));
         }
     } else {
         (
@@ -124,7 +129,7 @@ pub(crate) fn exec(args: ExecArgs, policy: Option<&redan::policy::Loaded>, dirs:
         named_hosts,
         args,
         dirs,
-    );
+    )
 }
 
 /// The hosts `cfg` names itself: its allowlist and the hosts its secrets are
@@ -154,19 +159,19 @@ fn allow_git_remote_hosts(
 }
 
 /// Build an agent's image if auto-detect flagged it missing.
-fn build_image_if_needed(auto: &redan::auto_detect::AutoDetected, dirs: &Dirs) {
+fn build_image_if_needed(
+    auto: &redan::auto_detect::AutoDetected,
+    dirs: &Dirs,
+) -> Result<(), Failure> {
     if !auto.needs_image_build {
-        return;
+        return Ok(());
     }
     let image_name = auto.config.image.as_deref().unwrap_or("unknown");
     eprintln!("Building {image_name} image (this may take a minute)...");
-    match cmd::image::build_bundled_image(image_name, dirs) {
-        Ok(_) => eprintln!("Image {image_name} built successfully."),
-        Err(e) => {
-            eprintln!("error: failed to build {image_name} image: {e}");
-            std::process::exit(1);
-        }
-    }
+    cmd::image::build_bundled_image(image_name, dirs)
+        .map_err(|e| Failure::from(format!("error: failed to build {image_name} image: {e}")))?;
+    eprintln!("Image {image_name} built successfully.");
+    Ok(())
 }
 
 /// Resolve final config from a base Config plus CLI overrides, then boot.
@@ -189,17 +194,16 @@ fn launch(
     mut named_hosts: Vec<String>,
     args: ExecArgs,
     dirs: &Dirs,
-) {
+) -> Result<i32, Failure> {
     let run_as = args.run_as.or(detected_run_as);
     if let Some(loaded) = policy
         && let Err(e) = cmd::policy::check_typed(loaded, &args.allow_hosts, &args.forwards)
     {
-        eprintln!("error: {e}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("error: {e}")));
     }
 
     let mut all_secrets =
-        cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref());
+        cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref())?;
     named_hosts.extend(args.allow_hosts.iter().cloned());
     named_hosts.extend(
         all_secrets
@@ -244,8 +248,7 @@ fn launch(
     // session starts.
     for host in &allow_hosts {
         if let Some(e) = redan::host::entry_error(host) {
-            eprintln!("error: {e}");
-            std::process::exit(1);
+            return Err(Failure::from(format!("error: {e}")));
         }
     }
     if let Some(pattern) = cfg
@@ -255,15 +258,13 @@ fn launch(
         .chain(&cfg.files.read_only)
         .find(|pattern| pattern.starts_with('!'))
     {
-        eprintln!(
+        return Err(Failure::from(format!(
             "error: [files] patterns can't start with `!`, since that would make a path redan \
              keeps read-only writable: {pattern:?}"
-        );
-        std::process::exit(1);
+        )));
     }
     if let Err(e) = redan::filter::Rules::new(&cfg.files.hide, &cfg.files.read_only) {
-        eprintln!("error: [files] has an {e}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("error: [files] has an {e}")));
     }
 
     let mut forwards = args.forwards;
@@ -277,13 +278,13 @@ fn launch(
             let p = match image::image_path(name, dirs) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
+                    return Err(Failure::from(format!("error: {e}")));
                 }
             };
             if !p.exists() {
-                eprintln!("image '{name}' not found. Run: redan image create {name} ...");
-                std::process::exit(1);
+                return Err(Failure::from(format!(
+                    "image '{name}' not found. Run: redan image create {name} ..."
+                )));
             }
             // Warn about stale images (don't block execution)
             if let Some(meta) = redan::image_meta::ImageMeta::load(&p)
@@ -300,8 +301,7 @@ fn launch(
         (None, None) => {
             eprintln!("no image specified. Set image in redan.toml or pass --image <name>");
             eprintln!("  redan init          generate a redan.toml");
-            eprintln!("  redan image list    show available images");
-            std::process::exit(1);
+            return Err(Failure::from("  redan image list    show available images"));
         }
     };
     let command = command.unwrap_or_else(|| {
@@ -336,14 +336,15 @@ fn launch(
         deny_git_push: false,
         host_ceiling: None,
     };
-    cmd::policy::apply_or_exit(policy, &mut request, dirs);
+    cmd::policy::enforce(policy, &mut request, dirs)?;
     if let Some(loaded) = policy {
         eprintln!("policy: {}", cmd::policy::describe(loaded));
     }
     if args.mode == LaunchMode::Detached {
-        cmd::daemon::spawn(&request, dirs);
+        cmd::daemon::spawn(&request, dirs)?;
+        Ok(0)
     } else {
-        std::process::exit(cmd::exec::run(&request, None, log_destination, dirs));
+        cmd::exec::run(&request, None, log_destination, dirs)
     }
 }
 
@@ -366,7 +367,10 @@ pub(crate) struct RunArgs {
 /// Resolve which agent `redan run` should launch. Exits with a helpful
 /// message if the slug is unknown, the agent lacks credentials, or no
 /// agent could be auto-detected.
-fn resolve_run_target(agent: Option<&str>, dirs: &Dirs) -> redan::auto_detect::AutoDetected {
+fn resolve_run_target(
+    agent: Option<&str>,
+    dirs: &Dirs,
+) -> Result<redan::auto_detect::AutoDetected, Failure> {
     use redan::auto_detect::{self, ResolveError};
 
     let Some(slug) = agent else {
@@ -378,21 +382,23 @@ fn resolve_run_target(agent: Option<&str>, dirs: &Dirs) -> redan::auto_detect::A
             eprintln!();
             eprintln!("  Authenticate one, then `redan run <agent>`:");
             eprintln!("    export ANTHROPIC_API_KEY=sk-ant-...   (API key)");
-            eprintln!("    claude login                          (Claude Pro/Max/Team)");
-            std::process::exit(1);
+            return Err(Failure::from(
+                "    claude login                          (Claude Pro/Max/Team)",
+            ));
         };
-        return auto;
+        return Ok(auto);
     };
 
     match auto_detect::resolve_by_slug(slug, dirs) {
-        Ok(auto) => auto,
+        Ok(auto) => Ok(auto),
         Err(ResolveError::Unknown) => {
             eprintln!(
                 "unknown agent '{slug}'. Available: {}",
                 auto_detect::agent_slugs().join(", ")
             );
-            eprintln!("  Or run `redan run` with no agent to auto-detect.");
-            std::process::exit(1);
+            Err(Failure::from(
+                "  Or run `redan run` with no agent to auto-detect.",
+            ))
         }
         Err(ResolveError::NoAuth(found)) => {
             eprintln!(
@@ -400,23 +406,27 @@ fn resolve_run_target(agent: Option<&str>, dirs: &Dirs) -> redan::auto_detect::A
                 found.name
             );
             print_agent_auth_hint(found);
-            std::process::exit(1);
+            Err(Failure::reported())
         }
     }
 }
 
 /// `redan run <agent>`: launch a named agent profile (or auto-detect when
 /// no agent is given), then funnel into the shared `launch` path.
-pub(crate) fn run(args: RunArgs, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
+pub(crate) fn run(
+    args: RunArgs,
+    policy: Option<&redan::policy::Loaded>,
+    dirs: &Dirs,
+) -> Result<i32, Failure> {
     // Trust-gate the project redan.toml up front, before any agent setup,
     // messages, or image build, so an untrusted config stops here cleanly
     // instead of after a wall of setup output. load_config refuses
     // if the config needs trust it doesn't have.
-    let project_config = cmd::trust::load_config(dirs).unwrap_or_else(|failure| failure.exit());
+    let project_config = cmd::trust::load_config(dirs)?;
 
-    let auto = resolve_run_target(args.agent.as_deref(), dirs);
+    let auto = resolve_run_target(args.agent.as_deref(), dirs)?;
 
-    build_image_if_needed(&auto, dirs);
+    build_image_if_needed(&auto, dirs)?;
     for msg in &auto.messages {
         eprintln!("  {msg}");
     }
@@ -482,7 +492,7 @@ pub(crate) fn run(args: RunArgs, policy: Option<&redan::policy::Loaded>, dirs: &
             browser: args.browser,
         },
         dirs,
-    );
+    )
 }
 
 /// Print how to authenticate an agent whose creds weren't found.
