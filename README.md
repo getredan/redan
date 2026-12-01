@@ -401,7 +401,8 @@ With a policy in place:
   guest in your directory inside it. It refuses to start outside a
   repository, in a repository at your home or `/`, in a worktree, in a
   directory that holds another checkout, and in a repository whose remote
-  (any of them, as `host/path`) or path the policy protects. redan reads
+  (any of them, as `host/path`, its submodules' included) or path the
+  policy protects. redan reads
   the remotes with git and only your `PATH`, `HOME` and `XDG_CONFIG_HOME`,
   so `GIT_DIR` and the other `GIT_*` variables can't point it elsewhere
 

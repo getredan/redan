@@ -72,20 +72,27 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
             toplevel.display()
         ));
     }
-    let remotes = remote_urls(&toplevel)?
+    let mut urls = remote_urls(&toplevel)?;
+    let nested = nested_checkouts(&toplevel)?;
+    if let Some(unlisted) = nested.unlisted {
+        return Err(format!(
+            "{} holds another checkout at {}, which isn't a submodule. Start redan in one \
+             of them",
+            toplevel.display(),
+            unlisted.display()
+        ));
+    }
+    // A listed submodule's checkout can be anything that has a `.git`,
+    // whatever URL `.gitmodules` gives it, so its own remotes count too.
+    for submodule in &nested.submodules {
+        urls.extend(remote_urls(submodule)?);
+    }
+    let remotes = urls
         .iter()
         .map(|url| {
             normalize_remote(url).ok_or_else(|| format!("can't read the remote URL {url:?}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if let Some(nested) = nested_checkout(&toplevel)? {
-        return Err(format!(
-            "{} holds another checkout at {}, which isn't a submodule. Start redan in one \
-             of them",
-            toplevel.display(),
-            nested.display()
-        ));
-    }
     Ok(Project { toplevel, remotes })
 }
 
@@ -167,8 +174,17 @@ pub fn git_read_only(mount: &Path) -> Vec<String> {
     patterns
 }
 
-/// The first `.git` below `toplevel` that isn't its own or a submodule's.
-fn nested_checkout(toplevel: &Path) -> Result<Option<PathBuf>, String> {
+/// The other checkouts under a toplevel.
+struct Nested {
+    /// The first one `.gitmodules` doesn't list, which redan refuses.
+    unlisted: Option<PathBuf>,
+    /// The ones `.gitmodules` lists.
+    submodules: Vec<PathBuf>,
+}
+
+/// Every `.git` below `toplevel` other than its own, sorted by whether
+/// `.gitmodules` lists it.
+fn nested_checkouts(toplevel: &Path) -> Result<Nested, String> {
     let submodules: Vec<PathBuf> = if toplevel.join(".gitmodules").is_file() {
         git(
             toplevel,
@@ -190,6 +206,7 @@ fn nested_checkout(toplevel: &Path) -> Result<Option<PathBuf>, String> {
     } else {
         Vec::new()
     };
+    let mut found = Vec::new();
     let mut walk = walkdir::WalkDir::new(toplevel).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
         let entry = entry.map_err(|e| format!("cannot walk {}: {e}", toplevel.display()))?;
@@ -200,11 +217,21 @@ fn nested_checkout(toplevel: &Path) -> Result<Option<PathBuf>, String> {
             walk.skip_current_dir();
         }
         let checkout = entry.path().parent().unwrap_or(toplevel);
-        if checkout != toplevel && !submodules.iter().any(|path| path == checkout) {
-            return Ok(Some(checkout.to_path_buf()));
+        if checkout == toplevel {
+            continue;
         }
+        if !submodules.iter().any(|path| path == checkout) {
+            return Ok(Nested {
+                unlisted: Some(checkout.to_path_buf()),
+                submodules: found,
+            });
+        }
+        found.push(checkout.to_path_buf());
     }
-    Ok(None)
+    Ok(Nested {
+        unlisted: None,
+        submodules: found,
+    })
 }
 
 /// A remote URL as `host/path`, lowercase, without scheme, user, port or a
@@ -415,6 +442,38 @@ mod tests {
         );
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(git_read_only(outside.path()), Vec::<String>::new());
+    }
+
+    /// A clone of a protected repo with an entry in `.gitmodules` passes as
+    /// a submodule, so its own remotes have to be read, not only the URL
+    /// `.gitmodules` claims.
+    #[test]
+    fn find_reads_the_remotes_of_a_checkout_listed_as_a_submodule() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        let nested = top.join("vendor/ledger");
+        git_init(&top);
+        git_init(&nested);
+        git_config(
+            &nested,
+            "remote.origin.url",
+            "https://git.example.com/finance/ledger.git",
+        );
+        std::fs::write(
+            top.join(".gitmodules"),
+            "[submodule \"ledger\"]\n\tpath = vendor/ledger\n\turl = https://example.com/docs.git\n",
+        )
+        .unwrap();
+
+        let project = find(&top, None).unwrap();
+
+        assert!(
+            project
+                .remotes
+                .contains(&"git.example.com/finance/ledger".to_string()),
+            "{:?}",
+            project.remotes
+        );
     }
 
     #[test]
