@@ -218,7 +218,9 @@ pub fn normalize_remote(url: &str) -> Option<String> {
                 Some((host, path))
             },
         )?;
-    if !crate::proxy::is_hostname(host) {
+    // The allowlist refuses IP addresses, but a remote can name its server by
+    // one, and a protected pattern can too.
+    if !crate::proxy::is_hostname(host) && host.parse::<std::net::Ipv4Addr>().is_err() {
         return None;
     }
     let path = path.trim_matches('/');
@@ -263,6 +265,7 @@ mod tests {
                 "git.example.com/group/sub/repo",
             ),
             ("git://git.example.com/repo/", "git.example.com/repo"),
+            ("ssh://git@10.0.0.5/group/repo.git", "10.0.0.5/group/repo"),
         ] {
             assert_eq!(normalize_remote(url).as_deref(), Some(want), "{url}");
         }

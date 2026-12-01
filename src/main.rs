@@ -834,15 +834,10 @@ fn launch(
     }
 
     // Validate the allowlist before anything touches the image or a detached
-    // session starts. Only "*" turns the allowlist off, and trust::analyze
-    // gates that one. Anything else that isn't a hostname or *.domain pattern
-    // either never matches or, like "*.", matches more than it says.
+    // session starts.
     for host in &allow_hosts {
-        if host != config::ALLOW_ALL_HOSTS && !redan::proxy::is_host_pattern(host) {
-            eprintln!(
-                "error: --allow-host and [network] allow take a hostname or a *.domain pattern, \
-                 got {host:?}"
-            );
+        if let Some(e) = allowlist_entry_error(host) {
+            eprintln!("error: {e}");
             std::process::exit(1);
         }
     }
@@ -1103,6 +1098,25 @@ fn print_agent_auth_hint(agent: &redan::auto_detect::AgentDef) {
             }
         }
     }
+}
+
+/// Why `entry` can't go on the allowlist, or `None` if it can. Only "*"
+/// turns the allowlist off, and `trust::analyze` gates that one. Anything
+/// else that isn't a hostname or `*.domain` pattern either never matches or,
+/// like "*.", matches more than it says.
+fn allowlist_entry_error(entry: &str) -> Option<String> {
+    if entry == config::ALLOW_ALL_HOSTS || redan::proxy::is_host_pattern(entry) {
+        return None;
+    }
+    if entry.parse::<std::net::IpAddr>().is_ok() {
+        return Some(format!(
+            "{entry:?} is an IP address, which never matches: the guest reaches every host by \
+             name through redan, so allow the host's name instead"
+        ));
+    }
+    Some(format!(
+        "--allow-host and [network] allow take a hostname or a *.domain pattern, got {entry:?}"
+    ))
 }
 
 /// Single-quote a shell argument so it survives `/bin/sh -c`.
@@ -1633,7 +1647,27 @@ fn build_bundled_image(name: &str) -> std::io::Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_target, shell_quote};
+    use super::{allowlist_entry_error, kill_target, shell_quote};
+
+    #[test]
+    fn allowlist_entry_error_explains_ip_addresses() {
+        for entry in ["10.0.0.5", "::1"] {
+            let error = allowlist_entry_error(entry).unwrap();
+            assert!(
+                error.contains("is an IP address, which never matches"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            allowlist_entry_error("https://github.com").as_deref(),
+            Some(
+                r#"--allow-host and [network] allow take a hostname or a *.domain pattern, got "https://github.com""#
+            )
+        );
+        for entry in ["github.com", "*.npmjs.org", "*"] {
+            assert_eq!(allowlist_entry_error(entry), None, "{entry}");
+        }
+    }
 
     #[test]
     fn shell_quote_wraps_plain_arg() {

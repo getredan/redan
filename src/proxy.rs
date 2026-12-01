@@ -1644,16 +1644,22 @@ fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
 ///
 /// Labels are letters, digits, hyphens and underscores, and none is empty. TLS
 /// names never have an underscore, but the SSH relay resolves names like
-/// `git_box.lan`.
+/// `git_box.lan`. The last label can't be all digits, since no top-level
+/// domain is, and that's what an IPv4 address like `10.0.0.5` looks like.
 #[must_use]
 pub fn is_hostname(name: &str) -> bool {
+    let is_label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
     name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+        && name.split('.').all(is_label)
+        && !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `entry` is a hostname or a `*.example.com` pattern, the two forms
@@ -2249,6 +2255,20 @@ mod tests {
     fn wildcard_with_an_empty_suffix_matches_nothing() {
         assert!(!host_matches("*.", "evil.com."));
         assert!(!host_matches("*.", "localhost."));
+    }
+
+    /// The guest reaches every host by name, through fake addresses from
+    /// redan's DNS, so an IP address never matches. No top-level domain is
+    /// all digits, so that's what tells one apart.
+    #[test]
+    fn is_hostname_rejects_ip_addresses() {
+        for name in ["10.0.0.5", "127.0.0.1", "example.123", "::1"] {
+            assert!(!is_hostname(name), "{name:?}");
+            assert!(!is_host_pattern(name), "{name:?}");
+        }
+        assert!(!is_host_pattern("*.0.0.5"));
+        assert!(is_hostname("1password.com"));
+        assert!(is_hostname("123.example.com"));
     }
 
     #[test]
