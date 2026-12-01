@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "chrome-remote-interface": "0.34.0",
+    "opencode-ai": "1.19.6",
+    "ws": "8.23.1"
+  }
+}

@@ -22,11 +22,11 @@ use crate::proxy;
 /// `detect()` returns the first match; `detect_all()` returns every match
 /// (for a future interactive picker).
 #[cfg(not(feature = "test-support"))]
-static AGENTS: &[&AgentDef] = &[&CLAUDE_CODE, &PI];
+static AGENTS: &[&AgentDef] = &[&CLAUDE_CODE, &PI, &OPENCODE];
 
 /// `test-support` builds add [`TEST_AGENT`].
 #[cfg(feature = "test-support")]
-static AGENTS: &[&AgentDef] = &[&CLAUDE_CODE, &PI, &TEST_AGENT];
+static AGENTS: &[&AgentDef] = &[&CLAUDE_CODE, &PI, &OPENCODE, &TEST_AGENT];
 
 /// A shell on the `test` image, so the end-to-end tests can run agent
 /// sessions, which an admin policy requires, without an agent's image.
@@ -123,6 +123,36 @@ static PI: AgentDef = AgentDef {
             guest_env: &[],
         },
     ],
+};
+
+static OPENCODE: AgentDef = AgentDef {
+    slug: "opencode",
+    name: "opencode",
+    image: "opencode",
+    command: "opencode",
+    hosts: &["api.anthropic.com"],
+    interactive: true,
+    timeout_secs: 3600,
+    run_as: Some("dev"),
+    guest_env: &[
+        ("HOME", "/home/dev"),
+        ("NODE_PATH", "/opt/agent/node_modules"),
+        // Without these opencode fetches its model list from
+        // models.opencode.ai, checks for updates and downloads language
+        // servers. It falls back to the model list it ships with. It still
+        // tries to install its plugin package from registry.npmjs.org into
+        // ~/.config/opencode at start, and runs without it when the proxy
+        // refuses.
+        ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
+        ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
+        ("OPENCODE_DISABLE_LSP_DOWNLOAD", "1"),
+    ],
+    primary_env: "ANTHROPIC_API_KEY",
+    auth: &[AuthMethod::EnvSecret {
+        env_var: "ANTHROPIC_API_KEY",
+        hosts: &["api.anthropic.com"],
+        guest_env: &[],
+    }],
 };
 
 // ---------------------------------------------------------------------------
@@ -765,6 +795,28 @@ mod tests {
         assert_eq!(secret.hosts, vec!["api.anthropic.com"]);
         // No credentials file staged when an env token is present.
         assert!(auto.stage_files.is_empty(), "{:?}", auto.stage_files);
+    }
+
+    #[test]
+    fn opencode_reaches_only_the_api_with_its_own_fetches_off() {
+        let agent = agent_by_slug("opencode").unwrap();
+        let detected = detect(agent, only("ANTHROPIC_API_KEY", "key"), None, true).unwrap();
+
+        let auto = build_config(&detected);
+
+        assert_eq!(auto.config.network.allow, vec!["api.anthropic.com"]);
+        assert_eq!(auto.config.command.as_deref(), Some("opencode"));
+        for switch in [
+            "OPENCODE_DISABLE_AUTOUPDATE",
+            "OPENCODE_DISABLE_MODELS_FETCH",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD",
+        ] {
+            assert_eq!(
+                auto.config.env.get(switch).map(String::as_str),
+                Some("1"),
+                "{switch}"
+            );
+        }
     }
 
     #[test]

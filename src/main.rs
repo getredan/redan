@@ -180,7 +180,7 @@ enum Cli {
         name: Option<String>,
     },
 
-    /// Launch a coding agent in a sandbox (claude, pi). Zero-config.
+    /// Launch a coding agent in a sandbox (claude, pi, opencode). Zero-config.
     ///
     /// `redan run` picks the agent's image, command, auth, and network
     /// policy for you. Omit the agent name to auto-detect. For full manual
@@ -308,7 +308,7 @@ enum Cli {
     /// ~/.config/redan/credentials/<NAME>, readable only by you. An env var
     /// that's set still wins over the stored credential.
     Login {
-        /// The agent (claude, pi)
+        /// The agent (claude, pi, opencode)
         agent: String,
 
         /// Which of the agent's credentials to store, like
@@ -1591,6 +1591,23 @@ fn build_bundled_image(name: &str) -> std::io::Result<std::path::PathBuf> {
                 (
                     "package-lock.json",
                     include_str!("../dockerfiles/pi/package-lock.json"),
+                ),
+            ],
+        ),
+        (
+            "opencode",
+            [
+                (
+                    "Dockerfile",
+                    include_str!("../dockerfiles/opencode/Dockerfile"),
+                ),
+                (
+                    "package.json",
+                    include_str!("../dockerfiles/opencode/package.json"),
+                ),
+                (
+                    "package-lock.json",
+                    include_str!("../dockerfiles/opencode/package-lock.json"),
                 ),
             ],
         ),
