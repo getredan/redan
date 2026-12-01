@@ -1,8 +1,12 @@
+pub(crate) mod daemon;
 pub(crate) mod doctor;
 pub(crate) mod exec;
 pub(crate) mod filter;
+pub(crate) mod image;
 pub(crate) mod init;
+pub(crate) mod launch;
 pub(crate) mod login;
 pub(crate) mod logs;
 pub(crate) mod policy;
+pub(crate) mod session;
 pub(crate) mod trust;

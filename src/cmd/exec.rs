@@ -123,7 +123,7 @@ pub(crate) fn run(
     if log_destination == LogDestination::SessionFile {
         let log_path = session::session_dir(&session_id, dirs).join("redan.log");
         eprintln!("session: {session_id} (logs: {})", log_path.display());
-        crate::redirect_logs_to_file(&log_path);
+        crate::logging::redirect_logs_to_file(&log_path);
     }
 
     // Use session audit log if no explicit --audit-log
