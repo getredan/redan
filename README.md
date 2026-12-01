@@ -84,7 +84,8 @@ nothing is silent:
   Mounting current directory → /workspace
 ```
 
-`redan run pi` does the same for Pi. Run `redan run` with no agent to
+`redan run pi` does the same for Pi, and `redan run opencode` for
+opencode with Anthropic models. Run `redan run` with no agent to
 auto-detect from the environment. Pass an initial prompt after `--`:
 
 ```bash
