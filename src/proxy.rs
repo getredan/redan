@@ -470,6 +470,13 @@ fn process_dns(
         let Some(hostname) = dns::query_hostname(data) else {
             continue;
         };
+        // The guest picks the name, and it reaches log lines, the audit log
+        // and, for SSH, your resolver. A name that isn't a hostname gets no
+        // answer.
+        if !host::is_name(&hostname) {
+            log::warn!("ignored a DNS query for {hostname:?}, which isn't a hostname");
+            continue;
+        }
         // localhost is handled inside dns::handle_query (always → 127.0.0.1).
         // For all other hostnames, allocate a unique IP from the host pool.
         let resolve_ip = if hostname.eq_ignore_ascii_case("localhost") {
@@ -656,11 +663,7 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
                 return;
             }
 
-            let request = String::from_utf8_lossy(&buf[..n]);
-            log::info!(
-                "HTTP request (plaintext): {}",
-                request.lines().next().unwrap_or("")
-            );
+            log::info!("HTTP request (plaintext): {}", http::first_line(&buf[..n]));
             conn.pending_send = http::response(
                 "421 Misdirected Request",
                 "redan: use HTTPS. Plaintext HTTP is not proxied.\n",
@@ -876,14 +879,9 @@ fn tls_connection_thread(
         return Err("no SNI in ClientHello".to_string().into());
     }
 
-    // Validate SNI is a reasonable hostname. Guest controls this value;
-    // reject anything that isn't DNS-safe to prevent log injection
-    // (ANSI escapes) or weird resolver behavior.
-    if sni.len() > 253
-        || !sni
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-    {
+    // The guest picks the SNI. Anything that isn't a hostname is refused
+    // before it reaches a log line or a resolver.
+    if !host::is_name(&sni) {
         log::warn!("rejected invalid SNI: {sni:?}");
         return Err("invalid SNI hostname".to_string().into());
     }
@@ -909,10 +907,7 @@ fn tls_connection_thread(
     log::info!(
         "DECRYPTED from guest ({} bytes): {}",
         request.len(),
-        String::from_utf8_lossy(&request)
-            .lines()
-            .next()
-            .unwrap_or("")
+        http::first_line(&request)
     );
 
     if let Err(refusal) = screen(&request, &sni, intercept.deny_git_push, secrets) {
@@ -1044,10 +1039,7 @@ fn tls_connection_thread(
                             log::info!(
                                 "upstream headers ({} bytes): {}",
                                 headers.len(),
-                                String::from_utf8_lossy(&headers)
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("")
+                                http::first_line(&headers)
                             );
 
                             // Warn if upstream sent compressed despite

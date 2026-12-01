@@ -18,6 +18,28 @@ pub fn header_end(data: &[u8]) -> Option<usize> {
         .map(|p| p + 4)
 }
 
+/// The first line of `data` for a log line, with control characters
+/// escaped so text from the guest or an upstream can't move your terminal's
+/// cursor or change its colors.
+#[must_use]
+pub fn first_line(data: &[u8]) -> String {
+    let end = data
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n')
+        .unwrap_or(data.len());
+    String::from_utf8_lossy(data.get(..end).unwrap_or(data))
+        .chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
+}
+
 /// The credentials of an `Authorization` header value that uses the Basic
 /// scheme, still base64-encoded. The scheme name is case-insensitive
 /// ([RFC 9110, section 11.1](https://www.rfc-editor.org/rfc/rfc9110#section-11.1)).
@@ -341,6 +363,16 @@ mod tests {
             head(request).check_addressed_to("api.example.com", request.len()),
             Err(Misaddressed::Pipelined)
         );
+    }
+
+    #[test]
+    fn a_log_line_stops_at_the_first_line_and_escapes_control_characters() {
+        assert_eq!(
+            first_line(b"GET /\x1b[2J HTTP/1.1\r\nHost: h\r\n\r\nbody"),
+            "GET /\\u{1b}[2J HTTP/1.1"
+        );
+        assert_eq!(first_line(b"no line break"), "no line break");
+        assert_eq!(first_line(b""), "");
     }
 
     #[test]
