@@ -366,8 +366,8 @@ paths = ["/srv/checkouts/secret"]
 With a policy in place:
 
 - only the listed agents run, through `redan run`, and as their profiles
-  define them: no other image, command or user, and no secrets but the
-  agent's own credential, so a write-capable git token can't go in
+  define them: no other image or user, the profile's command with only
+  quoted arguments added, and no secrets but the agent's own credential, so a write-capable git token can't go in
 - a git push over HTTPS gets a 403 on every host. That covers git's own
   push protocol, not a forge's API: if a host in the ceiling accepts
   uploads, like a GitLab instance's commits API, a token the guest has can
