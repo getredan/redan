@@ -1030,26 +1030,6 @@ fn tls_connection_thread(
         return Ok(());
     }
 
-    // Reject Host/SNI mismatch (domain fronting).
-    // A malicious guest could set SNI to an allowed CDN host but Host
-    // to an attacker-controlled origin. The CDN routes on Host, so the
-    // secret ends up at the attacker. Reject unless they match.
-    if let Some(host) = extract_host_header(&request) {
-        // Strip port if present (Host: example.com:443)
-        let host_name = host.split(':').next().unwrap_or(&host);
-        if !host_name.eq_ignore_ascii_case(&sni) {
-            log::warn!("rejected domain fronting: SNI={sni}, Host={host_name}");
-            audit(
-                audit_log,
-                "reject",
-                &[("host", &sni), ("reason", "domain_fronting")],
-            );
-            let resp = b"HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n";
-            tls.write_all(resp)?;
-            return Ok(());
-        }
-    }
-
     // Reject chunked Transfer-Encoding. We read until Content-Length
     // is satisfied or headers are complete (for bodyless requests).
     // Chunked bodies have no Content-Length, so the body would be
@@ -1057,6 +1037,20 @@ fn tls_connection_thread(
     if request_has_chunked_te(&request) {
         log::warn!("rejected chunked Transfer-Encoding request");
         let resp = b"HTTP/1.1 411 Length Required\r\nConnection: close\r\n\r\n";
+        tls.write_all(resp)?;
+        return Ok(());
+    }
+
+    // Secrets are injected for the SNI, so the request has to be one
+    // request addressed to that host and nothing else (domain fronting).
+    if let Err(reason) = check_request_is_for(&request, &sni) {
+        log::warn!("rejected request for SNI={sni}: {reason}");
+        audit(audit_log, "reject", &[("host", &sni), ("reason", reason)]);
+        let resp: &[u8] = if reason == "domain_fronting" {
+            b"HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n"
+        } else {
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
+        };
         tls.write_all(resp)?;
         return Ok(());
     }
@@ -1688,17 +1682,44 @@ pub fn host_matches(pattern: &str, hostname: &str) -> bool {
     )
 }
 
-/// Extract the Host header value from an HTTP request.
-fn extract_host_header(data: &[u8]) -> Option<String> {
+/// Check that `data` is a single request for `sni`, the host secrets are
+/// injected for. It needs an origin-form target (`/path`), since a full URL
+/// there can name another host, exactly one Host header naming `sni`, alone
+/// or with `:443`, and nothing after its body. Only this request is checked
+/// and injected into, so a second one behind it is refused, not forwarded.
+///
+/// Returns the audit reason when the request is refused.
+fn check_request_is_for(data: &[u8], sni: &str) -> Result<(), &'static str> {
     let mut headers = [httparse::EMPTY_HEADER; 128];
     let mut req = httparse::Request::new(&mut headers);
-    if req.parse(data).is_err() {
-        return None;
+    let Ok(httparse::Status::Complete(body_offset)) = req.parse(data) else {
+        return Err("malformed_request");
+    };
+    if !req.path.is_some_and(|path| path.starts_with('/')) {
+        return Err("domain_fronting");
     }
-    req.headers
+    let mut hosts = req
+        .headers
         .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("host"))
-        .map(|header| String::from_utf8_lossy(header.value).into_owned())
+        .filter(|header| header.name.eq_ignore_ascii_case("host"));
+    let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        return Err("domain_fronting");
+    };
+    let names_sni = |name: &[u8]| name.eq_ignore_ascii_case(sni.as_bytes());
+    if !names_sni(host.value) && !host.value.strip_suffix(b":443").is_some_and(names_sni) {
+        return Err("domain_fronting");
+    }
+    let body_len = req
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("content-length"))
+        .and_then(|header| std::str::from_utf8(header.value).ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if data.len() > body_offset.saturating_add(body_len) {
+        return Err("pipelined_request");
+    }
+    Ok(())
 }
 
 use crate::secret::find_header_end as header_end_offset;
@@ -2277,21 +2298,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_host_from_request() {
-        let req = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
-        assert_eq!(extract_host_header(req).as_deref(), Some("api.example.com"));
-    }
-
-    #[test]
-    fn extract_host_with_port() {
-        let req = b"GET / HTTP/1.1\r\nHost: api.example.com:443\r\n\r\n";
-        assert_eq!(
-            extract_host_header(req).as_deref(),
-            Some("api.example.com:443")
-        );
-    }
-
-    #[test]
     fn connect_method_detected() {
         let req = b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
         assert!(request_is_connect(req));
@@ -2328,8 +2334,52 @@ mod tests {
     }
 
     #[test]
-    fn extract_host_missing() {
-        let req = b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n";
-        assert_eq!(extract_host_header(req), None);
+    fn requests_for_the_sni_host_go_through() {
+        for request in [
+            &b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nHost: API.Example.com:443\r\n\r\n",
+            b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello",
+        ] {
+            assert_eq!(
+                check_request_is_for(request, "api.example.com"),
+                Ok(()),
+                "{}",
+                String::from_utf8_lossy(request)
+            );
+        }
+    }
+
+    /// Secrets are injected by SNI, so anything that could address the
+    /// request to another host is refused before injection.
+    #[test]
+    fn requests_that_name_another_host_are_refused() {
+        for request in [
+            &b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: api.example.com\r\nHost: other.example\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: api.example.com:8443\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: api.example.com:x@other.example\r\n\r\n",
+            b"GET https://other.example/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        ] {
+            assert_eq!(
+                check_request_is_for(request, "api.example.com"),
+                Err("domain_fronting"),
+                "{}",
+                String::from_utf8_lossy(request)
+            );
+        }
+    }
+
+    /// The first request is the only one checked and injected into, so a
+    /// second one in the same read never goes upstream.
+    #[test]
+    fn a_second_request_after_the_first_is_refused() {
+        let request = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n\
+                        GET / HTTP/1.1\r\nHost: other.example\r\n\r\n";
+
+        assert_eq!(
+            check_request_is_for(request, "api.example.com"),
+            Err("pipelined_request")
+        );
     }
 }

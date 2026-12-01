@@ -193,17 +193,17 @@ switches to an opaque binary protocol that bypasses HTTP scrubbing.
 #### Domain fronting
 
 The proxy injects secrets based on TLS SNI hostname and connects
-upstream to that hostname. The HTTP Host header is not validated
-against the SNI. On shared CDN infrastructure (Cloudflare, AWS
-CloudFront), the CDN may route based on the Host header, not SNI.
-A malicious guest could set SNI to an allowed host on a shared CDN
-and Host to an attacker-controlled origin, causing the CDN to
-forward the request (with injected secrets) to the attacker.
+upstream to that hostname. On shared CDN infrastructure (Cloudflare,
+AWS CloudFront), the CDN may route on the request's Host header or
+target rather than the SNI, so a request that names another origin
+there could carry the injected secret to it.
 
-Redan rejects requests where the Host header does not match the TLS
-SNI hostname (HTTP 421 Misdirected Request). This blocks domain
-fronting in most cases. Residual risk: if the allowed host itself
-routes internally based on other headers or path components.
+Redan forwards one request per connection, and only when its target is
+a path (`/...`) and it has exactly one Host header naming the SNI host,
+alone or with `:443`. Anything else is refused before injection, with
+421 Misdirected Request, or 400 for a second request behind the first.
+Residual risk: if the allowed host itself routes internally based on
+other headers or path components.
 
 ## Configuration trust
 
