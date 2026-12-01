@@ -18,6 +18,7 @@
 //! `redan run claude` isn't covered. The trust prompt is, through `script`.
 
 mod escapes;
+mod policy;
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -89,6 +90,21 @@ impl Sandbox {
         Self { root }
     }
 
+    /// Put an admin policy with `content` in place for every `redan` run in
+    /// this sandbox. It belongs to you, which the `test-support` build
+    /// accepts in place of root.
+    fn with_policy(self, content: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = self.path("etc");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let policy = dir.join("policy.toml");
+        std::fs::write(&policy, content).unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o644)).unwrap();
+        self
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
     }
@@ -120,6 +136,10 @@ impl Sandbox {
             .env("XDG_DATA_HOME", data_home)
             .envs(std::env::var_os("LD_LIBRARY_PATH").map(|path| ("LD_LIBRARY_PATH", path)))
             .env(CANARY.0, CANARY.1);
+        let policy = self.path("etc/policy.toml");
+        if policy.exists() {
+            command.env("REDAN_TEST_POLICY", policy);
+        }
         command
     }
 

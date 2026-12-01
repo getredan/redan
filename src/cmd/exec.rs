@@ -26,6 +26,10 @@ pub(crate) enum LogDestination {
 /// Everything a session needs, assembled once from config, agent profile and
 /// flags before anything runs. A detached session gets it serialized.
 #[derive(serde::Serialize, serde::Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent switches, one per CLI flag, that the session reads one at a time"
+)]
 pub(crate) struct LaunchRequest {
     /// The agent profile the session runs, like `claude`, if any.
     pub agent: Option<String>,
@@ -55,6 +59,8 @@ pub(crate) struct LaunchRequest {
     pub read_only: Vec<String>,
     /// Launch headless Chrome with CDP and an allowlist proxy.
     pub browser: bool,
+    /// Relay SSH to allowed hosts.
+    pub ssh: bool,
 }
 
 /// Run a sandboxed VM session for `cfg` to completion. A detached session's
@@ -488,6 +494,7 @@ pub(crate) fn run(
         discover: cfg.discover,
         forwards: &forwards,
         upstream,
+        ssh: cfg.ssh,
     });
 
     // Reap the VM child (kills it first if the proxy hit its timeout

@@ -26,6 +26,12 @@ and are injected into HTTP requests at the network layer.
   that point out of the project or at a protected path, FIFOs and device
   files are refused. Each refusal is an `fs_deny` audit event. If the filter
   dies, the guest gets `ENOTCONN`, not the unfiltered directory.
+- **Loosening an admin policy**: `/etc/redan/policy.toml` only narrows.
+  redan reads it with sudo's checks (root-owned and not group- or
+  world-writable up to `/`, opened without following a link and checked
+  on the open fd), and refuses to start if it's there but fails a check.
+  The policy binds redan, not you: someone who wants around it can run an
+  agent without redan.
 - **Changes to the image**: every session of an image shares its
   directory, so the guest gets it read-only, as the lower layer of an
   overlay with a tmpfs on top. The session can write anywhere, and none of

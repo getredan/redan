@@ -19,7 +19,12 @@ impl Sandbox {
     /// Run `script` in a `test` image session started with `redan exec` and
     /// `args`, and assert that it ran to the end without printing
     /// `ESCAPED`. Returns the session's audit events.
-    fn attempt(&self, args: &[&str], script: &str, env: &[(&str, OsString)]) -> Vec<AuditEvent> {
+    pub(super) fn attempt(
+        &self,
+        args: &[&str],
+        script: &str,
+        env: &[(&str, OsString)],
+    ) -> Vec<AuditEvent> {
         let command = format!("{script} ; echo {DONE}");
         let mut full = vec!["exec", "--image", "test", "--timeout", "60"];
         full.extend(args);

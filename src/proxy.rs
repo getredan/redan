@@ -194,6 +194,8 @@ pub struct ProxyConfig<'a> {
     pub forwards: &'a [ForwardSpec],
     /// Where HTTPS connections go upstream. Tests point it at fake servers.
     pub upstream: tls::Upstream,
+    /// Relay SSH on port 22 to allowed hosts. Off, port 22 is closed.
+    pub ssh: bool,
 }
 
 /// Both ends of an intercepted TLS connection: the config the guest's
@@ -222,6 +224,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         discover,
         forwards,
         upstream,
+        ssh,
     } = cfg;
     let resolver = Arc::new(MitmCertResolver {
         ca: Arc::clone(&ca),
@@ -285,14 +288,16 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                 .map(|_| add_tcp_listener(&mut sockets, 443))
                 .collect(),
         },
-        ListenBacklog {
+    ];
+    if ssh {
+        backlogs.push(ListenBacklog {
             port: 22,
             kind: BacklogKind::Ssh,
             handles: (0..LISTEN_BACKLOG)
                 .map(|_| add_tcp_listener(&mut sockets, 22))
                 .collect(),
-        },
-    ];
+        });
+    }
 
     for fwd in forwards {
         backlogs.push(ListenBacklog {
@@ -311,7 +316,11 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         );
     }
 
-    log::info!("proxy listening on :22 (ssh), :53 (dns), :80, :443");
+    if ssh {
+        log::info!("proxy listening on :22 (ssh), :53 (dns), :80, :443");
+    } else {
+        log::info!("proxy listening on :53 (dns), :80, :443");
+    }
     let start = Instant::now();
 
     loop {

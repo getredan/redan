@@ -1,0 +1,288 @@
+//! The admin policy: an optional, root-owned file that narrows what redan
+//! allows on this machine, and that nothing you configure can loosen.
+//!
+//! The file is checked the way sudo checks sudoers: every directory above it
+//! and the file itself must belong to root and not be writable by group or
+//! others, and it's opened without following a link and checked on the open
+//! fd, so the file that's parsed is the one that was checked. A missing file
+//! means no policy. A file that fails a check or doesn't parse stops redan.
+
+use std::io::Read as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Where the policy lives. It's fixed, since an env var or flag that could
+/// point elsewhere could point at a missing file, which means no policy.
+pub const POLICY_PATH: &str = "/etc/redan/policy.toml";
+
+/// The policy format this redan reads.
+pub const VERSION: u32 = 1;
+
+/// Largest policy file redan reads, far above any real one.
+const MAX_POLICY_BYTES: u64 = 1 << 20;
+
+/// The policy file's contents.
+///
+/// ```toml
+/// version = 1
+/// min_redan = "0.4.0"
+///
+/// [files]
+/// hide = [".env", "*.key"]
+/// ```
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// The format version, see [`VERSION`].
+    pub version: u32,
+    /// The oldest redan that enforces everything in this policy.
+    pub min_redan: Option<String>,
+    #[serde(default)]
+    pub files: FilesPolicy,
+}
+
+/// `[files]`: added to every session's own `[files]` rules.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesPolicy {
+    #[serde(default)]
+    pub hide: Vec<String>,
+    #[serde(default)]
+    pub read_only: Vec<String>,
+}
+
+/// A policy as loaded, with where it came from.
+#[derive(Debug)]
+pub struct Loaded {
+    pub policy: Policy,
+    pub path: PathBuf,
+    /// `sha256:<hex>` of the file, so you can quote which policy applied.
+    pub hash: String,
+}
+
+/// Load the policy at `path`, which must belong to `owner`, like every
+/// directory from `checked_from` down to it. Returns `None` if there's no
+/// file.
+///
+/// # Errors
+///
+/// Returns a message saying what's wrong if a directory or the file fails a
+/// check, or the file can't be read, doesn't parse, or needs a newer redan.
+pub fn load(path: &Path, owner: u32, checked_from: &Path) -> Result<Option<Loaded>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .filter(|dir| dir.starts_with(checked_from))
+    {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} isn't a directory", dir.display()));
+        }
+        check_owner(dir, &meta, owner)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} isn't a regular file", path.display()));
+    }
+    check_owner(path, &meta, owner)?;
+
+    let mut content = String::new();
+    file.take(MAX_POLICY_BYTES)
+        .read_to_string(&mut content)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let policy = parse(&content).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(Loaded {
+        policy,
+        path: path.to_path_buf(),
+        hash: crate::trust::fingerprint(content.as_bytes()),
+    }))
+}
+
+fn check_owner(path: &Path, meta: &std::fs::Metadata, owner: u32) -> Result<(), String> {
+    if meta.uid() != owner {
+        let expected = if owner == 0 {
+            "root"
+        } else {
+            "the expected user"
+        };
+        return Err(format!("{} doesn't belong to {expected}", path.display()));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "{} is writable by group or others (mode {:o})",
+            path.display(),
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Parse a policy and check that this redan can enforce it.
+fn parse(content: &str) -> Result<Policy, String> {
+    // The version comes first, so a newer policy with keys this redan doesn't
+    // know says which redan it needs rather than which key is unknown.
+    #[derive(Deserialize)]
+    struct Versioned {
+        version: Option<u32>,
+        min_redan: Option<String>,
+    }
+    let versioned: Versioned = toml::from_str(content).map_err(|e| e.message().to_string())?;
+    let ours = env!("CARGO_PKG_VERSION");
+    if let Some(min) = &versioned.min_redan {
+        let needed = parse_version(min).ok_or_else(|| format!("min_redan {min:?} isn't x.y.z"))?;
+        if parse_version(ours).is_some_and(|ours| ours < needed) {
+            return Err(format!(
+                "this policy needs redan {min} or later, and this is {ours}"
+            ));
+        }
+    }
+    match versioned.version {
+        Some(VERSION) => {}
+        Some(other) => {
+            return Err(format!(
+                "this policy is version {other}, and redan {ours} reads version {VERSION}"
+            ));
+        }
+        None => return Err(format!("missing version = {VERSION}")),
+    }
+    let policy: Policy = toml::from_str(content).map_err(|e| e.message().to_string())?;
+    crate::filter::Rules::new(&policy.files.hide, &policy.files.read_only)
+        .map_err(|e| format!("[files] has an {e}"))?;
+    Ok(policy)
+}
+
+fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(str::parse);
+    let parsed = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    parts.next().is_none().then_some(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A policy dir and file owned by you, mode 0755 and 0644.
+    fn policy_file(content: &str) -> (tempfile::TempDir, PathBuf, u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("policy.toml");
+        std::fs::write(&path, content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let uid = std::fs::metadata(&path).unwrap().uid();
+        (dir, path, uid)
+    }
+
+    #[test]
+    fn a_missing_policy_is_no_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.toml");
+        assert!(load(&path, 0, dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_valid_policy_loads_with_its_hash() {
+        let (dir, path, uid) = policy_file("version = 1\n[files]\nhide = [\".env\"]\n");
+
+        let loaded = load(&path, uid, dir.path()).unwrap().unwrap();
+
+        assert_eq!(loaded.policy.files.hide, [".env"]);
+        assert!(loaded.hash.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn a_policy_someone_else_owns_is_refused() {
+        let (dir, path, uid) = policy_file("version = 1\n");
+
+        let err = load(&path, uid + 1, dir.path()).unwrap_err();
+
+        assert!(err.contains("doesn't belong to the expected user"), "{err}");
+    }
+
+    #[test]
+    fn a_policy_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (dir, path, uid) = policy_file("version = 1\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            load(&path, uid, dir.path())
+                .unwrap_err()
+                .contains("writable by group or others")
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            load(&path, uid, dir.path())
+                .unwrap_err()
+                .contains("writable by group or others")
+        );
+    }
+
+    #[test]
+    fn a_policy_that_is_a_link_is_refused() {
+        let (dir, path, uid) = policy_file("version = 1\n");
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+
+        let err = load(&link, uid, dir.path()).unwrap_err();
+
+        assert!(err.contains("cannot open"), "{err}");
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        let (dir, path, uid) = policy_file("version = 1\n[network]\nallow = []\n");
+
+        let err = load(&path, uid, dir.path()).unwrap_err();
+
+        assert!(err.contains("unknown field `network`"), "{err}");
+    }
+
+    #[test]
+    fn a_newer_policy_says_which_redan_it_needs() {
+        let (dir, path, uid) =
+            policy_file("version = 2\nmin_redan = \"99.0.0\"\n[future]\nx = 1\n");
+
+        let err = load(&path, uid, dir.path()).unwrap_err();
+
+        assert!(
+            err.contains("this policy needs redan 99.0.0 or later"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_policy_without_a_known_version_is_refused() {
+        for (content, wanted) in [
+            ("", "missing version = 1"),
+            ("version = 2\n", "this policy is version 2"),
+            ("version = 1\nmin_redan = \"1.0\"\n", "isn't x.y.z"),
+        ] {
+            let (dir, path, uid) = policy_file(content);
+            let err = load(&path, uid, dir.path()).unwrap_err();
+            assert!(err.contains(wanted), "{content:?}: {err}");
+        }
+    }
+}
