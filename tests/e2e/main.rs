@@ -381,6 +381,26 @@ fn login_stores_a_token_that_run_injects() {
     );
 }
 
+/// `redan doctor` checks a stored credential the way a session would, so a
+/// token file others can read is a warning there and not a surprise later.
+#[test]
+fn doctor_warns_about_a_stored_credential_others_can_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sandbox = Sandbox::new("test");
+    let path = "home/.config/redan/credentials/REDAN_TEST_AGENT_TOKEN";
+    sandbox.write(path, "tok");
+    std::fs::set_permissions(sandbox.path(path), std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = sandbox.redan(&["doctor"], &[]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("[warn] test credential:") && stdout.contains("others can read it"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// The command goes to the guest through the per-session share, so it can
 /// be longer than the kernel command line allows and hold any text, like a
 /// prompt in another language.

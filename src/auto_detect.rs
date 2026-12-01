@@ -296,26 +296,36 @@ fn detect_one(agent: &'static AgentDef) -> Option<DetectedAgent> {
     })
 }
 
-/// The agent's first available auth method: the first `EnvSecret` whose
-/// env var is set to a non-empty value or that `redan login` stored a
-/// credential for, the env var first, or the first `StagedFiles` whose
-/// probe file exists under `$HOME`. `env` reads an env var and `home` is
-/// `$HOME` (both injected in tests).
+/// The agent's first available auth method. Any `EnvSecret` whose env var
+/// is set to a non-empty value comes first, so a variable you export wins
+/// over everything stored. After that, in the profile's order, an
+/// `EnvSecret` that `redan login` stored a credential for or a
+/// `StagedFiles` whose probe file exists under `$HOME`. `env` reads an env
+/// var and `home` is `$HOME` (both injected in tests).
 fn resolve_auth(
     agent: &'static AgentDef,
     env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
 ) -> Option<ResolvedAuth> {
+    let exported = agent.auth.iter().find(|method| {
+        matches!(method, AuthMethod::EnvSecret { env_var, .. }
+            if env(env_var).is_some_and(|v| !v.trim().is_empty()))
+    });
+    if let Some(method) = exported {
+        return Some(ResolvedAuth {
+            method,
+            host_dir: None,
+            stored: false,
+        });
+    }
     agent.auth.iter().find_map(|method| match method {
         AuthMethod::EnvSecret { env_var, .. } => {
-            let from_env = env(env_var).is_some_and(|v| !v.trim().is_empty());
-            let stored = !from_env
-                && home.is_some_and(|home| {
-                    crate::provider::credentials_dir(home)
-                        .join(env_var)
-                        .exists()
-                });
-            (from_env || stored).then_some(ResolvedAuth {
+            let stored = home.is_some_and(|home| {
+                crate::provider::credentials_dir(home)
+                    .join(env_var)
+                    .exists()
+            });
+            stored.then_some(ResolvedAuth {
                 method,
                 host_dir: None,
                 stored,
@@ -779,6 +789,22 @@ mod tests {
             build_config(&env_wins).config.secrets["CLAUDE_CODE_OAUTH_TOKEN"].value,
             "env://CLAUDE_CODE_OAUTH_TOKEN"
         );
+    }
+
+    #[test]
+    fn exported_token_wins_over_a_stored_key_listed_before_it() {
+        let home = tempfile::tempdir().unwrap();
+        crate::provider::write_credential(home.path(), "ANTHROPIC_API_KEY", "key").unwrap();
+
+        let r = resolve_auth(
+            &CLAUDE_CODE,
+            only("CLAUDE_CODE_OAUTH_TOKEN", "tok"),
+            Some(home.path()),
+        )
+        .unwrap();
+
+        assert_eq!(resolved_env_var(&r), Some("CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!r.stored);
     }
 
     #[test]
