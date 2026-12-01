@@ -60,10 +60,8 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
             toplevel.display()
         ));
     }
-    let remotes = git(&toplevel, &["config", "--get-regexp", r"^remote\..*\.url$"])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.split_once(' ').map(|(_, url)| url.trim()))
+    let remotes = remote_urls(&toplevel)?
+        .iter()
         .map(|url| {
             normalize_remote(url).ok_or_else(|| format!("can't read the remote URL {url:?}"))
         })
@@ -77,6 +75,37 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
         ));
     }
     Ok(Project { toplevel, remotes })
+}
+
+/// Every URL git would fetch from or push to for `toplevel`: each remote's
+/// fetch and push URLs as `git remote get-url` expands them, so an
+/// `insteadOf` shortcut can't hide the real host, and the URL of every
+/// submodule that's been initialized, whose files are in the checkout.
+fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
+    let mut urls = Vec::new();
+    for remote in git(toplevel, &["remote"])?.lines() {
+        for push in [false, true] {
+            let mut args = vec!["remote", "get-url", "--all"];
+            if push {
+                args.push("--push");
+            }
+            args.push(remote);
+            urls.extend(git(toplevel, &args)?.lines().map(str::to_string));
+        }
+    }
+    let submodules = git(
+        toplevel,
+        &["config", "--local", "--get-regexp", r"^submodule\..*\.url$"],
+    )
+    .unwrap_or_default();
+    urls.extend(
+        submodules
+            .lines()
+            .filter_map(|line| line.split_once(' ').map(|(_, url)| url.trim().to_string())),
+    );
+    urls.sort();
+    urls.dedup();
+    Ok(urls)
 }
 
 /// The first `.git` below `toplevel` that isn't its own or a submodule's.
@@ -150,7 +179,14 @@ pub fn normalize_remote(url: &str) -> Option<String> {
         .strip_suffix(".git")
         .unwrap_or(path)
         .trim_end_matches('/');
-    if path.is_empty() || path.split('/').any(|part| part.is_empty() || part == "..") {
+    // A `.` segment or a percent escape could name a protected path that the
+    // pattern doesn't see, depending on how the server reads it.
+    if path.is_empty()
+        || path.contains('%')
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
         return None;
     }
     Some(format!("{host}/{path}").to_ascii_lowercase())
@@ -194,6 +230,8 @@ mod tests {
             "https://*/repo.git",
             "https://github.com/",
             "git@host:a/../b",
+            "https://git.example.com/finance/./secret.git",
+            "https://git.example.com/fin%61nce/secret.git",
         ] {
             assert_eq!(normalize_remote(url), None, "{url}");
         }
@@ -232,6 +270,48 @@ mod tests {
         git_init(&home.path().join("work/other"));
         let err = find(home.path(), None).unwrap_err();
         assert!(err.contains("holds another checkout at"), "{err}");
+    }
+
+    fn git_config(dir: &Path, key: &str, value: &str) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["config", key, value])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn find_sees_remotes_through_insteadof_push_urls_and_submodules() {
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        git_config(repo.path(), "url.git@git.example.com:.insteadOf", "ex:");
+        git_config(repo.path(), "remote.origin.url", "ex:finance/secret.git");
+        git_config(
+            repo.path(),
+            "remote.origin.pushurl",
+            "https://git.example.com/finance/push.git",
+        );
+        git_config(
+            repo.path(),
+            "submodule.lib.url",
+            "https://git.example.com/finance/lib.git",
+        );
+
+        let project = find(repo.path(), None).unwrap();
+
+        for remote in [
+            "git.example.com/finance/secret",
+            "git.example.com/finance/push",
+            "git.example.com/finance/lib",
+        ] {
+            assert!(
+                project.remotes.contains(&remote.to_string()),
+                "{remote} in {:?}",
+                project.remotes
+            );
+        }
     }
 
     #[test]

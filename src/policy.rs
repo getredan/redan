@@ -40,7 +40,7 @@ const MAX_POLICY_BYTES: u64 = 1 << 20;
 /// hide = [".env", "*.key"]
 ///
 /// [protected]
-/// remotes = ["git.example.com/finance/*"]
+/// remotes = ["git.example.com/finance/**"]
 /// paths = ["/srv/secret-checkout"]
 /// ```
 ///
@@ -66,7 +66,8 @@ pub struct Policy {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectedPolicy {
-    /// Remote URLs as `host/path` globs, like `git.example.com/finance/*`.
+    /// Remote URLs as `host/path` globs, like `git.example.com/finance/**`.
+    /// `*` stays inside one path segment, so `finance/*` misses subgroups.
     /// Every remote of the project counts, not only `origin`.
     #[serde(default)]
     pub remotes: Vec<String>,

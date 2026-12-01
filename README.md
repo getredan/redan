@@ -359,7 +359,7 @@ forward_ports = [5432]
 hide = [".env", ".env.*", "*.key"]
 
 [protected]
-remotes = ["git.example.com/finance/*"]
+remotes = ["git.example.com/finance/**"]
 paths = ["/srv/checkouts/secret"]
 ```
 
