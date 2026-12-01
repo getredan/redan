@@ -204,26 +204,11 @@ mod tests {
     /// of `at` seconds since the epoch. Unlike rustls, OpenSSL also checks the
     /// CA's own dates.
     fn openssl_verify(ca: &MitmCa, leaf: &CertifiedKey, at: i64) -> std::process::Output {
-        use base64::Engine as _;
-
         let dir = tempfile::tempdir().unwrap();
         let ca_pem = dir.path().join("ca.pem");
-        let leaf_pem = dir.path().join("leaf.pem");
+        let leaf_der = dir.path().join("leaf.der");
         std::fs::write(&ca_pem, ca.ca_cert_pem()).unwrap();
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&leaf.cert[0]);
-        let lines: Vec<&str> = encoded
-            .as_bytes()
-            .chunks(64)
-            .map(|line| std::str::from_utf8(line).unwrap())
-            .collect();
-        std::fs::write(
-            &leaf_pem,
-            format!(
-                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-                lines.join("\n")
-            ),
-        )
-        .unwrap();
+        std::fs::write(&leaf_der, &leaf.cert[0]).unwrap();
         std::process::Command::new("openssl")
             .args([
                 "verify",
@@ -233,7 +218,7 @@ mod tests {
                 "-CAfile",
             ])
             .arg(&ca_pem)
-            .arg(&leaf_pem)
+            .arg(&leaf_der)
             .output()
             .expect("the CA tests run the openssl command")
     }
