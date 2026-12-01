@@ -11,18 +11,22 @@ use std::time::Duration;
 use redan::dirs::Dirs;
 use redan::{logfmt, session};
 
+use crate::cmd::Failure;
+
 /// Poll interval while following a log that has reached EOF.
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
 
-pub fn run(session_id: Option<&str>, follow: bool, json: bool, dirs: &Dirs) {
+pub fn run(session_id: Option<&str>, follow: bool, json: bool, dirs: &Dirs) -> Result<(), Failure> {
     let Some(meta) = session::find_session(session_id, dirs) else {
-        eprintln!("no matching session found");
-        std::process::exit(1);
+        return Err(Failure::from("no matching session found"));
     };
     let path = session::resolved_audit_log_path(&meta, dirs);
     if !path.exists() {
-        eprintln!("no audit log for session {} ({})", meta.id, path.display());
-        std::process::exit(1);
+        return Err(Failure::from(format!(
+            "no audit log for session {} ({})",
+            meta.id,
+            path.display()
+        )));
     }
 
     let result = if follow {
@@ -33,10 +37,13 @@ pub fn run(session_id: Option<&str>, follow: bool, json: bool, dirs: &Dirs) {
     if let Err(e) = result {
         // A broken pipe (e.g. piping into `head`) is a normal exit, not a fault.
         if e.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("cannot read {}: {e}", path.display());
-            std::process::exit(1);
+            return Err(Failure::from(format!(
+                "cannot read {}: {e}",
+                path.display()
+            )));
         }
     }
+    Ok(())
 }
 
 /// Format one stored line for display. `--json` passes the raw event through

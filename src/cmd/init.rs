@@ -3,6 +3,8 @@ use std::path::Path;
 use redan::config;
 use redan::templates;
 
+use crate::cmd::Failure;
+
 pub(crate) struct ProjectDetection {
     pub description: String,
     pub hosts: Vec<String>,
@@ -11,10 +13,11 @@ pub(crate) struct ProjectDetection {
     pub devcontainer: Option<String>,
 }
 
-pub(crate) fn run(claude: bool) {
+pub(crate) fn run(claude: bool) -> Result<(), Failure> {
     if Path::new("redan.toml").exists() {
-        eprintln!("redan.toml already exists. Remove it first to re-initialize.");
-        std::process::exit(1);
+        return Err(Failure::from(
+            "redan.toml already exists. Remove it first to re-initialize.",
+        ));
     }
 
     let mut cfg = config::Config::default();
@@ -72,7 +75,7 @@ pub(crate) fn run(claude: bool) {
             }
         }
 
-        write_claude_devcontainer(&detections, &packages);
+        write_claude_devcontainer(&detections, &packages)?;
     } else {
         cfg.command = Some("/bin/sh".into());
     }
@@ -90,10 +93,8 @@ pub(crate) fn run(claude: bool) {
     // Write redan.toml with inline comments
     let content = templates::redan_toml(&cfg, claude);
 
-    std::fs::write("redan.toml", &content).unwrap_or_else(|e| {
-        eprintln!("cannot write redan.toml: {e}");
-        std::process::exit(1);
-    });
+    std::fs::write("redan.toml", &content)
+        .map_err(|e| Failure::from(format!("cannot write redan.toml: {e}")))?;
 
     eprintln!("wrote redan.toml");
     let img = cfg.image.as_deref().unwrap_or("dev");
@@ -130,18 +131,20 @@ pub(crate) fn run(claude: bool) {
         eprintln!("     hosts = [\"api.example.com\"]");
     }
     eprintln!("  Run: redan exec");
+    Ok(())
 }
 
-fn write_claude_devcontainer(detections: &[ProjectDetection], packages: &[String]) {
+fn write_claude_devcontainer(
+    detections: &[ProjectDetection],
+    packages: &[String],
+) -> Result<(), Failure> {
     let dir = Path::new(".devcontainer/redan");
     if dir.exists() {
         eprintln!(".devcontainer/redan already exists, skipping generation");
-        return;
+        return Ok(());
     }
-    std::fs::create_dir_all(dir).unwrap_or_else(|e| {
-        eprintln!("cannot create {}: {e}", dir.display());
-        std::process::exit(1);
-    });
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Failure::from(format!("cannot create {}: {e}", dir.display())))?;
 
     let has = |name: &str| detections.iter().any(|d| d.description.contains(name));
 
@@ -183,21 +186,17 @@ fn write_claude_devcontainer(detections: &[ProjectDetection], packages: &[String
     let dockerfile =
         templates::claude_dockerfile(base_image, &apt_packages, needs_node, has_python);
 
-    std::fs::write(dir.join("Dockerfile"), &dockerfile).unwrap_or_else(|e| {
-        eprintln!("cannot write Dockerfile: {e}");
-        std::process::exit(1);
-    });
+    std::fs::write(dir.join("Dockerfile"), &dockerfile)
+        .map_err(|e| Failure::from(format!("cannot write Dockerfile: {e}")))?;
     std::fs::write(
         dir.join("devcontainer.json"),
         templates::devcontainer_json(),
     )
-    .unwrap_or_else(|e| {
-        eprintln!("cannot write devcontainer.json: {e}");
-        std::process::exit(1);
-    });
+    .map_err(|e| Failure::from(format!("cannot write devcontainer.json: {e}")))?;
 
     eprintln!("wrote .devcontainer/redan/Dockerfile");
     eprintln!("wrote .devcontainer/redan/devcontainer.json");
+    Ok(())
 }
 
 #[expect(

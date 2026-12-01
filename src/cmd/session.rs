@@ -3,6 +3,8 @@
 use redan::dirs::Dirs;
 use redan::session;
 
+use crate::cmd::Failure;
+
 /// `redan sessions`: every session with its status.
 pub(crate) fn list(dirs: &Dirs) {
     let sessions = session::list_sessions(dirs);
@@ -26,18 +28,15 @@ pub(crate) fn list(dirs: &Dirs) {
 }
 
 /// `redan sessions show`.
-pub(crate) fn show(id: &str, dirs: &Dirs) {
+pub(crate) fn show(id: &str, dirs: &Dirs) -> Result<(), Failure> {
     if !session::valid_session_id(id) {
-        eprintln!("invalid session ID: {id}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("invalid session ID: {id}")));
     }
     let dir = session::session_dir(id, dirs);
     let meta_path = dir.join("meta.json");
     if let Ok(content) = std::fs::read_to_string(&meta_path) {
-        let meta: session::SessionMeta = serde_json::from_str(&content).unwrap_or_else(|e| {
-            eprintln!("corrupt session metadata: {e}");
-            std::process::exit(1);
-        });
+        let meta: session::SessionMeta = serde_json::from_str(&content)
+            .map_err(|e| Failure::from(format!("corrupt session metadata: {e}")))?;
         println!("session:  {}", meta.id);
         println!("status:   {}", status_label(&meta));
         println!("image:    {}", meta.image.as_deref().unwrap_or("-"));
@@ -55,28 +54,24 @@ pub(crate) fn show(id: &str, dirs: &Dirs) {
             }
         }
     } else {
-        eprintln!("session {id} not found");
-        std::process::exit(1);
+        return Err(Failure::from(format!("session {id} not found")));
     }
+    Ok(())
 }
 
 /// `redan sessions remove`: one session, or every one that has exited.
-pub(crate) fn remove(id: Option<String>, dirs: &Dirs) {
+pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
     if let Some(id) = id {
         if !session::valid_session_id(&id) {
-            eprintln!("invalid session ID: {id}");
-            std::process::exit(1);
+            return Err(Failure::from(format!("invalid session ID: {id}")));
         }
         let dir = session::session_dir(&id, dirs);
         if dir.exists() {
-            std::fs::remove_dir_all(&dir).unwrap_or_else(|e| {
-                eprintln!("cannot remove session {id}: {e}");
-                std::process::exit(1);
-            });
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| Failure::from(format!("cannot remove session {id}: {e}")))?;
             eprintln!("removed session {id}");
         } else {
-            eprintln!("session {id} not found");
-            std::process::exit(1);
+            return Err(Failure::from(format!("session {id} not found")));
         }
     } else {
         let sessions = session::list_sessions(dirs);
@@ -96,21 +91,24 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) {
         }
         eprintln!("removed {removed} exited session(s)");
     }
+    Ok(())
 }
 
-pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) {
-    let mut meta = session::find_session(id_or_name, dirs).unwrap_or_else(|| {
-        if let Some(q) = id_or_name {
-            eprintln!("session '{q}' not found");
-        } else {
-            eprintln!("no sessions found");
-        }
-        std::process::exit(1);
-    });
+/// The session `id_or_name` names, or the newest one.
+fn find(id_or_name: Option<&str>, dirs: &Dirs) -> Result<session::SessionMeta, Failure> {
+    session::find_session(id_or_name, dirs).ok_or_else(|| {
+        Failure::from(id_or_name.map_or_else(
+            || "no sessions found".to_string(),
+            |q| format!("session '{q}' not found"),
+        ))
+    })
+}
+
+pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
+    let mut meta = find(id_or_name, dirs)?;
 
     if !meta.is_alive() {
-        eprintln!("session {} is not running", meta.id);
-        std::process::exit(1);
+        return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
     // The daemon may not have written the console socket path to meta.json yet.
@@ -129,37 +127,33 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) {
                 meta = fresh;
             }
         }
-        eprintln!(
+        return Err(Failure::from(format!(
             "session {} has no console socket (started without --detach?)",
             meta.id
-        );
-        std::process::exit(1);
+        )));
     };
 
     let sock_path = std::path::Path::new(&sock_path_str);
     if !sock_path.exists() {
-        eprintln!("console socket not found: {}", sock_path.display());
-        std::process::exit(1);
+        return Err(Failure::from(format!(
+            "console socket not found: {}",
+            sock_path.display()
+        )));
     }
 
     eprintln!("attaching to session {} ...", meta.id);
 
-    let stream = std::os::unix::net::UnixStream::connect(sock_path).unwrap_or_else(|e| {
-        eprintln!("cannot connect to console: {e}");
-        std::process::exit(1);
-    });
+    let stream = std::os::unix::net::UnixStream::connect(sock_path)
+        .map_err(|e| Failure::from(format!("cannot connect to console: {e}")))?;
 
     // Raw terminal mode for interactive I/O
-    let _raw_guard = redan::terminal::RawTerminalGuard::enter().unwrap_or_else(|e| {
-        eprintln!("cannot enter raw terminal mode: {e}");
-        std::process::exit(1);
-    });
+    let _raw_guard = redan::terminal::RawTerminalGuard::enter()
+        .map_err(|e| Failure::from(format!("cannot enter raw terminal mode: {e}")))?;
 
     // Relay between stdin/stdout and the console socket
-    let reader = stream.try_clone().unwrap_or_else(|e| {
-        eprintln!("cannot clone socket: {e}");
-        std::process::exit(1);
-    });
+    let reader = stream
+        .try_clone()
+        .map_err(|e| Failure::from(format!("cannot clone socket: {e}")))?;
 
     // Socket → stdout
     let stdout_thread = std::thread::spawn(move || {
@@ -198,6 +192,7 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) {
 
     let _ = stdout_thread.join();
     eprintln!("\ndetached from session {}", meta.id);
+    Ok(())
 }
 
 /// Convert a pid read from session metadata into a value that is safe to pass
@@ -231,37 +226,25 @@ fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) {
-    let meta = session::find_session(id_or_name, dirs).unwrap_or_else(|| {
-        if let Some(q) = id_or_name {
-            eprintln!("session '{q}' not found");
-        } else {
-            eprintln!("no sessions found");
-        }
-        std::process::exit(1);
-    });
+pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
+    let meta = find(id_or_name, dirs)?;
 
     if !meta.is_alive() {
-        eprintln!("session {} is not running", meta.id);
-        std::process::exit(1);
+        return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
-    let pid = meta.pid.unwrap_or_else(|| {
-        eprintln!("session {} has no pid recorded", meta.id);
-        std::process::exit(1);
-    });
+    let pid = meta
+        .pid
+        .ok_or_else(|| Failure::from(format!("session {} has no pid recorded", meta.id)))?;
 
-    let target = kill_target(pid).unwrap_or_else(|e| {
-        eprintln!("session {}: {e}", meta.id);
-        std::process::exit(1);
-    });
+    let target =
+        kill_target(pid).map_err(|e| Failure::from(format!("session {}: {e}", meta.id)))?;
 
     eprintln!("stopping session {} (pid {pid})...", meta.id);
 
     // Send SIGTERM for graceful shutdown
     if let Err(e) = send_signal(target, libc::SIGTERM) {
-        eprintln!("failed to send SIGTERM: {e}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("failed to send SIGTERM: {e}")));
     }
 
     // Wait briefly for exit, then SIGKILL
@@ -269,7 +252,7 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) {
         std::thread::sleep(std::time::Duration::from_millis(100));
         if !meta.is_alive() {
             eprintln!("session {} stopped", meta.id);
-            return;
+            return Ok(());
         }
     }
 
@@ -281,10 +264,10 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) {
             eprintln!("session {} exited", meta.id);
         }
         Err(e) => {
-            eprintln!("failed to send SIGKILL: {e}");
-            std::process::exit(1);
+            return Err(Failure::from(format!("failed to send SIGKILL: {e}")));
         }
     }
+    Ok(())
 }
 
 fn status_label(s: &session::SessionMeta) -> &'static str {
