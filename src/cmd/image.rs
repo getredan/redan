@@ -4,20 +4,21 @@
 use redan::dirs::Dirs;
 use redan::image;
 
-use crate::cmd;
+use crate::cmd::{self, Failure};
 
 /// `redan image create`.
-pub(crate) fn create(name: &str, packages: &[String], run_commands: &[String], dirs: &Dirs) {
+pub(crate) fn create(
+    name: &str,
+    packages: &[String],
+    run_commands: &[String],
+    dirs: &Dirs,
+) -> Result<(), Failure> {
     if packages.is_empty() && run_commands.is_empty() {
         eprintln!("warning: creating image with no packages or commands. Use --packages or --run.");
     }
-    match image::create(name, packages, run_commands, dirs) {
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("image create failed: {e}");
-            std::process::exit(1);
-        }
-    }
+    image::create(name, packages, run_commands, dirs)
+        .map_err(|e| Failure::from(format!("image create failed: {e}")))?;
+    Ok(())
 }
 
 /// `redan image list`: each image with its size and age.
@@ -40,17 +41,21 @@ pub(crate) fn list(dirs: &Dirs) {
 }
 
 /// `redan image remove`.
-pub(crate) fn remove(name: &str, dirs: &Dirs) {
-    match image::remove(name, dirs) {
-        Ok(()) => eprintln!("removed image '{name}'"),
-        Err(e) => {
-            eprintln!("remove failed: {e}");
-            std::process::exit(1);
-        }
-    }
+pub(crate) fn remove(name: &str, dirs: &Dirs) -> Result<(), Failure> {
+    image::remove(name, dirs).map_err(|e| Failure::from(format!("remove failed: {e}")))?;
+    eprintln!("removed image '{name}'");
+    Ok(())
 }
 
-/// `redan image import`.
+/// Where `redan image import` takes an image from.
+enum Source {
+    Docker(String),
+    Dockerfile(String),
+    Devcontainer(String),
+}
+
+/// `redan image import`. The source is checked before `force` removes
+/// anything.
 pub(crate) fn import(
     name: &str,
     from: Option<String>,
@@ -58,38 +63,41 @@ pub(crate) fn import(
     devcontainer: Option<String>,
     force: bool,
     dirs: &Dirs,
-) {
-    if let Err(e) = import_image(name, from, dockerfile, devcontainer, force, dirs) {
-        eprintln!("import failed: {e}");
-        std::process::exit(1);
-    }
+) -> Result<(), Failure> {
+    let source = from
+        .map(Source::Docker)
+        .or_else(|| dockerfile.map(Source::Dockerfile))
+        .or_else(|| devcontainer.map(Source::Devcontainer))
+        .ok_or("specify --from <image>, --dockerfile <path>, or --devcontainer <path>")?;
+    import_image(name, source, force, dirs)
+        .map_err(|e| Failure::from(format!("import failed: {e}")))
 }
 
-pub(crate) fn update(name: &str, dirs: &Dirs) {
+pub(crate) fn update(name: &str, dirs: &Dirs) -> Result<(), Failure> {
     let path = match image::image_path(name, dirs) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
+            return Err(Failure::from(format!("error: {e}")));
         }
     };
     if !path.exists() {
-        eprintln!("image '{name}' not found");
-        std::process::exit(1);
+        return Err(Failure::from(format!("image '{name}' not found")));
     }
 
-    let meta = redan::image_meta::ImageMeta::load(&path).unwrap_or_else(|| {
+    let Some(meta) = redan::image_meta::ImageMeta::load(&path) else {
         eprintln!("image '{name}' has no build metadata (cannot determine how it was built)");
-        eprintln!("  remove and rebuild manually: redan image remove {name}");
-        std::process::exit(1);
-    });
+        return Err(Failure::from(format!(
+            "  remove and rebuild manually: redan image remove {name}"
+        )));
+    };
 
     eprintln!("updating image '{name}'...");
 
     if matches!(meta.source, redan::image_meta::ImageSource::Unknown) {
         eprintln!("image '{name}' was built from an unknown source, cannot update");
-        eprintln!("  remove and rebuild manually: redan image remove {name}");
-        std::process::exit(1);
+        return Err(Failure::from(format!(
+            "  remove and rebuild manually: redan image remove {name}"
+        )));
     }
 
     // Move old image aside so we can restore it if the rebuild fails.
@@ -100,8 +108,7 @@ pub(crate) fn update(name: &str, dirs: &Dirs) {
         b
     };
     if let Err(e) = std::fs::rename(&path, &backup) {
-        eprintln!("cannot back up old image: {e}");
-        std::process::exit(1);
+        return Err(Failure::from(format!("cannot back up old image: {e}")));
     }
 
     let result = match &meta.source {
@@ -130,25 +137,19 @@ pub(crate) fn update(name: &str, dirs: &Dirs) {
         Err(e) => {
             eprintln!("update failed: {e}");
             // Restore the old image so the user isn't left with nothing
-            if let Err(restore_err) = std::fs::rename(&backup, &path) {
+            let message = if let Err(restore_err) = std::fs::rename(&backup, &path) {
                 eprintln!("cannot restore old image: {restore_err}");
-                eprintln!("  backup is at: {}", backup.display());
+                format!("  backup is at: {}", backup.display())
             } else {
-                eprintln!("old image restored");
-            }
-            std::process::exit(1);
+                "old image restored".to_string()
+            };
+            return Err(Failure::from(message));
         }
     }
+    Ok(())
 }
 
-fn import_image(
-    name: &str,
-    from: Option<String>,
-    dockerfile: Option<String>,
-    devcontainer: Option<String>,
-    force: bool,
-    dirs: &Dirs,
-) -> std::io::Result<()> {
+fn import_image(name: &str, source: Source, force: bool, dirs: &Dirs) -> std::io::Result<()> {
     if force
         && let Ok(path) = image::image_path(name, dirs)
         && path.exists()
@@ -156,21 +157,15 @@ fn import_image(
         eprintln!("removing existing image '{name}'...");
         image::remove(name, dirs)?;
     }
-    if let Some(docker_image) = from {
-        image::import_docker(name, &docker_image, dirs)?;
-        return Ok(());
-    }
-    if let Some(path) = dockerfile {
-        image::import_dockerfile(name, &path, dirs)?;
-        return Ok(());
-    }
-    if let Some(path) = devcontainer {
-        let config_path = cmd::init::resolve_devcontainer_path(&path);
-        image::import_devcontainer(name, &config_path, dirs)?;
-        return Ok(());
-    }
-    eprintln!("specify --from <image>, --dockerfile <path>, or --devcontainer <path>");
-    std::process::exit(1);
+    match source {
+        Source::Docker(docker_image) => image::import_docker(name, &docker_image, dirs)?,
+        Source::Dockerfile(path) => image::import_dockerfile(name, &path, dirs)?,
+        Source::Devcontainer(path) => {
+            let config_path = cmd::init::resolve_devcontainer_path(&path);
+            image::import_devcontainer(name, &config_path, dirs)?
+        }
+    };
+    Ok(())
 }
 
 /// Build an agent image from a Dockerfile embedded in the binary.

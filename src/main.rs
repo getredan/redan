@@ -349,7 +349,7 @@ fn main() {
         _ => cmd::policy::load(),
     };
 
-    match cli {
+    let outcome = match cli {
         Cli::Doctor {
             secrets,
             secret_file,
@@ -357,6 +357,7 @@ fn main() {
         } => {
             let all_secrets = cmd::exec::collect_secret_specs(&secrets, secret_file.as_deref());
             cmd::doctor::run(&all_secrets, image.as_deref(), &dirs);
+            Ok(())
         }
         Cli::Exec {
             image: image_name,
@@ -398,6 +399,7 @@ fn main() {
                 policy.as_ref(),
                 &dirs,
             );
+            Ok(())
         }
         Cli::Run {
             agent,
@@ -433,10 +435,14 @@ fn main() {
                 policy.as_ref(),
                 &dirs,
             );
+            Ok(())
         }
         Cli::Attach { session } => cmd::session::attach(session.as_deref(), &dirs),
         Cli::Stop { session } => cmd::session::stop(session.as_deref(), &dirs),
-        Cli::Daemon { session } => cmd::daemon::serve(&session, policy.as_ref(), &dirs),
+        Cli::Daemon { session } => {
+            cmd::daemon::serve(&session, policy.as_ref(), &dirs);
+            Ok(())
+        }
 
         Cli::Image { action } => match action {
             ImageAction::Create {
@@ -444,7 +450,10 @@ fn main() {
                 packages,
                 run_commands,
             } => cmd::image::create(&name, &packages, &run_commands, &dirs),
-            ImageAction::List => cmd::image::list(&dirs),
+            ImageAction::List => {
+                cmd::image::list(&dirs);
+                Ok(())
+            }
             ImageAction::Update { name } => cmd::image::update(&name, &dirs),
             ImageAction::Remove { name } => cmd::image::remove(&name, &dirs),
             ImageAction::Import {
@@ -467,11 +476,17 @@ fn main() {
         Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref(), &dirs),
         Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref(), &dirs),
         // Served above, before the directories it doesn't need.
-        Cli::FuseFilter => {}
+        Cli::FuseFilter => Ok(()),
         Cli::Sessions { action } => match action {
-            None => cmd::session::list(&dirs),
+            None => {
+                cmd::session::list(&dirs);
+                Ok(())
+            }
             Some(SessionAction::Show { id }) => cmd::session::show(&id, &dirs),
             Some(SessionAction::Remove { id }) => cmd::session::remove(id, &dirs),
         },
+    };
+    if let Err(failure) = outcome {
+        failure.exit();
     }
 }

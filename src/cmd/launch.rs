@@ -44,7 +44,7 @@ pub(crate) struct ExecArgs {
 }
 
 pub(crate) fn exec(args: ExecArgs, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
-    let config_file = cmd::trust::load_config(dirs);
+    let config_file = cmd::trust::load_config(dirs).unwrap_or_else(|failure| failure.exit());
     if let Some((ref path, _, _)) = config_file {
         eprintln!("config: {}", path.display());
     }
@@ -410,9 +410,9 @@ fn resolve_run_target(agent: Option<&str>, dirs: &Dirs) -> redan::auto_detect::A
 pub(crate) fn run(args: RunArgs, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
     // Trust-gate the project redan.toml up front, before any agent setup,
     // messages, or image build, so an untrusted config stops here cleanly
-    // instead of after a wall of setup output. load_config exits the process
+    // instead of after a wall of setup output. load_config refuses
     // if the config needs trust it doesn't have.
-    let project_config = cmd::trust::load_config(dirs);
+    let project_config = cmd::trust::load_config(dirs).unwrap_or_else(|failure| failure.exit());
 
     let auto = resolve_run_target(args.agent.as_deref(), dirs);
 
