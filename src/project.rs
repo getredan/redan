@@ -220,7 +220,7 @@ pub fn normalize_remote(url: &str) -> Option<String> {
         )?;
     // The allowlist refuses IP addresses, but a remote can name its server by
     // one, and a protected pattern can too.
-    if !crate::proxy::is_hostname(host) && host.parse::<std::net::Ipv4Addr>().is_err() {
+    if !crate::host::is_name(host) && host.parse::<std::net::Ipv4Addr>().is_err() {
         return None;
     }
     let path = path.trim_matches('/');

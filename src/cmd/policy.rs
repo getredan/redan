@@ -1,7 +1,6 @@
 //! Loading the admin policy ([`redan::policy`]) and applying it to a
 //! session before anything runs.
 
-use redan::config::ALLOW_ALL_HOSTS;
 use redan::policy::Loaded;
 
 use crate::cmd::exec::LaunchRequest;
@@ -65,7 +64,7 @@ pub(crate) fn check_typed(
     let network = &loaded.policy.network;
     if let Some(host) = hosts
         .iter()
-        .find(|host| *host != ALLOW_ALL_HOSTS && !network.covers(host))
+        .find(|host| *host != redan::host::ALL && !network.covers(host))
     {
         return Err(format!(
             "--allow-host {host} is outside the admin policy's [network] allow ({}) in {}",
@@ -112,7 +111,7 @@ pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), 
     if request
         .allow_host_specs
         .iter()
-        .any(|h| h == ALLOW_ALL_HOSTS)
+        .any(|h| h == redan::host::ALL)
     {
         return refuse("turning the network allowlist off with \"*\"");
     }

@@ -102,19 +102,9 @@ impl NetworkPolicy {
     /// pattern, stays inside the ceiling.
     #[must_use]
     pub fn covers(&self, entry: &str) -> bool {
-        let entry = entry.to_ascii_lowercase();
-        self.allow.iter().any(|ceiling| {
-            let ceiling = ceiling.to_ascii_lowercase();
-            if ceiling == entry {
-                return true;
-            }
-            let Some(suffix) = ceiling.strip_prefix("*.") else {
-                return false;
-            };
-            // A narrower pattern, or a host under the ceiling's pattern.
-            let host = entry.strip_prefix("*.").unwrap_or(&entry);
-            host.ends_with(&format!(".{suffix}")) || (entry.starts_with("*.") && host == suffix)
-        })
+        self.allow
+            .iter()
+            .any(|ceiling| crate::host::covers(ceiling, entry))
     }
 }
 
@@ -243,7 +233,7 @@ fn parse(content: &str) -> Result<Policy, String> {
         .network
         .allow
         .iter()
-        .find(|entry| !crate::proxy::is_host_pattern(entry))
+        .find(|entry| !crate::host::is_pattern(entry))
     {
         return Err(format!(
             "[network] allow takes hostnames and *.domain patterns, got {entry:?}"

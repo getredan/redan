@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use redan::ca::MitmCa;
-use redan::config::ALLOW_ALL_HOSTS;
 use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
@@ -159,7 +158,7 @@ pub(crate) fn run(
     let allowed_hosts: Option<Vec<String>> = if cfg
         .allow_host_specs
         .iter()
-        .any(|spec| spec == ALLOW_ALL_HOSTS)
+        .any(|spec| spec == redan::host::ALL)
     {
         None
     } else {
