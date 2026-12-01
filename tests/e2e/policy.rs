@@ -287,6 +287,28 @@ fn policy_runs_only_unchanged_agent_profiles() {
     refused(&out, "doesn't allow changing the test profile's command");
 }
 
+/// An agent's credential from `redan login` counts as the profile's own, the
+/// same as its env var.
+#[test]
+fn policy_takes_the_agent_credential_from_login() {
+    let sandbox = Sandbox::new("test").with_policy(&format!(
+        "{AGENT_POLICY}[network]\nallow = [\"api.fake.test\"]\n"
+    ));
+    let login = sandbox.redan_in_terminal_at_prompt(
+        &["login", "test"],
+        "REDAN_TEST_AGENT_TOKEN for Test agent: ",
+        "stored-agent-token\n",
+    );
+    assert!(login.status.success(), "{}", sandbox.explain(&login));
+
+    let out = sandbox.redan(
+        &["run", "test", "--timeout", "60", "--", "-c", "echo held"],
+        &[],
+    );
+
+    assert_held(&sandbox, &out, "held");
+}
+
 /// A git push over HTTPS gets a 403 on every host, so a token the guest
 /// holds for fetching can't write.
 #[test]

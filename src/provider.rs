@@ -2,7 +2,9 @@
 //!
 //! The proxy needs real secret values to inject into requests. Where those
 //! values come from is the provider's concern. The open-source CLI ships
-//! with `Literal` (inline value) and `Vault` (`HashiCorp` Vault KV v2).
+//! with `Literal` (inline value), `env://` (a host env var),
+//! `credential://` (a file `redan login` wrote) and `Vault` (`HashiCorp`
+//! Vault KV v2).
 //!
 //! ## Adding a provider
 //!
@@ -11,6 +13,9 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -81,6 +86,121 @@ fn resolve_env_with(
         ));
     }
     Ok(value)
+}
+
+/// Where `redan login` keeps credentials, one file per name.
+#[must_use]
+pub fn credentials_dir(home: &Path) -> PathBuf {
+    home.join(".config/redan/credentials")
+}
+
+/// The file for credential `name`. Names look like env var names, so one
+/// can't point outside [`credentials_dir`].
+fn credential_path(home: &Path, name: &str) -> io::Result<PathBuf> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("credential names are letters, digits and underscores, got {name:?}"),
+        ));
+    }
+    Ok(credentials_dir(home).join(name))
+}
+
+/// Stores `value` as credential `name`, readable only by you.
+///
+/// The value goes to a new file that then replaces the old one, so a
+/// reader never sees half of it.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for a bad name or an empty value, and the I/O
+/// error if the directory or file can't be written.
+pub fn write_credential(home: &Path, name: &str, value: &str) -> io::Result<PathBuf> {
+    let path = credential_path(home, name)?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the credential is empty",
+        ));
+    }
+    let dir = credentials_dir(home);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(value.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Reads credential `name` that `redan login` stored under `home`.
+///
+/// Like ssh with a private key, it refuses a file that isn't a regular file
+/// owned by `owner`, or that others can read, and it doesn't follow a
+/// symlink.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` for a bad name, `NotFound` when there's no such
+/// credential, `PermissionDenied` when the file fails a check, and
+/// `InvalidData` when it's empty or not UTF-8.
+pub fn read_credential(home: &Path, name: &str, owner: u32) -> io::Result<String> {
+    let path = credential_path(home, name)?;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no credential {name}, run `redan login` to store one"),
+                )
+            } else {
+                io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display()))
+            }
+        })?;
+    let meta = file.metadata()?;
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} {why}", path.display()),
+        ))
+    };
+    if !meta.is_file() {
+        return refuse("isn't a regular file");
+    }
+    if meta.uid() != owner {
+        return refuse("doesn't belong to you");
+    }
+    if meta.mode() & 0o077 != 0 {
+        return refuse("is unsafe because others can read it, `chmod 600` it");
+    }
+    let mut value = String::new();
+    file.read_to_string(&mut value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} isn't UTF-8", path.display()),
+        )
+    })?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is empty", path.display()),
+        ));
+    }
+    Ok(value.to_string())
 }
 
 /// Fetches secrets from `HashiCorp` Vault KV v2.
@@ -198,6 +318,7 @@ impl SecretProvider for Vault {
 /// Scheme detection:
 /// - `vault://path#field` -> Vault KV v2
 /// - `env://VAR_NAME`    -> host environment variable
+/// - `credential://NAME` -> what `redan login` stored, see [`read_credential`]
 /// - anything else       -> literal value (backward compatible)
 ///
 /// # Errors
@@ -208,7 +329,9 @@ impl SecretProvider for Vault {
 /// (`InvalidInput`), the variable is unset (`NotFound`), or it is set but
 /// empty (`InvalidData`). Literal values never fail.
 pub fn resolve_secret_value(reference: &str) -> Result<String, io::Error> {
-    resolve_secret_value_with(reference, |name| std::env::var(name).ok())
+    // SAFETY: getuid(2) takes no arguments and always succeeds.
+    let uid = unsafe { libc::getuid() };
+    resolve_secret_value_with(reference, |name| std::env::var(name).ok(), uid)
 }
 
 /// Same as [`resolve_secret_value`], with the `env://` lookup supplied by the
@@ -216,12 +339,17 @@ pub fn resolve_secret_value(reference: &str) -> Result<String, io::Error> {
 fn resolve_secret_value_with(
     reference: &str,
     env_lookup: impl FnOnce(&str) -> Option<String>,
+    uid: u32,
 ) -> Result<String, io::Error> {
     if let Some(vault_ref) = reference.strip_prefix("vault://") {
         let vault = Vault::from_env()?;
         vault.resolve(vault_ref)
     } else if let Some(var_name) = reference.strip_prefix("env://") {
         resolve_env_with(var_name, env_lookup)
+    } else if let Some(name) = reference.strip_prefix("credential://") {
+        let home = env_lookup("HOME")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        read_credential(Path::new(&home), name, uid)
     } else {
         Literal.resolve(reference)
     }
@@ -230,6 +358,112 @@ fn resolve_secret_value_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn own_uid() -> u32 {
+        // SAFETY: getuid(2) takes no arguments and always succeeds.
+        unsafe { libc::getuid() }
+    }
+
+    #[test]
+    fn credential_written_by_login_reads_back() {
+        let home = tempfile::tempdir().unwrap();
+
+        let path = write_credential(home.path(), "CLAUDE_CODE_OAUTH_TOKEN", "tok-1\n").unwrap();
+
+        assert_eq!(
+            path,
+            home.path()
+                .join(".config/redan/credentials/CLAUDE_CODE_OAUTH_TOKEN")
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+        assert_eq!(
+            read_credential(home.path(), "CLAUDE_CODE_OAUTH_TOKEN", own_uid()).unwrap(),
+            "tok-1"
+        );
+        write_credential(home.path(), "CLAUDE_CODE_OAUTH_TOKEN", "tok-2").unwrap();
+        assert_eq!(
+            read_credential(home.path(), "CLAUDE_CODE_OAUTH_TOKEN", own_uid()).unwrap(),
+            "tok-2"
+        );
+    }
+
+    #[test]
+    fn credential_others_can_read_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = write_credential(home.path(), "TOKEN", "tok").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let err = read_credential(home.path(), "TOKEN", own_uid()).unwrap_err();
+
+        assert!(err.to_string().contains("others can read it"), "{err}");
+    }
+
+    #[test]
+    fn credential_of_another_user_or_behind_a_symlink_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        write_credential(home.path(), "TOKEN", "tok").unwrap();
+        let err = read_credential(home.path(), "TOKEN", own_uid() + 1).unwrap_err();
+        assert!(err.to_string().contains("doesn't belong to you"), "{err}");
+
+        let dir = credentials_dir(home.path());
+        std::fs::write(home.path().join("elsewhere"), "tok").unwrap();
+        std::os::unix::fs::symlink(home.path().join("elsewhere"), dir.join("LINK")).unwrap();
+        assert!(read_credential(home.path(), "LINK", own_uid()).is_err());
+    }
+
+    #[test]
+    fn credential_name_must_look_like_an_env_var() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["", "../TOKEN", "A/B", "A B", "."] {
+            assert_eq!(
+                write_credential(home.path(), name, "tok")
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{name}"
+            );
+            assert_eq!(
+                read_credential(home.path(), name, own_uid())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_credential_says_to_log_in() {
+        let home = tempfile::tempdir().unwrap();
+        let err = read_credential(home.path(), "TOKEN", own_uid()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("redan login"), "{err}");
+
+        assert_eq!(
+            write_credential(home.path(), "TOKEN", " \n")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn credential_scheme_reads_from_home() {
+        let home = tempfile::tempdir().unwrap();
+        write_credential(home.path(), "TOKEN", "tok").unwrap();
+        let home_str = home.path().to_str().unwrap().to_string();
+        let vars = [("HOME", home_str.as_str())];
+
+        let value = resolve_secret_value_with("credential://TOKEN", lookup_in(&vars), own_uid());
+
+        assert_eq!(value.unwrap(), "tok");
+    }
 
     /// Builds an env lookup over a fixed list of variables, so tests never
     /// touch the process environment.
@@ -355,14 +589,14 @@ mod tests {
     fn resolve_env_scheme() {
         let vars = [("_REDAN_TEST_SCHEME", "from-env")];
         assert_eq!(
-            resolve_secret_value_with("env://_REDAN_TEST_SCHEME", lookup_in(&vars)).unwrap(),
+            resolve_secret_value_with("env://_REDAN_TEST_SCHEME", lookup_in(&vars), 0).unwrap(),
             "from-env"
         );
     }
 
     #[test]
     fn resolve_env_scheme_unset_errors() {
-        let err = resolve_secret_value_with("env://_REDAN_TEST_SCHEME_UNSET", lookup_in(&[]))
+        let err = resolve_secret_value_with("env://_REDAN_TEST_SCHEME_UNSET", lookup_in(&[]), 0)
             .unwrap_err();
         assert!(err.to_string().contains("not set"));
     }

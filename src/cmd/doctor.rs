@@ -122,15 +122,28 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
         }
     }
 
-    // ANTHROPIC_API_KEY check (when claude-code image exists)
-    if images.contains(&"claude-code".to_string()) {
-        if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.is_empty()) {
-            println!("[ok]   ANTHROPIC_API_KEY: set");
-        } else {
-            println!("[warn] ANTHROPIC_API_KEY: not set");
-            println!(
-                "       needed for zero-config Claude Code: export ANTHROPIC_API_KEY=sk-ant-..."
-            );
+    // The credential of each agent whose image is here, checked the way a
+    // session checks it, so a file `redan login` would refuse shows up now.
+    for slug in redan::auto_detect::agent_slugs() {
+        let Some(agent) = redan::auto_detect::agent_by_slug(slug) else {
+            continue;
+        };
+        if !images.iter().any(|name| name == agent.image) {
+            continue;
+        }
+        let Ok(auto) = redan::auto_detect::resolve_by_slug(slug) else {
+            println!("[warn] {slug} credential: not found");
+            println!("       run `redan login {slug}`");
+            continue;
+        };
+        let problem = auto
+            .config
+            .secrets
+            .values()
+            .find_map(|secret| redan::provider::resolve_secret_value(&secret.value).err());
+        match problem {
+            None => println!("[ok]   {slug} credential: found"),
+            Some(e) => println!("[warn] {slug} credential: {e}"),
         }
     }
 

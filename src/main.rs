@@ -302,6 +302,21 @@ enum Cli {
         path: Option<String>,
     },
 
+    /// Store an agent's credential so redan can use it without an env var
+    ///
+    /// Asks for the token without echoing it and writes it to
+    /// ~/.config/redan/credentials/<NAME>, readable only by you. An env var
+    /// that's set still wins over the stored credential.
+    Login {
+        /// The agent (claude, pi)
+        agent: String,
+
+        /// Which of the agent's credentials to store, like
+        /// `ANTHROPIC_API_KEY` (default: `CLAUDE_CODE_OAUTH_TOKEN` for claude)
+        #[arg(long, value_name = "NAME")]
+        env: Option<String>,
+    },
+
     /// Remove a redan.toml from the trust store
     Untrust {
         /// Path to the config (default: ./redan.toml)
@@ -532,6 +547,7 @@ fn main() {
             json,
         } => cmd::logs::run(session.as_deref(), follow, json),
         Cli::Init { claude } => cmd::init::run(claude),
+        Cli::Login { agent, env } => std::process::exit(cmd::login::run(&agent, env.as_deref())),
         Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref()),
         Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref()),
         Cli::FuseFilter => std::process::exit(cmd::filter::serve()),
@@ -1070,10 +1086,16 @@ fn print_agent_auth_hint(agent: &redan::auto_detect::AgentDef) {
                 ..
             } => {
                 eprintln!(
-                    "  run `claude setup-token`, then export CLAUDE_CODE_OAUTH_TOKEN (1-year)"
+                    "  run `claude setup-token`, then `redan login claude` and paste the token"
                 );
             }
-            AuthMethod::EnvSecret { env_var, .. } => eprintln!("  export {env_var}=..."),
+            AuthMethod::EnvSecret { env_var, .. } if *env_var == agent.primary_env => {
+                eprintln!(
+                    "  run `redan login {}`, or export {env_var}=...",
+                    agent.slug
+                );
+            }
+            AuthMethod::EnvSecret { env_var, .. } => eprintln!("  or export {env_var}=..."),
             AuthMethod::StagedFiles { dir, probe, .. } => {
                 eprintln!(
                     "  or sign in so ~/{dir}/{probe} exists (less reliable; it can go stale)"

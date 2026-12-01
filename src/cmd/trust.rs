@@ -142,6 +142,11 @@ fn describe(cap: &Capability) -> String {
         Capability::EnvSecret { name, var } => {
             format!("read host env var ${var} (secret {name})  [reads your shell environment]")
         }
+        Capability::StoredSecret { name, credential } => {
+            format!(
+                "read your stored credential {credential} (secret {name})  [from `redan login`]"
+            )
+        }
         Capability::VaultSecret { name, reference } => {
             format!("fetch {reference} from Vault (secret {name})  [uses your Vault token]")
         }
