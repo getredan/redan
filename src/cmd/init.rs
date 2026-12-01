@@ -57,17 +57,18 @@ pub(crate) fn run(claude: bool) {
         cfg.env
             .insert("CLAUDE_CONFIG_DIR".into(), "/home/dev/.claude".into());
 
-        // Claude Code API hosts
-        let claude_hosts = [
-            "api.anthropic.com",
-            "statsig.anthropic.com",
-            "sentry.io",
-            "platform.claude.com",
-            "raw.githubusercontent.com",
-        ];
-        for host in claude_hosts {
-            if !cfg.network.allow.contains(&host.to_string()) {
-                cfg.network.allow.push(host.into());
+        // The hosts and env of the agent profile, which leaves out
+        // telemetry and error reporting.
+        if let Some(profile) = redan::auto_detect::agent_by_slug("claude") {
+            for host in profile.hosts {
+                if !cfg.network.allow.iter().any(|h| h == host) {
+                    cfg.network.allow.push((*host).into());
+                }
+            }
+            for (key, value) in profile.guest_env {
+                cfg.env
+                    .entry((*key).into())
+                    .or_insert_with(|| (*value).into());
             }
         }
 

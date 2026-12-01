@@ -28,19 +28,17 @@ static CLAUDE_CODE: AgentDef = AgentDef {
     name: "Claude Code",
     image: "claude-code",
     command: "claude --dangerously-skip-permissions",
-    hosts: &[
-        "api.anthropic.com",
-        "statsig.anthropic.com",
-        "sentry.io",
-        "platform.claude.com",
-        "raw.githubusercontent.com",
-    ],
+    // No telemetry or error-reporting hosts: `guest_env` turns those off.
+    hosts: &["api.anthropic.com", "platform.claude.com"],
     interactive: true,
     timeout_secs: 3600,
     run_as: Some("dev"),
     guest_env: &[
         ("HOME", "/home/dev"),
         ("NODE_PATH", "/usr/lib/node_modules"),
+        // Telemetry, error reporting, the autoupdater and the bug command,
+        // see https://docs.anthropic.com/en/docs/claude-code/settings#environment-variables
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ],
     // ANTHROPIC_API_KEY first to match Claude Code's own auth precedence
     // (API key over OAuth token). CLAUDE_CODE_OAUTH_TOKEN is the reliable
@@ -577,11 +575,18 @@ mod tests {
                 .allow
                 .contains(&"api.anthropic.com".to_string())
         );
-        assert!(
+        for telemetry in ["statsig.anthropic.com", "sentry.io"] {
+            assert!(
+                !auto.config.network.allow.contains(&telemetry.to_string()),
+                "{telemetry}"
+            );
+        }
+        assert_eq!(
             auto.config
-                .network
-                .allow
-                .contains(&"statsig.anthropic.com".to_string())
+                .env
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .map(String::as_str),
+            Some("1")
         );
 
         assert_eq!(
