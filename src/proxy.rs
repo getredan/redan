@@ -39,70 +39,6 @@ pub const GATEWAY_IP: Ipv4Address = Ipv4Address::new(192, 168, 127, 1);
 pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
 pub const GUEST_IP: &str = "192.168.127.2";
 
-// --- TCP port forwarding ---
-
-/// Ports reserved by the proxy for internal services.
-const RESERVED_PORTS: &[u16] = &[22, 53, 80, 443];
-
-/// A TCP port forwarding specification.
-///
-/// Guest connects to `gateway:guest_port`, redan relays to
-/// `127.0.0.1:host_port` on the host. Target is always localhost;
-/// the guest cannot influence the destination.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForwardSpec {
-    pub guest_port: u16,
-    pub host_port: u16,
-}
-
-/// Parse a forward spec string.
-///
-/// Accepted formats:
-/// - `"9222"` -- same port on both sides
-/// - `"9222:3000"` -- `guest_port:host_port`
-///
-/// Rejects reserved ports (22, 53, 80, 443) and port 0.
-///
-/// # Errors
-///
-/// Returns a message if either port is not a valid `u16` ("invalid guest
-/// port" or "invalid host port"), if either port is 0, or if the guest port
-/// is reserved.
-pub fn parse_forward_spec(spec: &str) -> Result<ForwardSpec, String> {
-    let (guest_str, host_str) = spec.split_once(':').map_or((spec, spec), |(g, h)| (g, h));
-
-    let guest_port: u16 = guest_str
-        .parse()
-        .map_err(|_| format!("invalid guest port: {guest_str}"))?;
-    let host_port: u16 = host_str
-        .parse()
-        .map_err(|_| format!("invalid host port: {host_str}"))?;
-
-    if guest_port == 0 {
-        return Err("guest port cannot be 0".into());
-    }
-    if host_port == 0 {
-        return Err("host port cannot be 0".into());
-    }
-    if RESERVED_PORTS.contains(&guest_port) {
-        return Err(format!(
-            "guest port {guest_port} is reserved (used by redan internally)"
-        ));
-    }
-
-    if host_port < 1024 {
-        log::warn!(
-            "forwarding to privileged host port {host_port}; \
-             make sure this is intentional"
-        );
-    }
-
-    Ok(ForwardSpec {
-        guest_port,
-        host_port,
-    })
-}
-
 /// IP assigned to DNS queries for "localhost".
 const LOOPBACK_IP: Ipv4Address = Ipv4Address::LOCALHOST;
 
@@ -195,7 +131,7 @@ pub struct ProxyConfig<'a> {
     pub discover: bool,
     /// TCP port forwards: guest connects to `gateway:guest_port`,
     /// redan relays to `127.0.0.1:host_port`.
-    pub forwards: &'a [ForwardSpec],
+    pub forwards: &'a [crate::spec::ForwardSpec],
     /// Where HTTPS connections go upstream. Tests point it at fake servers.
     pub upstream: tls::Upstream,
     /// Relay SSH on port 22 to allowed hosts. Off, port 22 is closed.
@@ -1787,73 +1723,6 @@ mod tests {
             &binary[..],
             "binary body corrupted by rewrite"
         );
-    }
-
-    // --- ForwardSpec parsing ---
-
-    #[test]
-    fn parse_forward_spec_single_port() {
-        let spec = parse_forward_spec("9222").unwrap();
-        assert_eq!(
-            spec,
-            ForwardSpec {
-                guest_port: 9222,
-                host_port: 9222
-            }
-        );
-    }
-
-    #[test]
-    fn parse_forward_spec_guest_host_pair() {
-        let spec = parse_forward_spec("8080:3000").unwrap();
-        assert_eq!(
-            spec,
-            ForwardSpec {
-                guest_port: 8080,
-                host_port: 3000
-            }
-        );
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_reserved_port_22() {
-        assert!(parse_forward_spec("22").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_reserved_port_53() {
-        assert!(parse_forward_spec("53").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_reserved_port_80() {
-        assert!(parse_forward_spec("80:8080").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_reserved_port_443() {
-        assert!(parse_forward_spec("443").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_zero_guest() {
-        assert!(parse_forward_spec("0:8080").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_zero_host() {
-        assert!(parse_forward_spec("8080:0").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_non_numeric() {
-        assert!(parse_forward_spec("abc").is_err());
-        assert!(parse_forward_spec("9222:abc").is_err());
-    }
-
-    #[test]
-    fn parse_forward_spec_rejects_overflow() {
-        assert!(parse_forward_spec("99999").is_err());
     }
 
     /// The order matters where two checks would refuse the same request:

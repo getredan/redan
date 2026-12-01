@@ -7,6 +7,7 @@ use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
 use redan::session;
+use redan::spec::{ForwardSpec, MountSpec, SecretSpec};
 use redan::templates;
 use redan::vm;
 
@@ -209,7 +210,11 @@ pub(crate) fn run(
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     let mut workdir: Option<(usize, String)> = None;
     for (i, spec) in cfg.mount_specs.iter().enumerate() {
-        let (host_path, guest_path, read_only) = parse_mount(spec);
+        let MountSpec {
+            host: host_path,
+            guest: guest_path,
+            read_only,
+        } = MountSpec::parse(spec);
         if let Err(msg) = validate_guest_path(&guest_path) {
             eprintln!("invalid mount '{spec}': {msg}");
             std::process::exit(1);
@@ -445,10 +450,16 @@ pub(crate) fn run(
         }
     };
 
-    let mut forwards: Vec<proxy::ForwardSpec> = Vec::new();
+    let mut forwards: Vec<ForwardSpec> = Vec::new();
     for spec in &cfg.forward_specs {
-        match proxy::parse_forward_spec(spec) {
+        match spec.parse::<ForwardSpec>() {
             Ok(fwd) => {
+                if fwd.host_port < 1024 {
+                    log::warn!(
+                        "forwarding to privileged host port {}; make sure this is intentional",
+                        fwd.host_port
+                    );
+                }
                 if forwards.iter().any(|f| f.guest_port == fwd.guest_port) {
                     eprintln!("duplicate forward guest port: {}", fwd.guest_port);
                     std::process::exit(1);
@@ -484,7 +495,7 @@ pub(crate) fn run(
                 }
 
                 // Add CDP forward so the guest can reach Chrome
-                let cdp_fwd = proxy::ForwardSpec {
+                let cdp_fwd = ForwardSpec {
                     guest_port: redan::browser::CDP_PORT,
                     host_port: redan::browser::CDP_PORT,
                 };
@@ -596,42 +607,20 @@ fn redact_secret_spec(spec: &str) -> String {
 ///
 /// The last `:` separates value from hosts (values may contain colons).
 pub(crate) fn parse_secret(spec: &str) -> Result<(String, SecretBinding), String> {
-    let (name_value, hosts) = spec
-        .rsplit_once(':')
-        .ok_or("expected ENV_VAR=value:hosts")?;
-    let (env_name, value_ref) = name_value.split_once('=').ok_or("expected ENV_VAR=value")?;
-
-    if env_name.is_empty() || value_ref.is_empty() || hosts.is_empty() {
-        return Err("empty env name, value, or hosts".into());
-    }
-
-    if env_name.len() > 256 {
-        return Err("env name too long (max 256 bytes)".into());
-    }
-
-    let real_value = redan::provider::resolve_secret_value(value_ref)
+    let spec: SecretSpec = spec.parse()?;
+    let real_value = redan::provider::resolve(spec.reference())
         .map_err(|e| format!("failed to resolve secret: {e}"))?;
-
-    let allowed_hosts = split_hosts(hosts);
     let binding =
-        SecretBinding::new(env_name, real_value, allowed_hosts).map_err(|e| e.to_string())?;
-
-    Ok((env_name.to_string(), binding))
+        SecretBinding::new(&spec.env, real_value, spec.hosts).map_err(|e| e.to_string())?;
+    Ok((spec.env, binding))
 }
 
-/// The hosts a `--secret` spec binds its value to, empty for a spec without
-/// any.
+/// The hosts a `--secret` spec binds its value to, empty for a spec that
+/// doesn't parse.
 pub(crate) fn secret_spec_hosts(spec: &str) -> Vec<String> {
-    spec.rsplit_once(':')
-        .map(|(_, hosts)| split_hosts(hosts))
+    spec.parse::<SecretSpec>()
+        .map(|spec| spec.hosts)
         .unwrap_or_default()
-}
-
-fn split_hosts(hosts: &str) -> Vec<String> {
-    hosts
-        .split(',')
-        .map(|host| host.trim().to_string())
-        .collect()
 }
 
 /// Read secret specs from a file. One spec per line, `#` comments, blank lines skipped.
@@ -692,26 +681,11 @@ pub(crate) fn collect_secret_specs(
     specs
 }
 
-/// Parse a mount spec: `host[:guest[:ro]]`.
-/// Returns `(host_path, guest_path, read_only)`.
 /// Whether `path` is a `.git` directory or inside one. The filter only
 /// protects a `.git` it sees by name, so a mount of the directory itself
 /// would hand the guest its `config` and `hooks`.
 fn in_git_dir(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == ".git")
-}
-
-pub(crate) fn parse_mount(spec: &str) -> (String, String, bool) {
-    let (base, read_only) = spec
-        .strip_suffix(":ro")
-        .map_or((spec, false), |s| (s, true));
-
-    match base.split_once(':') {
-        Some((host, guest)) if !guest.is_empty() => {
-            (host.to_string(), guest.to_string(), read_only)
-        }
-        _ => (base.to_string(), "/workspace".to_string(), read_only),
-    }
 }
 
 fn validate_username(user: &str) -> Result<(), String> {
@@ -963,44 +937,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_secret_value_with_colons() {
-        let (name, binding) =
-            parse_secret("DB_URL=postgres://user:pass@host:5432:db.example.com").unwrap();
-        assert_eq!(name, "DB_URL");
-        assert_eq!(binding.real_value(), "postgres://user:pass@host:5432");
-        assert_eq!(binding.allowed_hosts(), &["db.example.com"]);
-    }
-
-    #[test]
-    fn parse_secret_multiple_hosts() {
-        let (_, binding) = parse_secret("KEY=val:api.github.com, registry.npmjs.org").unwrap();
-        assert_eq!(
-            binding.allowed_hosts(),
-            &["api.github.com", "registry.npmjs.org"]
-        );
-    }
-
-    #[test]
-    fn parse_secret_empty_name_fails() {
-        assert!(parse_secret("=value:host.com").is_err());
-    }
-
-    #[test]
-    fn parse_secret_empty_value_fails() {
-        assert!(parse_secret("KEY=:host.com").is_err());
-    }
-
-    #[test]
-    fn parse_secret_empty_hosts_fails() {
-        assert!(parse_secret("KEY=value:").is_err());
-    }
-
-    #[test]
-    fn parse_secret_no_colon_fails() {
-        assert!(parse_secret("KEY=value").is_err());
-    }
-
-    #[test]
     fn parse_secret_crlf_in_value_rejected() {
         assert!(parse_secret("KEY=val\r\nue:host.com").is_err());
         assert!(parse_secret("KEY=val\nue:host.com").is_err());
@@ -1020,38 +956,6 @@ mod tests {
         assert!(in_git_dir(Path::new("/home/me/project/.git/modules/lib")));
         assert!(!in_git_dir(Path::new("/home/me/project")));
         assert!(!in_git_dir(Path::new("/home/me/project/.github")));
-    }
-
-    #[test]
-    fn parse_mount_with_guest_path() {
-        let (host, guest, ro) = parse_mount("/home/chris/project:/workspace");
-        assert_eq!(host, "/home/chris/project");
-        assert_eq!(guest, "/workspace");
-        assert!(!ro);
-    }
-
-    #[test]
-    fn parse_mount_default_guest_path() {
-        let (host, guest, ro) = parse_mount("/home/chris/project");
-        assert_eq!(host, "/home/chris/project");
-        assert_eq!(guest, "/workspace");
-        assert!(!ro);
-    }
-
-    #[test]
-    fn parse_mount_read_only() {
-        let (host, guest, ro) = parse_mount("/home/chris/.claude:/claude-config:ro");
-        assert_eq!(host, "/home/chris/.claude");
-        assert_eq!(guest, "/claude-config");
-        assert!(ro);
-    }
-
-    #[test]
-    fn parse_mount_read_only_no_guest_path() {
-        let (host, guest, ro) = parse_mount("/home/chris/.claude:ro");
-        assert_eq!(host, "/home/chris/.claude");
-        assert_eq!(guest, "/workspace");
-        assert!(ro);
     }
 
     #[test]

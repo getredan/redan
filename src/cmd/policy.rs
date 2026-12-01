@@ -86,13 +86,14 @@ pub(crate) fn check_typed(
 /// Whether the forward `spec` reaches a host port the policy lists. A spec
 /// that doesn't parse is left for the session to refuse.
 fn forward_allowed(loaded: &Loaded, spec: &str) -> bool {
-    redan::proxy::parse_forward_spec(spec).map_or(true, |forward| {
-        loaded
-            .policy
-            .network
-            .forward_ports
-            .contains(&forward.host_port)
-    })
+    spec.parse::<redan::spec::ForwardSpec>()
+        .map_or(true, |forward| {
+            loaded
+                .policy
+                .network
+                .forward_ports
+                .contains(&forward.host_port)
+        })
 }
 
 /// Narrow `request` to what the policy allows. Running it twice changes
@@ -263,14 +264,16 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), Str
         }
     }
     for spec in &mut request.mount_specs {
-        let (host, guest, read_only) = crate::cmd::exec::parse_mount(spec);
-        let source = std::fs::canonicalize(&host).unwrap_or_else(|_| host.clone().into());
+        let mut mount = redan::spec::MountSpec::parse(spec);
+        let source =
+            std::fs::canonicalize(&mount.host).unwrap_or_else(|_| mount.host.clone().into());
         if source == cwd {
-            let ro = if read_only { ":ro" } else { "" };
-            *spec = format!("{}:{guest}{ro}", project.toplevel.display());
+            mount.host = project.toplevel.display().to_string();
+            *spec = mount.to_string();
         } else if !source.starts_with(&project.toplevel) {
             return refuse(format!(
-                "the mount {host} is outside {}",
+                "the mount {} is outside {}",
+                mount.host,
                 project.toplevel.display()
             ));
         }

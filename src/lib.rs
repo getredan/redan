@@ -45,6 +45,7 @@ pub mod proxy;
 pub mod rootfs;
 pub mod secret;
 pub mod session;
+pub mod spec;
 pub mod templates;
 pub mod terminal;
 pub mod tls;
