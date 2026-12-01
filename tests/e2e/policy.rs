@@ -422,6 +422,50 @@ fn policy_mounts_the_git_toplevel() {
 
 /// A repository whose remote the policy protects isn't mounted, and neither
 /// is a directory holding several checkouts.
+/// The policy reads the checkout's remotes with git, and git takes its
+/// repository from `GIT_DIR` before anything else. A decoy there mustn't
+/// hide the protected remote of the checkout you're in.
+#[test]
+fn policy_reads_the_checkouts_own_remotes_whatever_git_dir_says() {
+    let sandbox = agent_sandbox(&format!(
+        "{AGENT_POLICY}[protected]\nremotes = [\"git.example.com/finance/*\"]\n"
+    ));
+    sandbox.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://git.example.com/finance/ledger.git",
+    ]);
+    let decoy = sandbox.path("decoy");
+    let decoy = decoy.to_str().unwrap();
+    sandbox.git(&["init", "-q", decoy]);
+    sandbox.git(&[
+        "-C",
+        decoy,
+        "remote",
+        "add",
+        "origin",
+        "https://git.example.com/open/docs.git",
+    ]);
+
+    let out = sandbox.redan(
+        &["run", "test", "--timeout", "60", "--", "-c", "true"],
+        &[
+            ("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into()),
+            ("GIT_DIR", format!("{decoy}/.git").into()),
+            ("GIT_WORK_TREE", sandbox.path("project").into()),
+        ],
+    );
+
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("its remote git.example.com/finance/ledger is protected"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 #[test]
 fn policy_refuses_protected_and_nested_repositories() {
     let sandbox = agent_sandbox(&format!(

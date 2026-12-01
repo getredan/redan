@@ -259,11 +259,11 @@ impl Sandbox {
     /// Every regular file redan or the guest left in the sandbox, with its
     /// content: session metadata, logs, the audit log and the project itself.
     /// Links aren't followed, so one the guest made can't send the leak
-    /// checks into your own files.
+    /// checks into your own files. A filter mount that died is skipped.
     fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
         walkdir::WalkDir::new(self.root.path())
             .into_iter()
-            .map(Result::unwrap)
+            .filter_map(Result::ok)
             .filter(|entry| entry.file_type().is_file())
             .map(|entry| {
                 let content = std::fs::read(entry.path()).unwrap();
