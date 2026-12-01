@@ -1085,7 +1085,7 @@ fn print_agent_auth_hint(agent: &redan::auto_detect::AgentDef) {
                     "  run `claude setup-token`, then `redan login claude` and paste the token"
                 );
             }
-            AuthMethod::EnvSecret { env_var, .. } if *env_var == agent.login => {
+            AuthMethod::EnvSecret { env_var, .. } if *env_var == agent.primary_env => {
                 eprintln!(
                     "  run `redan login {}`, or export {env_var}=...",
                     agent.slug

@@ -42,7 +42,7 @@ static TEST_AGENT: AgentDef = AgentDef {
     timeout_secs: 120,
     run_as: None,
     guest_env: &[],
-    login: "REDAN_TEST_AGENT_TOKEN",
+    primary_env: "REDAN_TEST_AGENT_TOKEN",
     auth: &[AuthMethod::EnvSecret {
         env_var: "REDAN_TEST_AGENT_TOKEN",
         hosts: &["api.fake.test"],
@@ -71,7 +71,7 @@ static CLAUDE_CODE: AgentDef = AgentDef {
     // (API key over OAuth token). CLAUDE_CODE_OAUTH_TOKEN is the reliable
     // subscription path for sandboxes: a 1-year token from `claude
     // setup-token`. Both beat staging .credentials.json, which goes stale.
-    login: "CLAUDE_CODE_OAUTH_TOKEN",
+    primary_env: "CLAUDE_CODE_OAUTH_TOKEN",
     auth: &[
         AuthMethod::EnvSecret {
             env_var: "ANTHROPIC_API_KEY",
@@ -107,7 +107,7 @@ static PI: AgentDef = AgentDef {
         ("HOME", "/home/dev"),
         ("NODE_PATH", "/opt/agent/node_modules"),
     ],
-    login: "ANTHROPIC_API_KEY",
+    primary_env: "ANTHROPIC_API_KEY",
     auth: &[
         AuthMethod::EnvSecret {
             env_var: "ANTHROPIC_API_KEY",
@@ -146,7 +146,7 @@ pub struct AgentDef {
     /// Extra guest env vars (set regardless of auth method).
     pub guest_env: &'static [(&'static str, &'static str)],
     /// The `EnvSecret` that `redan login <slug>` stores by default.
-    pub login: &'static str,
+    pub primary_env: &'static str,
     /// Credential supply methods, in priority order. The first method
     /// whose source is present (env var set, probe file exists) is used.
     pub auth: &'static [AuthMethod],

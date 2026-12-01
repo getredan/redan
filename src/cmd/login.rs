@@ -21,7 +21,7 @@ pub(crate) fn run(agent: &str, env: Option<&str>) -> i32 {
             AuthMethod::StagedFiles { .. } => None,
         })
         .collect();
-    let name = env.unwrap_or(profile.login);
+    let name = env.unwrap_or(profile.primary_env);
     if !names.contains(&name) {
         eprintln!(
             "{} takes its credential from {}, not {name}",
