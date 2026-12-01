@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "chrome-remote-interface": "0.34.0",
+    "ws": "8.23.1"
+  }
+}
