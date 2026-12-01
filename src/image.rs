@@ -8,34 +8,17 @@ use std::time::Duration;
 use std::{fs, io};
 
 use crate::ca::MitmCa;
+use crate::dirs::Dirs;
 use crate::image_meta::{ImageMeta, ImageSource};
 use crate::{proxy, vm};
 
 const ALPINE_VERSION: &str = "3.21.3";
 const ALPINE_MINOR: &str = "3.21";
 
-fn home_dir() -> PathBuf {
-    std::env::var("HOME").map_or_else(
-        |_| {
-            eprintln!("$HOME not set -- cannot determine config directories");
-            std::process::exit(1);
-        },
-        PathBuf::from,
-    )
-}
-
 /// Where images are stored.
-pub fn image_dir() -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME")
-        .map_or_else(|_| home_dir().join(".local/share"), PathBuf::from);
-    base.join("redan/images")
-}
-
-/// Where downloaded base images are cached.
-fn cache_dir() -> PathBuf {
-    let base =
-        std::env::var("XDG_CACHE_HOME").map_or_else(|_| home_dir().join(".cache"), PathBuf::from);
-    base.join("redan")
+#[must_use]
+pub fn image_dir(dirs: &Dirs) -> PathBuf {
+    dirs.data().join("images")
 }
 
 /// Path to a named image's rootfs.
@@ -47,14 +30,14 @@ fn cache_dir() -> PathBuf {
 ///
 /// Returns [`io::ErrorKind::InvalidInput`] if `name` is empty or contains
 /// anything other than ASCII letters, digits, `-` or `_`.
-pub fn image_path(name: &str) -> io::Result<PathBuf> {
+pub fn image_path(name: &str, dirs: &Dirs) -> io::Result<PathBuf> {
     if !is_valid_image_name(name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid image name: must be alphanumeric, hyphens, or underscores",
         ));
     }
-    Ok(image_dir().join(name))
+    Ok(image_dir(dirs).join(name))
 }
 
 fn is_valid_image_name(name: &str) -> bool {
@@ -65,8 +48,8 @@ fn is_valid_image_name(name: &str) -> bool {
 }
 
 /// List all local images.
-pub fn list() -> Vec<String> {
-    let dir = image_dir();
+pub fn list(dirs: &Dirs) -> Vec<String> {
+    let dir = image_dir(dirs);
     let Ok(entries) = fs::read_dir(&dir) else {
         return vec![];
     };
@@ -86,8 +69,8 @@ pub fn list() -> Vec<String> {
 /// Returns [`io::ErrorKind::InvalidInput`] for an invalid image name,
 /// [`io::ErrorKind::NotFound`] if no image has that name, and any I/O error
 /// from deleting the image directory.
-pub fn remove(name: &str) -> io::Result<()> {
-    let path = image_path(name)?;
+pub fn remove(name: &str, dirs: &Dirs) -> io::Result<()> {
+    let path = image_path(name, dirs)?;
     if !path.exists() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -98,9 +81,9 @@ pub fn remove(name: &str) -> io::Result<()> {
 }
 
 /// Download the Alpine minirootfs tarball if not cached. Returns path to tarball.
-fn ensure_base_cached() -> io::Result<PathBuf> {
-    let cache = cache_dir();
-    fs::create_dir_all(&cache)?;
+fn ensure_base_cached(dirs: &Dirs) -> io::Result<PathBuf> {
+    let cache = dirs.cache();
+    fs::create_dir_all(cache)?;
 
     let tarball = cache.join(format!("alpine-minirootfs-{ALPINE_VERSION}-x86_64.tar.gz"));
     if tarball.exists() {
@@ -163,8 +146,13 @@ fn extract_tarball(tarball: &Path, dest: &Path) -> io::Result<()> {
 /// CA certificate, or cloning the proxy socket, and an error if the setup
 /// commands did not run to completion (no build sentinel file in the rootfs).
 /// A partially built image directory is removed on failure after extraction.
-pub fn create(name: &str, packages: &[String], run_commands: &[String]) -> io::Result<PathBuf> {
-    let dest = image_path(name)?;
+pub fn create(
+    name: &str,
+    packages: &[String],
+    run_commands: &[String],
+    dirs: &Dirs,
+) -> io::Result<PathBuf> {
+    let dest = image_path(name, dirs)?;
     if dest.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -173,7 +161,7 @@ pub fn create(name: &str, packages: &[String], run_commands: &[String]) -> io::R
     }
 
     // Step 1: get base tarball
-    let tarball = ensure_base_cached()?;
+    let tarball = ensure_base_cached(dirs)?;
 
     // Step 2: extract
     eprintln!("extracting base image...");
@@ -305,12 +293,17 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
 /// error if `docker pull`, `docker create`, `docker export` or the `tar`
 /// extraction fails, or if the exported filesystem has no `/bin` directory.
 /// The destination directory is removed after a failed export.
-pub fn import_docker(name: &str, docker_image: &str) -> io::Result<PathBuf> {
-    import_docker_inner(name, docker_image, true)
+pub fn import_docker(name: &str, docker_image: &str, dirs: &Dirs) -> io::Result<PathBuf> {
+    import_docker_inner(name, docker_image, true, dirs)
 }
 
-fn import_docker_inner(name: &str, docker_image: &str, pull: bool) -> io::Result<PathBuf> {
-    let dest = image_path(name)?;
+fn import_docker_inner(
+    name: &str,
+    docker_image: &str,
+    pull: bool,
+    dirs: &Dirs,
+) -> io::Result<PathBuf> {
+    let dest = image_path(name, dirs)?;
     if dest.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -427,7 +420,7 @@ fn import_docker_inner(name: &str, docker_image: &str, pull: bool) -> io::Result
 /// Returns [`io::ErrorKind::NotFound`] if `dockerfile_path` does not exist
 /// and an error if `docker build` fails. Otherwise it returns the errors of
 /// [`import_docker`] for the built image.
-pub fn import_dockerfile(name: &str, dockerfile_path: &str) -> io::Result<PathBuf> {
+pub fn import_dockerfile(name: &str, dockerfile_path: &str, dirs: &Dirs) -> io::Result<PathBuf> {
     let df = Path::new(dockerfile_path);
     if !df.exists() {
         return Err(io::Error::new(
@@ -455,7 +448,7 @@ pub fn import_dockerfile(name: &str, dockerfile_path: &str) -> io::Result<PathBu
     }
 
     // Skip pull -- image was just built locally.
-    let result = import_docker_inner(name, &tag, false);
+    let result = import_docker_inner(name, &tag, false, dirs);
 
     // Clean up the temporary image
     let _ = std::process::Command::new("docker")
@@ -493,8 +486,8 @@ pub fn import_dockerfile(name: &str, dockerfile_path: &str) -> io::Result<PathBu
 /// or `dockerComposeFile`. It also returns an error if `docker build` or
 /// `docker compose build` fails or no image name can be found for the compose
 /// service, plus the errors of [`import_docker`] for the resulting image.
-pub fn import_devcontainer(name: &str, config_path: &str) -> io::Result<PathBuf> {
-    let result = import_devcontainer_inner(name, config_path)?;
+pub fn import_devcontainer(name: &str, config_path: &str, dirs: &Dirs) -> io::Result<PathBuf> {
+    let result = import_devcontainer_inner(name, config_path, dirs)?;
     let meta = ImageMeta::new(ImageSource::Devcontainer {
         path: config_path.into(),
     });
@@ -504,7 +497,7 @@ pub fn import_devcontainer(name: &str, config_path: &str) -> io::Result<PathBuf>
     Ok(result)
 }
 
-fn import_devcontainer_inner(name: &str, config_path: &str) -> io::Result<PathBuf> {
+fn import_devcontainer_inner(name: &str, config_path: &str, dirs: &Dirs) -> io::Result<PathBuf> {
     let config_file = Path::new(config_path);
     if !config_file.exists() {
         return Err(io::Error::new(
@@ -541,7 +534,7 @@ fn import_devcontainer_inner(name: &str, config_path: &str) -> io::Result<PathBu
             return Err(io::Error::other("docker build failed"));
         }
 
-        let result = import_docker_inner(name, &tag, false);
+        let result = import_docker_inner(name, &tag, false, dirs);
         let _ = std::process::Command::new("docker")
             .args(["rmi", &tag])
             .status();
@@ -550,7 +543,7 @@ fn import_devcontainer_inner(name: &str, config_path: &str) -> io::Result<PathBu
 
     if let Some(image) = config.get("image").and_then(|v| v.as_str()) {
         eprintln!("importing devcontainer image: {image}");
-        return import_docker(name, image);
+        return import_docker(name, image, dirs);
     }
 
     // dockerComposeFile: build the target service with docker compose
@@ -612,7 +605,7 @@ fn import_devcontainer_inner(name: &str, config_path: &str) -> io::Result<PathBu
             .args(["tag", &source_tag, &tag])
             .status();
 
-        let result = import_docker_inner(name, &tag, false);
+        let result = import_docker_inner(name, &tag, false, dirs);
         let _ = std::process::Command::new("docker")
             .args(["rmi", &tag])
             .status();
@@ -706,7 +699,8 @@ mod tests {
 
     #[test]
     fn image_path_rejects_traversal() {
-        let err = image_path("../../etc/passwd").unwrap_err();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| "/home/you".into())).unwrap();
+        let err = image_path("../../etc/passwd", &dirs).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid image name"));
     }

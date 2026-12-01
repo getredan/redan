@@ -1,6 +1,7 @@
 //! Loading the admin policy ([`redan::policy`]) and applying it to a
 //! session before anything runs.
 
+use redan::dirs::Dirs;
 use redan::policy::Loaded;
 use redan::provider::SecretRef;
 
@@ -103,7 +104,11 @@ fn forward_allowed(loaded: &Loaded, spec: &str) -> bool {
 ///
 /// Returns a message saying what the policy doesn't allow, for something
 /// the request asked for explicitly.
-pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), String> {
+pub(crate) fn apply(
+    loaded: &Loaded,
+    request: &mut LaunchRequest,
+    dirs: &Dirs,
+) -> Result<(), String> {
     let refuse = |what: &str| {
         Err(format!(
             "the admin policy ({}) doesn't allow {what}\n       run `redan doctor` to see what it allows",
@@ -148,7 +153,7 @@ pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), 
     let Some(profile) = redan::auto_detect::agent_by_slug(agent) else {
         return refuse(&format!("the unknown agent {agent}"));
     };
-    check_profile(profile, request).map_err(|what| {
+    check_profile(profile, request, dirs).map_err(|what| {
         format!(
             "the admin policy ({}) doesn't allow changing the {agent} profile's {what}\n       \
              run `redan doctor` to see what it allows",
@@ -164,7 +169,7 @@ pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), 
         }
         allowed
     });
-    check_project(loaded, request)?;
+    check_project(loaded, request, dirs)?;
     request.host_ceiling = Some(loaded.policy.network.clone());
     request.ssh = false;
     request.deny_git_push = true;
@@ -186,13 +191,14 @@ pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), 
 fn check_profile(
     profile: &redan::auto_detect::AgentDef,
     request: &LaunchRequest,
+    dirs: &Dirs,
 ) -> Result<(), String> {
     use redan::auto_detect::AuthMethod;
 
     if request.image_name.as_deref() != Some(profile.image) {
         return Err("image".into());
     }
-    let image = redan::image::image_path(profile.image).map_err(|e| e.to_string())?;
+    let image = redan::image::image_path(profile.image, dirs).map_err(|e| e.to_string())?;
     if std::path::Path::new(&request.rootfs) != image {
         return Err("rootfs".into());
     }
@@ -234,7 +240,7 @@ fn check_profile(
 /// Mount the whole git checkout you started in, not only the directory, and
 /// refuse one the policy protects, one redan can't reason about, or a mount
 /// outside it.
-fn check_project(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), String> {
+fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> Result<(), String> {
     let refuse = |why: String| {
         Err(format!(
             "the admin policy ({}) doesn't allow this project: {why}",
@@ -244,8 +250,7 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), Str
     let cwd = std::env::current_dir()
         .and_then(std::fs::canonicalize)
         .map_err(|e| format!("cannot resolve the current directory: {e}"))?;
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let project = match redan::project::find(&cwd, home.as_deref()) {
+    let project = match redan::project::find(&cwd, Some(dirs.home())) {
         Ok(project) => project,
         Err(why) => return refuse(why),
     };
@@ -307,9 +312,9 @@ fn only_quoted_args(rest: &str) -> bool {
 }
 
 /// Apply `loaded` to `request`, or exit with the reason.
-pub(crate) fn apply_or_exit(loaded: Option<&Loaded>, request: &mut LaunchRequest) {
+pub(crate) fn apply_or_exit(loaded: Option<&Loaded>, request: &mut LaunchRequest, dirs: &Dirs) {
     let Some(loaded) = loaded else { return };
-    if let Err(e) = apply(loaded, request) {
+    if let Err(e) = apply(loaded, request, dirs) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }
@@ -318,7 +323,7 @@ pub(crate) fn apply_or_exit(loaded: Option<&Loaded>, request: &mut LaunchRequest
 /// Print what the policy allows for `redan doctor`. Returns false if the
 /// policy is there but redan won't use it, or names an agent redan doesn't
 /// know.
-pub(crate) fn doctor() -> bool {
+pub(crate) fn doctor(dirs: &Dirs) -> bool {
     use redan::auto_detect::{self, ResolveError};
 
     let (path, owner, checked_from) = location();
@@ -351,7 +356,7 @@ pub(crate) fn doctor() -> bool {
             ok = false;
             continue;
         };
-        match auto_detect::resolve_by_slug(agent) {
+        match auto_detect::resolve_by_slug(agent, dirs) {
             Ok(auto) if !auto.stage_files.is_empty() => {
                 println!(
                     "[warn] agent {agent}: only credential files found, which the policy refuses"
@@ -376,7 +381,7 @@ pub(crate) fn doctor() -> bool {
                 ok = false;
             }
         }
-        if !redan::image::image_path(profile.image).is_ok_and(|p| p.exists()) {
+        if !redan::image::image_path(profile.image, dirs).is_ok_and(|p| p.exists()) {
             println!(
                 "[info] agent {agent}: image {} isn't built yet, `redan run {agent}` builds it",
                 profile.image

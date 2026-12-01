@@ -26,6 +26,7 @@ pub mod auto_detect;
 pub mod browser;
 pub mod ca;
 pub mod config;
+pub mod dirs;
 pub mod dns;
 pub mod error;
 #[cfg(any(test, feature = "test-support"))]

@@ -3,12 +3,12 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::os::fd::AsRawFd;
-use std::path::Path;
 
 use redan::auto_detect::AuthMethod;
+use redan::dirs::Dirs;
 use zeroize::Zeroizing;
 
-pub(crate) fn run(agent: &str, env: Option<&str>) -> i32 {
+pub(crate) fn run(agent: &str, env: Option<&str>, dirs: &Dirs) -> i32 {
     let Some(profile) = redan::auto_detect::agent_by_slug(agent) else {
         eprintln!("unknown agent '{agent}'");
         return 1;
@@ -30,10 +30,6 @@ pub(crate) fn run(agent: &str, env: Option<&str>) -> i32 {
         );
         return 1;
     }
-    let Some(home) = std::env::var_os("HOME") else {
-        eprintln!("HOME is not set");
-        return 1;
-    };
     let value = match read_secret(&format!("{name} for {}: ", profile.name)) {
         Ok(value) => value,
         Err(e) => {
@@ -41,7 +37,7 @@ pub(crate) fn run(agent: &str, env: Option<&str>) -> i32 {
             return 1;
         }
     };
-    match redan::provider::write_credential(Path::new(&home), name, &value) {
+    match redan::provider::write_credential(dirs.home(), name, &value) {
         Ok(path) => {
             eprintln!("stored {name} in {}", path.display());
             0

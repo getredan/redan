@@ -8,17 +8,18 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use redan::dirs::Dirs;
 use redan::{logfmt, session};
 
 /// Poll interval while following a log that has reached EOF.
 const FOLLOW_POLL: Duration = Duration::from_millis(200);
 
-pub fn run(session_id: Option<&str>, follow: bool, json: bool) {
-    let Some(meta) = session::find_session(session_id) else {
+pub fn run(session_id: Option<&str>, follow: bool, json: bool, dirs: &Dirs) {
+    let Some(meta) = session::find_session(session_id, dirs) else {
         eprintln!("no matching session found");
         std::process::exit(1);
     };
-    let path = session::resolved_audit_log_path(&meta);
+    let path = session::resolved_audit_log_path(&meta, dirs);
     if !path.exists() {
         eprintln!("no audit log for session {} ({})", meta.id, path.display());
         std::process::exit(1);

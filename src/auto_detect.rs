@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, MountConfig, NetworkConfig, SecretConfig};
+use crate::dirs::Dirs;
 use crate::image;
 use crate::provider::SecretRef;
 
@@ -262,17 +263,20 @@ pub struct ResolvedAuth {
 
 /// Auto-detect: return a Config for the first detected agent.
 #[must_use]
-pub fn detect() -> Option<AutoDetected> {
-    detect_all().into_iter().next().map(|d| build_config(&d))
+pub fn detect(dirs: &Dirs) -> Option<AutoDetected> {
+    detect_all(dirs)
+        .into_iter()
+        .next()
+        .map(|d| build_config(&d))
 }
 
 /// Detect all agents whose auth requirements are satisfied.
 /// Returns them in registry order (highest priority first).
 #[must_use]
-pub fn detect_all() -> Vec<DetectedAgent> {
+pub fn detect_all(dirs: &Dirs) -> Vec<DetectedAgent> {
     AGENTS
         .iter()
-        .filter_map(|&agent| detect_one(agent))
+        .filter_map(|&agent| detect_one(agent, dirs))
         .collect()
 }
 
@@ -305,24 +309,19 @@ pub enum ResolveError {
 /// Returns [`ResolveError::Unknown`] if no agent is registered under `slug`,
 /// and [`ResolveError::NoAuth`] if the agent exists but none of its auth
 /// methods is satisfied by the current environment.
-pub fn resolve_by_slug(slug: &str) -> Result<AutoDetected, ResolveError> {
+pub fn resolve_by_slug(slug: &str, dirs: &Dirs) -> Result<AutoDetected, ResolveError> {
     let agent = agent_by_slug(slug).ok_or(ResolveError::Unknown)?;
-    let detected = detect_one(agent).ok_or(ResolveError::NoAuth(agent))?;
+    let detected = detect_one(agent, dirs).ok_or(ResolveError::NoAuth(agent))?;
     Ok(build_config(&detected))
 }
 
 /// Probe a single agent's auth requirements against the current environment.
-fn detect_one(agent: &'static AgentDef) -> Option<DetectedAgent> {
-    let home = std::env::var("HOME").ok();
-    let auth = resolve_auth(
-        agent,
-        |var| std::env::var(var).ok(),
-        home.as_deref().map(Path::new),
-    )?;
+fn detect_one(agent: &'static AgentDef, dirs: &Dirs) -> Option<DetectedAgent> {
+    let auth = resolve_auth(agent, |var| std::env::var(var).ok(), Some(dirs.home()))?;
     Some(DetectedAgent {
         agent,
         auth,
-        image_exists: image_exists(agent.image),
+        image_exists: image_exists(agent.image, dirs),
     })
 }
 
@@ -542,8 +541,8 @@ fn build_config(detected: &DetectedAgent) -> AutoDetected {
     }
 }
 
-fn image_exists(name: &str) -> bool {
-    image::image_path(name).is_ok_and(|p| p.exists())
+fn image_exists(name: &str, dirs: &Dirs) -> bool {
+    image::image_path(name, dirs).is_ok_and(|p| p.exists())
 }
 
 /// Extract hostnames from git remote URLs in the current directory.
@@ -962,7 +961,10 @@ mod tests {
     #[test]
     fn resolve_unknown_slug_errors() {
         assert!(matches!(
-            resolve_by_slug("nope"),
+            resolve_by_slug(
+                "nope",
+                &Dirs::from_env(|var| (var == "HOME").then(|| "/home/you".into())).unwrap()
+            ),
             Err(ResolveError::Unknown)
         ));
     }

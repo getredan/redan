@@ -20,7 +20,8 @@ static VM_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
     reason = "test helper outside a #[test] fn: a bad image name must fail the test with a message"
 )]
 fn test_rootfs() -> String {
-    let path = redan::image::image_path("test").expect("invalid test image name");
+    let dirs = redan::dirs::Dirs::current().expect("redan needs $HOME");
+    let path = redan::image::image_path("test", &dirs).expect("invalid test image name");
     assert!(
         path.join("bin").is_dir(),
         "test image not found: run `redan image create test` first"
