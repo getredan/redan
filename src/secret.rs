@@ -152,7 +152,7 @@ impl Drop for SecretBinding {
 /// Returns the (possibly modified) request data and the number of injections.
 #[must_use]
 pub fn inject(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
-    let header_end = find_header_end(data).unwrap_or(data.len());
+    let header_end = crate::http::header_end(data).unwrap_or(data.len());
     // Find end of request line (first \r\n)
     let request_line_end = data[..header_end]
         .windows(2)
@@ -226,7 +226,7 @@ fn inject_basic_auth(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> 
         return (data.to_vec(), 0);
     }
 
-    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut parsed_headers = [httparse::EMPTY_HEADER; crate::http::MAX_HEADERS];
     let mut req = httparse::Request::new(&mut parsed_headers);
     let Ok(httparse::Status::Complete(body_offset)) = req.parse(data) else {
         return (data.to_vec(), 0);
@@ -273,8 +273,7 @@ fn inject_basic_auth(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> 
 /// Returns `Some((new_b64, count))` if any placeholder was replaced,
 /// `None` if the header is not Basic auth or no placeholder was found.
 fn try_inject_basic(value: &[u8], secrets: &[&SecretBinding]) -> Option<(String, usize)> {
-    let value_str = std::str::from_utf8(value).ok()?;
-    let encoded = value_str.strip_prefix("Basic ")?.trim();
+    let encoded = crate::http::basic_token(value)?;
 
     let decoded_bytes =
         base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
@@ -333,7 +332,7 @@ pub fn misdirected_secret<'a>(
 /// The decoded credentials of every `Authorization: Basic` header in
 /// `request`.
 fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
+    let mut headers = [httparse::EMPTY_HEADER; crate::http::MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     if req.parse(request).is_err() {
         return Vec::new();
@@ -341,17 +340,9 @@ fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
     req.headers
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case("authorization"))
-        .filter_map(|header| {
-            std::str::from_utf8(header.value)
-                .ok()?
-                .strip_prefix("Basic ")
-        })
+        .filter_map(|header| crate::http::basic_token(header.value))
         .filter_map(|encoded| {
-            base64::engine::Engine::decode(
-                &base64::engine::general_purpose::STANDARD,
-                encoded.trim(),
-            )
-            .ok()
+            base64::engine::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()
         })
         .collect()
 }
@@ -403,7 +394,7 @@ pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>
 /// as raw bytes.
 #[must_use]
 pub fn rewrite_request_headers(data: &[u8]) -> Vec<u8> {
-    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut parsed_headers = [httparse::EMPTY_HEADER; crate::http::MAX_HEADERS];
     let mut req = httparse::Request::new(&mut parsed_headers);
     // Incomplete or malformed: return data as-is (safe default)
     let Ok(httparse::Status::Complete(body_offset)) = req.parse(data) else {
@@ -438,13 +429,6 @@ pub fn rewrite_request_headers(data: &[u8]) -> Vec<u8> {
     result.extend_from_slice(b"\r\n");
     result.extend_from_slice(&data[body_offset..]);
     result
-}
-
-/// Find the byte offset past \r\n\r\n (header/body separator).
-pub(crate) fn find_header_end(data: &[u8]) -> Option<usize> {
-    data.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
 }
 
 /// Replace all occurrences of `needle` in `haystack` with `replacement`.
@@ -503,6 +487,8 @@ mod tests {
             // user:ghp_RealSecretValue99
             b"GET / HTTP/1.1\r\nHost: evil.example\r\n\
               Authorization: Basic dXNlcjpnaHBfUmVhbFNlY3JldFZhbHVlOTk=\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: evil.example\r\n\
+              Authorization: basic dXNlcjpnaHBfUmVhbFNlY3JldFZhbHVlOTk=\r\n\r\n",
         ] {
             assert_eq!(
                 misdirected_secret(request, "evil.example", &secrets).map(SecretBinding::placeholder),

@@ -30,6 +30,7 @@ use crate::audit::{AuditLog, audit};
 use crate::ca::{self, MitmCa, MitmCertResolver};
 use crate::dns;
 use crate::host;
+use crate::http;
 use crate::net::VirtioNetDevice;
 use crate::secret::SecretBinding;
 use crate::tls;
@@ -729,11 +730,10 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
                 "HTTP request (plaintext): {}",
                 request.lines().next().unwrap_or("")
             );
-            let response = b"HTTP/1.1 421 Misdirected Request\r\n\
-                Content-Type: text/plain\r\n\
-                Connection: close\r\n\r\n\
-                redan: use HTTPS. Plaintext HTTP is not proxied.\n";
-            conn.pending_send = response.to_vec();
+            conn.pending_send = http::response(
+                "421 Misdirected Request",
+                "redan: use HTTPS. Plaintext HTTP is not proxied.\n",
+            );
             conn.send_offset = 0;
             conn.state = ConnState::Draining;
         }
@@ -930,7 +930,7 @@ fn tls_connection_thread(
             return Ok(()); // Client closed before sending a request
         }
         request.extend_from_slice(&buf[..n]);
-        if http_request_complete(&request) {
+        if http::progress(&request, MAX_REQUEST_BODY) != http::Progress::Partial {
             break;
         }
         if request.len() > MAX_REQUEST_BODY {
@@ -971,15 +971,7 @@ fn tls_connection_thread(
              [network]\n\
              allow = [\"{sni}\"]\n"
         );
-        let resp = format!(
-            "HTTP/1.1 403 Forbidden\r\n\
-             Content-Type: text/plain\r\n\
-             Content-Length: {}\r\n\
-             Connection: close\r\n\r\n\
-             {body}",
-            body.len()
-        );
-        let _ = tls.write_all(resp.as_bytes());
+        let _ = tls.write_all(&http::response("403 Forbidden", &body));
         return Ok(());
     }
 
@@ -992,78 +984,12 @@ fn tls_connection_thread(
             .unwrap_or("")
     );
 
-    // Reject CONNECT method. Currently non-exploitable (we're post-TLS
-    // termination so CONNECT is nonsensical), but if the architecture
-    // ever supports non-TLS upstream, CONNECT becomes a tunnel bypass.
-    if request_is_connect(&request) {
-        log::warn!("rejected CONNECT request to {sni}");
-        let resp = b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n";
-        tls.write_all(resp)?;
-        return Ok(());
-    }
-
-    // Reject WebSocket upgrades (binary framing bypasses HTTP scrubbing)
-    if request_has_upgrade(&request) {
-        log::warn!("rejected WebSocket/Upgrade request");
-        let resp = b"HTTP/1.1 501 Not Implemented\r\nConnection: close\r\n\r\n";
-        tls.write_all(resp)?;
-        return Ok(());
-    }
-
-    // Reject duplicate Content-Length headers (request smuggling vector)
-    if has_duplicate_content_length(&request) {
-        log::warn!("rejected request with conflicting Content-Length headers");
-        let resp = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
-        tls.write_all(resp)?;
-        return Ok(());
-    }
-
-    // Reject chunked Transfer-Encoding. We read until Content-Length
-    // is satisfied or headers are complete (for bodyless requests).
-    // Chunked bodies have no Content-Length, so the body would be
-    // truncated. Reject with 411 Length Required.
-    if request_has_chunked_te(&request) {
-        log::warn!("rejected chunked Transfer-Encoding request");
-        let resp = b"HTTP/1.1 411 Length Required\r\nConnection: close\r\n\r\n";
-        tls.write_all(resp)?;
-        return Ok(());
-    }
-
-    // Secrets are injected for the SNI, so the request has to be one
-    // request addressed to that host and nothing else (domain fronting).
-    if let Err(reason) = check_request_is_for(&request, &sni) {
-        log::warn!("rejected request for SNI={sni}: {reason}");
-        audit(audit_log, "reject", &[("host", &sni), ("reason", reason)]);
-        let resp: &[u8] = if reason == "domain_fronting" {
-            b"HTTP/1.1 421 Misdirected Request\r\nConnection: close\r\n\r\n"
-        } else {
-            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"
-        };
-        tls.write_all(resp)?;
-        return Ok(());
-    }
-
-    if intercept.deny_git_push && is_git_push(&request) {
-        log::warn!("rejected a git push to {sni}");
-        audit(
-            audit_log,
-            "reject",
-            &[("host", &sni), ("reason", "git_push")],
-        );
-        tls.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
-        return Ok(());
-    }
-
-    // A real value on its way to a host its secret isn't bound to has leaked
-    // into the guest. Don't forward it anywhere.
-    if crate::secret::misdirected_secret(&request, &sni, secrets).is_some() {
-        log::warn!("rejected a request to {sni} carrying a real secret bound to another host");
-        audit(
-            audit_log,
-            "reject",
-            &[("host", &sni), ("reason", "secret_for_other_host")],
-        );
-        tls.write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")?;
+    if let Err(refusal) = screen(&request, &sni, intercept.deny_git_push, secrets) {
+        log::warn!("rejected {refusal} to {sni}");
+        if let Some(reason) = refusal.audit_reason() {
+            audit(audit_log, "reject", &[("host", &sni), ("reason", reason)]);
+        }
+        tls.write_all(&http::response(refusal.status(), ""))?;
         return Ok(());
     }
 
@@ -1180,7 +1106,7 @@ fn tls_connection_thread(
                         )?;
                     } else {
                         header_buf.extend_from_slice(&upstream_buf[..n]);
-                        if let Some(end) = header_end_offset(&header_buf) {
+                        if let Some(end) = http::header_end(&header_buf) {
                             let headers = header_buf[..end].to_vec();
                             let body_remainder = header_buf[end..].to_vec();
 
@@ -1488,71 +1414,10 @@ fn write_scrubbed_chunk(
 
 // --- HTTP helpers ---
 
-fn http_request_complete(data: &[u8]) -> bool {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
-    let mut req = httparse::Request::new(&mut headers);
-    let Ok(httparse::Status::Complete(body_offset)) = req.parse(data) else {
-        return false;
-    };
-
-    for header in req.headers.iter() {
-        if header.name.eq_ignore_ascii_case("content-length")
-            && let Ok(cl) = std::str::from_utf8(header.value)
-                .unwrap_or("0")
-                .trim()
-                .parse::<usize>()
-        {
-            if cl > MAX_REQUEST_BODY {
-                return false;
-            }
-            return data.len() - body_offset >= cl;
-        }
-    }
-
-    true
-}
-
-/// Reject requests with multiple Content-Length headers whose values disagree.
-/// Per RFC 7230 3.3.3, a recipient MUST reject such messages.
-fn has_duplicate_content_length(data: &[u8]) -> bool {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
-    let mut req = httparse::Request::new(&mut headers);
-    if req.parse(data).is_err() {
-        return false;
-    }
-    let mut seen: Option<&[u8]> = None;
-    for header in req.headers.iter() {
-        if header.name.eq_ignore_ascii_case("content-length") {
-            let val = header.value;
-            match seen {
-                None => seen = Some(val),
-                Some(prev) if prev == val => {} // identical, OK
-                Some(_) => return true,         // conflicting
-            }
-        }
-    }
-    false
-}
-
-fn request_has_chunked_te(data: &[u8]) -> bool {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
-    let mut req = httparse::Request::new(&mut headers);
-    if req.parse(data).is_err() {
-        return false;
-    }
-    req.headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("transfer-encoding")
-            && std::str::from_utf8(header.value)
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains("chunked")
-    })
-}
-
 /// Returns true if the response has a Content-Encoding header other
 /// than "identity". Indicates scrubbing may not catch secrets in the body.
 fn has_content_encoding(data: &[u8]) -> bool {
-    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut parsed_headers = [httparse::EMPTY_HEADER; http::MAX_HEADERS];
     let mut resp = httparse::Response::new(&mut parsed_headers);
     if resp.parse(data).is_err() {
         return false;
@@ -1566,25 +1431,103 @@ fn has_content_encoding(data: &[u8]) -> bool {
     })
 }
 
-fn request_is_connect(data: &[u8]) -> bool {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
-    let mut req = httparse::Request::new(&mut headers);
-    if req.parse(data).is_err() {
-        return false;
-    }
-    req.method
-        .is_some_and(|method| method.eq_ignore_ascii_case("CONNECT"))
+/// Why the proxy refuses a request it has read, after the allowlist let its
+/// host through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Malformed,
+    TooManyHeaders,
+    Connect,
+    Upgrade,
+    ConflictingLengths,
+    Chunked,
+    Misaddressed(http::Misaddressed),
+    GitPush,
+    MisdirectedSecret,
 }
 
-fn request_has_upgrade(data: &[u8]) -> bool {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
-    let mut req = httparse::Request::new(&mut headers);
-    if req.parse(data).is_err() {
-        return false;
+impl Refusal {
+    /// The status line the guest gets.
+    const fn status(self) -> &'static str {
+        match self {
+            Self::Malformed
+            | Self::ConflictingLengths
+            | Self::Misaddressed(http::Misaddressed::Pipelined) => "400 Bad Request",
+            Self::TooManyHeaders => "431 Request Header Fields Too Large",
+            Self::Connect => "405 Method Not Allowed",
+            Self::Upgrade => "501 Not Implemented",
+            Self::Chunked => "411 Length Required",
+            Self::Misaddressed(http::Misaddressed::OtherHost) => "421 Misdirected Request",
+            Self::GitPush | Self::MisdirectedSecret => "403 Forbidden",
+        }
     }
-    req.headers
-        .iter()
-        .any(|header| header.name.eq_ignore_ascii_case("upgrade"))
+
+    /// The reason the audit log records, for the refusals it records.
+    const fn audit_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Malformed => Some("malformed_request"),
+            Self::TooManyHeaders => Some("too_many_headers"),
+            Self::Misaddressed(http::Misaddressed::OtherHost) => Some("domain_fronting"),
+            Self::Misaddressed(http::Misaddressed::Pipelined) => Some("pipelined_request"),
+            Self::GitPush => Some("git_push"),
+            Self::MisdirectedSecret => Some("secret_for_other_host"),
+            Self::Connect | Self::Upgrade | Self::ConflictingLengths | Self::Chunked => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "a malformed request",
+            Self::TooManyHeaders => "a request with too many headers",
+            Self::Connect => "a CONNECT request",
+            Self::Upgrade => "an Upgrade request",
+            Self::ConflictingLengths => "a request with conflicting Content-Length headers",
+            Self::Chunked => "a chunked request",
+            Self::Misaddressed(http::Misaddressed::OtherHost) => "a request for another host",
+            Self::Misaddressed(http::Misaddressed::Pipelined) => "a second request",
+            Self::GitPush => "a git push",
+            Self::MisdirectedSecret => "a real secret bound to another host",
+        })
+    }
+}
+
+/// Every check a request passes before the proxy injects secrets into it and
+/// sends it upstream, in the order they run. Secrets are injected for
+/// `sni`, so the request has to be one request addressed to that host.
+fn screen(
+    request: &[u8],
+    sni: &str,
+    deny_git_push: bool,
+    secrets: &[SecretBinding],
+) -> Result<(), Refusal> {
+    let head = match http::RequestHead::parse(request) {
+        Ok(Some(head)) => head,
+        Ok(None) | Err(http::Invalid::Malformed) => return Err(Refusal::Malformed),
+        Err(http::Invalid::TooManyHeaders) => return Err(Refusal::TooManyHeaders),
+    };
+    if head.is_connect() {
+        return Err(Refusal::Connect);
+    }
+    if head.has_upgrade() {
+        return Err(Refusal::Upgrade);
+    }
+    if head.has_conflicting_lengths() {
+        return Err(Refusal::ConflictingLengths);
+    }
+    if head.is_chunked() {
+        return Err(Refusal::Chunked);
+    }
+    head.check_addressed_to(sni, request.len())
+        .map_err(Refusal::Misaddressed)?;
+    if deny_git_push && is_git_push(request) {
+        return Err(Refusal::GitPush);
+    }
+    if crate::secret::misdirected_secret(request, sni, secrets).is_some() {
+        return Err(Refusal::MisdirectedSecret);
+    }
+    Ok(())
 }
 
 /// Whether `request` is part of a git push over HTTPS. Both the ref
@@ -1595,10 +1538,7 @@ fn request_has_upgrade(data: &[u8]) -> bool {
 /// which a server may do before it routes.
 fn is_git_push(request: &[u8]) -> bool {
     const NEEDLE: &[u8] = b"git-receive-pack";
-    let head_end = request
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or(request.len());
+    let head_end = http::header_end(request).unwrap_or(request.len());
     let head = request.get(..head_end).unwrap_or(request);
     let decoded = percent_decode_lowercase(head);
     decoded.windows(NEEDLE.len()).any(|w| w == NEEDLE)
@@ -1629,50 +1569,8 @@ fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Check that `data` is a single request for `sni`, the host secrets are
-/// injected for. It needs an origin-form target (`/path`), since a full URL
-/// there can name another host, exactly one Host header naming `sni`, alone
-/// or with `:443`, and nothing after its body. Only this request is checked
-/// and injected into, so a second one behind it is refused, not forwarded.
-///
-/// Returns the audit reason when the request is refused.
-fn check_request_is_for(data: &[u8], sni: &str) -> Result<(), &'static str> {
-    let mut headers = [httparse::EMPTY_HEADER; 128];
-    let mut req = httparse::Request::new(&mut headers);
-    let Ok(httparse::Status::Complete(body_offset)) = req.parse(data) else {
-        return Err("malformed_request");
-    };
-    if !req.path.is_some_and(|path| path.starts_with('/')) {
-        return Err("domain_fronting");
-    }
-    let mut hosts = req
-        .headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case("host"));
-    let (Some(host), None) = (hosts.next(), hosts.next()) else {
-        return Err("domain_fronting");
-    };
-    let names_sni = |name: &[u8]| name.eq_ignore_ascii_case(sni.as_bytes());
-    if !names_sni(host.value) && !host.value.strip_suffix(b":443").is_some_and(names_sni) {
-        return Err("domain_fronting");
-    }
-    let body_len = req
-        .headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("content-length"))
-        .and_then(|header| std::str::from_utf8(header.value).ok())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    if data.len() > body_offset.saturating_add(body_len) {
-        return Err("pipelined_request");
-    }
-    Ok(())
-}
-
-use crate::secret::find_header_end as header_end_offset;
-
 fn rewrite_connection_close(data: &[u8]) -> Vec<u8> {
-    let mut parsed_headers = [httparse::EMPTY_HEADER; 128];
+    let mut parsed_headers = [httparse::EMPTY_HEADER; http::MAX_HEADERS];
     let mut resp = httparse::Response::new(&mut parsed_headers);
     let Ok(httparse::Status::Complete(body_offset)) = resp.parse(data) else {
         return data.to_vec();
@@ -1856,30 +1754,6 @@ mod tests {
     }
 
     #[test]
-    fn http_request_complete_get() {
-        let req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert!(http_request_complete(req));
-    }
-
-    #[test]
-    fn http_request_complete_post_with_body() {
-        let req = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
-        assert!(http_request_complete(req));
-    }
-
-    #[test]
-    fn http_request_incomplete_post() {
-        let req = b"POST /api HTTP/1.1\r\nContent-Length: 100\r\n\r\nhello";
-        assert!(!http_request_complete(req));
-    }
-
-    #[test]
-    fn http_request_incomplete_no_headers_end() {
-        let req = b"GET / HTTP/1.1\r\nHost: example.com";
-        assert!(!http_request_complete(req));
-    }
-
-    #[test]
     fn rewrite_connection_close_case_insensitive() {
         let resp = b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\n\r\nbody";
         let result = rewrite_connection_close(resp);
@@ -1900,24 +1774,6 @@ mod tests {
     }
 
     #[test]
-    fn request_has_upgrade_websocket() {
-        let req = b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-        assert!(request_has_upgrade(req));
-    }
-
-    #[test]
-    fn request_has_upgrade_case_insensitive() {
-        let req = b"GET /ws HTTP/1.1\r\nupgrade: websocket\r\n\r\n";
-        assert!(request_has_upgrade(req));
-    }
-
-    #[test]
-    fn request_has_upgrade_none() {
-        let req = b"GET /api HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert!(!request_has_upgrade(req));
-    }
-
-    #[test]
     fn rewrite_connection_close_preserves_binary_body() {
         let mut resp = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\n".to_vec();
         let binary: Vec<u8> = (0..=255).collect();
@@ -1931,24 +1787,6 @@ mod tests {
             &binary[..],
             "binary body corrupted by rewrite"
         );
-    }
-
-    #[test]
-    fn chunked_te_detected() {
-        let req = b"POST /api HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert!(request_has_chunked_te(req));
-    }
-
-    #[test]
-    fn chunked_te_case_insensitive() {
-        let req = b"POST /api HTTP/1.1\r\ntransfer-encoding: Chunked\r\n\r\n";
-        assert!(request_has_chunked_te(req));
-    }
-
-    #[test]
-    fn chunked_te_absent() {
-        let req = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
-        assert!(!request_has_chunked_te(req));
     }
 
     // --- ForwardSpec parsing ---
@@ -2016,6 +1854,102 @@ mod tests {
     #[test]
     fn parse_forward_spec_rejects_overflow() {
         assert!(parse_forward_spec("99999").is_err());
+    }
+
+    /// The order matters where two checks would refuse the same request:
+    /// a fronted git push is refused as fronting, so its audit reason says
+    /// what happened first.
+    #[test]
+    fn screen_refuses_each_request_with_its_status_in_order() {
+        let sni = "api.example.com";
+        let other_host = SecretBinding::new_unchecked(
+            "ph".to_string(),
+            "REALVALUE".to_string(),
+            vec!["other.example".to_string()],
+        );
+        let cases = [
+            (
+                "CONNECT h:443 HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: x\r\n\r\n",
+                Refusal::Connect,
+                "405 Method Not Allowed",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\n\r\n",
+                Refusal::Upgrade,
+                "501 Not Implemented",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 1\r\n\
+                 Content-Length: 2\r\n\r\nx",
+                Refusal::ConflictingLengths,
+                "400 Bad Request",
+            ),
+            (
+                "POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+                Refusal::Chunked,
+                "411 Length Required",
+            ),
+            (
+                "POST /r.git/git-receive-pack HTTP/1.1\r\nHost: other.example\r\n\r\n",
+                Refusal::Misaddressed(http::Misaddressed::OtherHost),
+                "421 Misdirected Request",
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\nGET / HTTP/1.1\r\n\r\n",
+                Refusal::Misaddressed(http::Misaddressed::Pipelined),
+                "400 Bad Request",
+            ),
+            (
+                "POST /r.git/git-receive-pack HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+                Refusal::GitPush,
+                "403 Forbidden",
+            ),
+            (
+                "GET /?t=REALVALUE HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+                Refusal::MisdirectedSecret,
+                "403 Forbidden",
+            ),
+        ];
+
+        for (request, refusal, status) in cases {
+            let result = screen(
+                request.as_bytes(),
+                sni,
+                true,
+                std::slice::from_ref(&other_host),
+            );
+            assert_eq!(result, Err(refusal), "{request}");
+            assert_eq!(refusal.status(), status, "{request}");
+        }
+        assert_eq!(
+            screen(
+                b"GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+                sni,
+                true,
+                std::slice::from_ref(&other_host)
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn screen_refuses_what_it_cannot_read() {
+        let headers = "X-Pad: v\r\n".repeat(http::MAX_HEADERS);
+        let too_many = format!("GET / HTTP/1.1\r\nHost: api.example.com\r\n{headers}\r\n");
+
+        assert_eq!(
+            screen(too_many.as_bytes(), "api.example.com", false, &[]),
+            Err(Refusal::TooManyHeaders)
+        );
+        assert_eq!(
+            screen(
+                b"\x16\x03\x01 not http\r\n\r\n",
+                "api.example.com",
+                false,
+                &[]
+            ),
+            Err(Refusal::Malformed)
+        );
     }
 
     // --- write_scrubbed_chunk overlap tests ---
@@ -2148,42 +2082,6 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_content_length_detected() {
-        let req = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello";
-        assert!(has_duplicate_content_length(req));
-    }
-
-    #[test]
-    fn identical_content_length_ok() {
-        let req = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
-        assert!(!has_duplicate_content_length(req));
-    }
-
-    #[test]
-    fn single_content_length_ok() {
-        let req = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
-        assert!(!has_duplicate_content_length(req));
-    }
-
-    #[test]
-    fn connect_method_detected() {
-        let req = b"CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
-        assert!(request_is_connect(req));
-    }
-
-    #[test]
-    fn connect_method_case_insensitive() {
-        let req = b"connect api.example.com:443 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
-        assert!(request_is_connect(req));
-    }
-
-    #[test]
-    fn get_is_not_connect() {
-        let req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        assert!(!request_is_connect(req));
-    }
-
-    #[test]
     fn content_encoding_gzip_detected() {
         let resp = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n";
         assert!(has_content_encoding(resp));
@@ -2199,55 +2097,5 @@ mod tests {
     fn no_content_encoding_ok() {
         let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
         assert!(!has_content_encoding(resp));
-    }
-
-    #[test]
-    fn requests_for_the_sni_host_go_through() {
-        for request in [
-            &b"GET /v1/models HTTP/1.1\r\nHost: api.example.com\r\n\r\n"[..],
-            b"GET / HTTP/1.1\r\nHost: API.Example.com:443\r\n\r\n",
-            b"POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello",
-        ] {
-            assert_eq!(
-                check_request_is_for(request, "api.example.com"),
-                Ok(()),
-                "{}",
-                String::from_utf8_lossy(request)
-            );
-        }
-    }
-
-    /// Secrets are injected by SNI, so anything that could address the
-    /// request to another host is refused before injection.
-    #[test]
-    fn requests_that_name_another_host_are_refused() {
-        for request in [
-            &b"GET / HTTP/1.1\r\nHost: other.example\r\n\r\n"[..],
-            b"GET / HTTP/1.1\r\nAccept: */*\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: api.example.com\r\nHost: other.example\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: api.example.com:8443\r\n\r\n",
-            b"GET / HTTP/1.1\r\nHost: api.example.com:x@other.example\r\n\r\n",
-            b"GET https://other.example/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
-        ] {
-            assert_eq!(
-                check_request_is_for(request, "api.example.com"),
-                Err("domain_fronting"),
-                "{}",
-                String::from_utf8_lossy(request)
-            );
-        }
-    }
-
-    /// The first request is the only one checked and injected into, so a
-    /// second one in the same read never goes upstream.
-    #[test]
-    fn a_second_request_after_the_first_is_refused() {
-        let request = b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n\
-                        GET / HTTP/1.1\r\nHost: other.example\r\n\r\n";
-
-        assert_eq!(
-            check_request_is_for(request, "api.example.com"),
-            Err("pipelined_request")
-        );
     }
 }

@@ -33,6 +33,7 @@ pub mod fake_upstream;
 pub mod ffi;
 pub mod filter;
 pub mod host;
+pub mod http;
 pub mod image;
 pub mod image_meta;
 pub mod logfmt;
