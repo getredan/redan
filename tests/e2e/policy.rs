@@ -291,7 +291,7 @@ fn policy_runs_only_unchanged_agent_profiles() {
 /// same as its env var.
 #[test]
 fn policy_takes_the_agent_credential_from_login() {
-    let sandbox = Sandbox::new("test").with_policy(&format!(
+    let sandbox = agent_sandbox(&format!(
         "{AGENT_POLICY}[network]\nallow = [\"api.fake.test\"]\n"
     ));
     let login = sandbox.redan_in_terminal_at_prompt(
