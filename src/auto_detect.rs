@@ -35,7 +35,7 @@ static CLAUDE_CODE: AgentDef = AgentDef {
     run_as: Some("dev"),
     guest_env: &[
         ("HOME", "/home/dev"),
-        ("NODE_PATH", "/usr/lib/node_modules"),
+        ("NODE_PATH", "/opt/agent/node_modules"),
         // Telemetry, error reporting, the autoupdater and the bug command,
         // see https://docs.anthropic.com/en/docs/claude-code/settings#environment-variables
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
@@ -77,7 +77,7 @@ static PI: AgentDef = AgentDef {
     run_as: Some("dev"),
     guest_env: &[
         ("HOME", "/home/dev"),
-        ("NODE_PATH", "/usr/lib/node_modules"),
+        ("NODE_PATH", "/opt/agent/node_modules"),
     ],
     auth: &[
         AuthMethod::EnvSecret {

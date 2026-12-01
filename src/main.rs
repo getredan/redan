@@ -1509,24 +1509,54 @@ fn session_status_label(s: &session::SessionMeta) -> &'static str {
 
 /// Build an agent image from a Dockerfile embedded in the binary.
 fn build_bundled_image(name: &str) -> std::io::Result<std::path::PathBuf> {
-    static CLAUDE_CODE_DOCKERFILE: &str = include_str!("../dockerfiles/claude-code.dockerfile");
-    static PI_DOCKERFILE: &str = include_str!("../dockerfiles/pi.dockerfile");
+    /// Each agent's Dockerfile with the npm manifest and lockfile it copies.
+    const AGENT_IMAGES: &[(&str, [(&str, &str); 3])] = &[
+        (
+            "claude-code",
+            [
+                (
+                    "Dockerfile",
+                    include_str!("../dockerfiles/claude-code/Dockerfile"),
+                ),
+                (
+                    "package.json",
+                    include_str!("../dockerfiles/claude-code/package.json"),
+                ),
+                (
+                    "package-lock.json",
+                    include_str!("../dockerfiles/claude-code/package-lock.json"),
+                ),
+            ],
+        ),
+        (
+            "pi",
+            [
+                ("Dockerfile", include_str!("../dockerfiles/pi/Dockerfile")),
+                (
+                    "package.json",
+                    include_str!("../dockerfiles/pi/package.json"),
+                ),
+                (
+                    "package-lock.json",
+                    include_str!("../dockerfiles/pi/package-lock.json"),
+                ),
+            ],
+        ),
+    ];
 
-    let dockerfile = match name {
-        "claude-code" => CLAUDE_CODE_DOCKERFILE,
-        "pi" => PI_DOCKERFILE,
-        _ => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("no bundled Dockerfile for image '{name}'"),
-            ));
-        }
+    let Some((_, files)) = AGENT_IMAGES.iter().find(|(image, _)| *image == name) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no bundled Dockerfile for image '{name}'"),
+        ));
     };
 
     let tmp = std::env::temp_dir().join(format!("redan-{name}-build"));
     std::fs::create_dir_all(&tmp)?;
+    for (file, content) in files {
+        std::fs::write(tmp.join(file), content)?;
+    }
     let df_path = tmp.join("Dockerfile");
-    std::fs::write(&df_path, dockerfile)?;
     let result = image::import_dockerfile(name, df_path.to_str().unwrap_or(""));
     let _ = std::fs::remove_dir_all(&tmp);
     result
