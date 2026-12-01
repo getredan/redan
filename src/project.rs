@@ -17,10 +17,22 @@ pub struct Project {
     pub remotes: Vec<String>,
 }
 
+/// The environment variables host git gets: enough to find itself and your
+/// global config. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_*` and the like
+/// would let whoever starts redan show it another repository or config than
+/// the checkout's own.
+const GIT_ENV: &[&str] = &["PATH", "HOME", "XDG_CONFIG_HOME"];
+
 /// Run host git in `dir` with `args`. `core.fsmonitor` is off, since a
 /// repo's config could otherwise make git run a program.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
+        .env_clear()
+        .envs(
+            GIT_ENV
+                .iter()
+                .filter_map(|var| Some((var, std::env::var_os(var)?))),
+        )
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
