@@ -186,7 +186,9 @@ pub struct ProxyConfig<'a> {
     pub ca: Arc<Mutex<MitmCa>>,
     pub secrets: &'a [SecretBinding],
     pub timeout: Duration,
-    pub allowed_hosts: Option<Vec<String>>,
+    /// The hosts the guest may reach. Discover mode replaces it with
+    /// [`host::Allowlist::All`].
+    pub allowlist: host::Allowlist,
     pub audit_log_path: Option<&'a str>,
     /// Discover mode: allow all connections, collect hostnames.
     pub discover: bool,
@@ -218,13 +220,14 @@ type DiscoveredHosts = Arc<Mutex<std::collections::BTreeSet<String>>>;
     clippy::too_many_lines,
     reason = "event loop, splitting would obscure control flow"
 )]
+#[must_use]
 pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
     let ProxyConfig {
         host_sock,
         ca,
         secrets,
         timeout,
-        allowed_hosts,
+        allowlist,
         audit_log_path,
         discover,
         forwards,
@@ -244,11 +247,11 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
 
     // In discover mode, allow all connections so we can observe what
     // the agent tries to reach.
-    let allowed_hosts: Option<Arc<[String]>> = if discover {
-        None
+    let allowlist = Arc::new(if discover {
+        host::Allowlist::All
     } else {
-        allowed_hosts.map(Into::into)
-    };
+        allowlist
+    });
     let discovered: DiscoveredHosts = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
 
     let audit_log: AuditLog = audit_log_path.map(|path| {
@@ -406,10 +409,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
 
                                 if let Some(h) = hostname {
                                     // Allowlist check for SSH (no SNI available).
-                                    let blocked = allowed_hosts.as_ref().is_some_and(|hosts| {
-                                        !hosts.iter().any(|p| host::matches(p, h))
-                                    });
-                                    if blocked {
+                                    if !allowlist.allows(h) {
                                         log::warn!("blocking SSH to {h}: not in allowlist");
                                         audit(
                                             &audit_log,
@@ -424,10 +424,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                     if discover && let Ok(mut d) = discovered.lock() {
                                         d.insert(h.to_string());
                                     }
-                                    let allow_private =
-                                        allowed_hosts.as_ref().is_some_and(|hosts| {
-                                            hosts.iter().any(|p| host::matches(p, h))
-                                        });
+                                    let allow_private = allowlist.reaches_private(h);
                                     ConnKind::SshRelay {
                                         hostname: h.to_string(),
                                         allow_private,
@@ -449,7 +446,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                 conn_kind,
                                 &intercept,
                                 &secrets,
-                                allowed_hosts.as_ref(),
+                                &allowlist,
                                 &audit_log,
                                 &discovered,
                             ),
@@ -589,8 +586,8 @@ enum ConnKind {
     /// TCP/22: transparent relay, no inspection.
     SshRelay {
         hostname: String,
-        /// True if the host was on the explicit allowlist. Passed to the relay
-        /// thread for the private-IP check (same logic as TLS path).
+        /// Whether the host may resolve to a private address, see
+        /// [`host::Allowlist::reaches_private`].
         allow_private: bool,
     },
     /// Forwarded port: transparent relay to `127.0.0.1:host_port`.
@@ -629,7 +626,7 @@ impl ProxyConn {
         kind: ConnKind,
         intercept: &Arc<Intercept>,
         secrets: &Arc<[SecretBinding]>,
-        allowed_hosts: Option<&Arc<[String]>>,
+        allowlist: &Arc<host::Allowlist>,
         audit_log: &AuditLog,
         discovered: &DiscoveredHosts,
     ) -> Self {
@@ -660,18 +657,12 @@ impl ProxyConn {
 
                 let intercept = Arc::clone(intercept);
                 let secrets = Arc::clone(secrets);
-                let allowed = allowed_hosts.cloned();
+                let allowlist = Arc::clone(allowlist);
                 let alog = audit_log.clone();
                 let disc = Arc::clone(discovered);
                 std::thread::spawn(move || {
                     if let Err(e) = tls_connection_thread(
-                        to_rx,
-                        from_tx,
-                        &intercept,
-                        &secrets,
-                        allowed.as_deref(),
-                        &alog,
-                        &disc,
+                        to_rx, from_tx, &intercept, &secrets, &allowlist, &alog, &disc,
                     ) {
                         log::warn!("TLS connection thread error: {e}");
                     }
@@ -916,7 +907,7 @@ fn tls_connection_thread(
     tx: mpsc::SyncSender<Vec<u8>>,
     intercept: &Intercept,
     secrets: &[SecretBinding],
-    allowed_hosts: Option<&[String]>,
+    allowlist: &host::Allowlist,
     audit_log: &AuditLog,
     discovered: &DiscoveredHosts,
 ) -> Result<(), crate::error::Error> {
@@ -966,12 +957,8 @@ fn tls_connection_thread(
         return Err("invalid SNI hostname".to_string().into());
     }
 
-    // Enforce outbound host allowlist. When set, only SNI hostnames
-    // matching the list may connect upstream. Supports wildcards:
-    // "*.example.com" matches "api.example.com" but not "example.com".
-    if let Some(hosts) = allowed_hosts
-        && !hosts.iter().any(|pattern| host::matches(pattern, &sni))
-    {
+    // Only SNI hostnames on the allowlist may connect upstream.
+    if !allowlist.allows(&sni) {
         log::warn!("blocked connection to {sni}: not in --allow-host list");
         audit(
             audit_log,
@@ -1100,14 +1087,15 @@ fn tls_connection_thread(
     if let Ok(mut hosts) = discovered.lock() {
         hosts.insert(sni.to_ascii_lowercase());
     }
-    // Allow private IPs only for hosts explicitly in the allowlist.
-    // Blocks DNS rebinding attacks to cloud metadata / internal services,
-    // but lets users reach localhost or internal hosts they opted into.
-    let explicitly_allowed = allowed_hosts
-        .as_ref()
-        .is_some_and(|hosts| hosts.iter().any(|pattern| host::matches(pattern, &sni)));
-    let (mut upstream_tcp, mut upstream_tls) =
-        tls::connect_upstream(&sni, 443, explicitly_allowed, &intercept.upstream)?;
+    // Private addresses stay refused unless you named the host, which blocks
+    // DNS rebinding to cloud metadata and internal services but lets you
+    // reach localhost or internal hosts you opted into.
+    let (mut upstream_tcp, mut upstream_tls) = tls::connect_upstream(
+        &sni,
+        443,
+        allowlist.reaches_private(&sni),
+        &intercept.upstream,
+    )?;
 
     // Set timeouts before handshake to prevent slowloris-style stalls
     upstream_tcp.set_nonblocking(false)?;

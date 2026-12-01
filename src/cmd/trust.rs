@@ -13,12 +13,12 @@ use redan::trust::{self, Capability, Decision};
 
 /// Discover the config and apply the trust gate.
 ///
-/// Returns the `(path, config)` to use, or `None` only when there is no config
-/// file at all. A project config that is present but needs trust it doesn't have
+/// Returns the `(path, config, source)` to use, or `None` only when there is
+/// no config file at all. A project config that is present but needs trust it doesn't have
 /// is a hard stop (the process exits), never a silent fall-through to
 /// auto-detect: a `redan.toml` you can see should be used or refused, not
 /// quietly replaced by something else.
-pub(crate) fn load_config() -> Option<(PathBuf, config::Config)> {
+pub(crate) fn load_config() -> Option<(PathBuf, config::Config, ConfigSource)> {
     let config::DiscoveredConfig {
         path,
         content,
@@ -28,7 +28,7 @@ pub(crate) fn load_config() -> Option<(PathBuf, config::Config)> {
 
     // The user's own config (~/.config/redan/config.toml) is implicitly trusted.
     if source == ConfigSource::User {
-        return Some((path, config));
+        return Some((path, config, source));
     }
 
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -37,14 +37,14 @@ pub(crate) fn load_config() -> Option<(PathBuf, config::Config)> {
     let interactive = redan::terminal::stdin_is_tty();
 
     match trust::decide(!caps.is_empty(), already_trusted, interactive) {
-        Decision::Load => Some((path, config)),
+        Decision::Load => Some((path, config, source)),
         Decision::Prompt => {
             print_capabilities(&path, &caps);
             if confirm("Trust this config and continue?") {
                 if let Err(e) = trust::trust(&path, content.as_bytes()) {
                     eprintln!("warning: could not record trust: {e}");
                 }
-                Some((path, config))
+                Some((path, config, source))
             } else {
                 eprintln!("{} left untrusted; not running.", path.display());
                 std::process::exit(1);

@@ -212,8 +212,12 @@ pattern, like `"*"`, is skipped with a warning. Pass `--allow-host '*'`
 yourself if you want allow-all.
 
 Connections to private IP ranges (RFC 1918, loopback, link-local, cloud
-metadata) are blocked unless the host is on your allowlist by name or
-pattern, and always in allow-all mode. Domain fronting is blocked: HTTP
+metadata) are blocked, except for hosts you named yourself with
+`--allow-host`, a `--secret`, your user config or the agent profile.
+Hosts that only a project's `redan.toml`, Claude Code's settings or your
+git remotes put on the allowlist never reach a private address, and
+neither does anything in allow-all mode. If your project needs an
+internal host, pass it with `--allow-host`. Domain fronting is blocked: HTTP
 Host must match TLS SNI.
 
 **Discover mode** lets you figure out what hosts the agent needs:

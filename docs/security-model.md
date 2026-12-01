@@ -75,9 +75,12 @@ and are injected into HTTP requests at the network layer.
   `*.domain` patterns, and only `--allow-host`, your user config and a
   trusted `redan.toml` can turn the allowlist off with `"*"`. The git
   and Claude Code imports come from files the repo or the guest can
-  write, so they can add hosts but never `"*"`. A host on the
-  allowlist may also resolve to a private address (that's how you reach
-  an internal git server), and that includes the imported ones.
+  write, so they can add hosts but never `"*"`. A host you named, on
+  the command line, in a `--secret`, in your user config or through
+  the agent profile, may also resolve to a private address (that's how
+  you reach an internal git server). Hosts that only the project's
+  `redan.toml`, the Claude Code import or the git remotes added can't,
+  so a cloned repo can't point the guest at your machine or your LAN.
 - **Secret exposure in logs**: `Debug` formatting on `SecretBinding`
   prints `[REDACTED]`. Secrets are wrapped in `Zeroizing<String>`
   and overwritten on drop.

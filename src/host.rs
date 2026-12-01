@@ -91,6 +91,74 @@ pub fn entry_error(entry: &str) -> Option<String> {
     ))
 }
 
+/// Who put an entry on the allowlist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// You or redan: the command line, your own config, an agent profile.
+    Named,
+    /// The project you're in: its `redan.toml`, Claude Code's settings in
+    /// it, its git remotes. You haven't reviewed these.
+    Project,
+}
+
+/// The hosts a session may reach.
+#[derive(Debug, Clone)]
+pub enum Allowlist {
+    /// Any host, and none of them on a private address.
+    All,
+    /// Hosts matching one of these patterns.
+    Only(Vec<(String, Origin)>),
+}
+
+impl Allowlist {
+    /// The patterns `hosts` (all hosts for `None`), each [`Origin::Named`]
+    /// when it's in `named` and [`Origin::Project`] otherwise.
+    #[must_use]
+    pub fn new(hosts: Option<Vec<String>>, named: &[String]) -> Self {
+        let Some(hosts) = hosts else {
+            return Self::All;
+        };
+        let origin = |pattern: &str| {
+            if named.iter().any(|n| n.eq_ignore_ascii_case(pattern)) {
+                Origin::Named
+            } else {
+                Origin::Project
+            }
+        };
+        Self::Only(
+            hosts
+                .into_iter()
+                .map(|pattern| {
+                    let from = origin(&pattern);
+                    (pattern, from)
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the guest may connect to `name`.
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(entries) => entries.iter().any(|(pattern, _)| matches(pattern, name)),
+        }
+    }
+
+    /// Whether `name` may resolve to a private, loopback or link-local
+    /// address. Only an entry you or redan named allows that, so a cloned
+    /// project can't point the guest at your machine or your network.
+    #[must_use]
+    pub fn reaches_private(&self, name: &str) -> bool {
+        match self {
+            Self::All => false,
+            Self::Only(entries) => entries
+                .iter()
+                .any(|(pattern, origin)| *origin == Origin::Named && matches(pattern, name)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +290,38 @@ mod tests {
         for entry in ["github.com", "*.npmjs.org", "*"] {
             assert_eq!(entry_error(entry), None, "{entry}");
         }
+    }
+
+    #[test]
+    fn only_named_entries_reach_private_addresses() {
+        let allowlist = Allowlist::new(
+            Some(vec![
+                "git.corp.lan".into(),
+                "*.Internal".into(),
+                "evil.example".into(),
+            ]),
+            &[
+                "GIT.corp.lan".into(),
+                "*.internal".into(),
+                "notlisted.lan".into(),
+            ],
+        );
+
+        for name in ["git.corp.lan", "ci.internal", "evil.example"] {
+            assert!(allowlist.allows(name), "{name}");
+        }
+        assert!(!allowlist.allows("notlisted.lan"));
+        assert!(allowlist.reaches_private("git.corp.lan"));
+        assert!(allowlist.reaches_private("ci.internal"));
+        assert!(!allowlist.reaches_private("evil.example"));
+        assert!(!allowlist.reaches_private("notlisted.lan"));
+    }
+
+    #[test]
+    fn allow_all_never_reaches_private_addresses() {
+        let allowlist = Allowlist::new(None, &["git.corp.lan".into()]);
+
+        assert!(allowlist.allows("git.corp.lan"));
+        assert!(!allowlist.reaches_private("git.corp.lan"));
     }
 }
