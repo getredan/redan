@@ -38,6 +38,10 @@ const MAX_POLICY_BYTES: u64 = 1 << 20;
 ///
 /// [files]
 /// hide = [".env", "*.key"]
+///
+/// [protected]
+/// remotes = ["git.example.com/finance/**"]
+/// paths = ["/srv/secret-checkout"]
 /// ```
 ///
 /// Leaving a list out allows nothing: no agent, no host, no forwarded port.
@@ -54,8 +58,24 @@ pub struct Policy {
     pub network: NetworkPolicy,
     #[serde(default)]
     pub files: FilesPolicy,
+    #[serde(default)]
+    pub protected: ProtectedPolicy,
 }
 
+/// `[protected]`: repositories no session may mount.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedPolicy {
+    /// Remote URLs as `host/path` globs, like `git.example.com/finance/**`.
+    /// `*` stays inside one path segment, so `finance/*` misses subgroups.
+    /// Every remote of the project counts, not only `origin`.
+    #[serde(default)]
+    pub remotes: Vec<String>,
+    /// Directories on this machine. A project inside one, or one that
+    /// contains one, is refused.
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+}
 /// `[agents]`: the agent profiles sessions may run.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -216,6 +236,7 @@ fn parse(content: &str) -> Result<Policy, String> {
         None => return Err(format!("missing version = {VERSION}")),
     }
     let policy: Policy = toml::from_str(content).map_err(|e| e.message().to_string())?;
+    protected_remotes(&policy.protected)?;
     crate::filter::Rules::new(&policy.files.hide, &policy.files.read_only)
         .map_err(|e| format!("[files] has an {e}"))?;
     if let Some(entry) = policy
@@ -229,6 +250,30 @@ fn parse(content: &str) -> Result<Policy, String> {
         ));
     }
     Ok(policy)
+}
+
+/// The `[protected] remotes` patterns as a glob set, matching lowercase
+/// `host/path` with `*` staying inside one path segment.
+///
+/// # Errors
+///
+/// Returns a message naming a pattern that isn't a valid glob.
+pub fn protected_remotes(protected: &ProtectedPolicy) -> Result<globset::GlobSet, String> {
+    let mut set = globset::GlobSetBuilder::new();
+    for pattern in &protected.remotes {
+        set.add(
+            globset::GlobBuilder::new(&pattern.to_ascii_lowercase())
+                .literal_separator(true)
+                .build()
+                .map_err(|e| {
+                    format!(
+                        "[protected] remotes has an invalid pattern {pattern:?}: {}",
+                        e.kind()
+                    )
+                })?,
+        );
+    }
+    set.build().map_err(|e| e.to_string())
 }
 
 fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
@@ -318,11 +363,11 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_refused() {
-        let (dir, path, uid) = policy_file("version = 1\n[protected]\nremotes = []\n");
+        let (dir, path, uid) = policy_file("version = 1\n[managed_config]\ndir = \"/x\"\n");
 
         let err = load(&path, uid, dir.path()).unwrap_err();
 
-        assert!(err.contains("unknown field `protected`"), "{err}");
+        assert!(err.contains("unknown field `managed_config`"), "{err}");
     }
 
     #[test]

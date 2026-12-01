@@ -203,7 +203,7 @@ pub(crate) fn run(
     // directory, so the agent starts in the project (sees its git repo,
     // relative paths) instead of in `/`.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
-    let mut workdir: Option<String> = None;
+    let mut workdir: Option<(usize, String)> = None;
     for (i, spec) in cfg.mount_specs.iter().enumerate() {
         let (host_path, guest_path, read_only) = parse_mount(spec);
         if let Err(msg) = validate_guest_path(&guest_path) {
@@ -221,11 +221,20 @@ pub(crate) fn run(
             );
             std::process::exit(1);
         }
-        if workdir.is_none()
-            && let Some(cwd) = &cwd
-            && std::fs::canonicalize(&host_path).is_ok_and(|p| &p == cwd)
+        // The guest starts where you are: in the mount that contains your
+        // directory, the closest one if several do.
+        if let Some(cwd) = &cwd
+            && let Ok(source) = std::fs::canonicalize(&host_path)
+            && let Ok(below) = cwd.strip_prefix(&source)
+            && workdir
+                .as_ref()
+                .is_none_or(|(depth, _)| source.components().count() > *depth)
         {
-            workdir = Some(guest_path.clone());
+            let dir = Path::new(&guest_path).join(below);
+            workdir = Some((
+                source.components().count(),
+                dir.to_string_lossy().into_owned(),
+            ));
         }
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
@@ -280,7 +289,7 @@ pub(crate) fn run(
     // then inherits it.
     session_script.push(with_workdir(
         wrap_run_as(&cfg.command, cfg.run_as.as_deref()),
-        workdir.as_deref(),
+        workdir.as_ref().map(|(_, dir)| dir.as_str()),
     ));
 
     let mut env: Vec<String> = vec![
@@ -769,7 +778,9 @@ fn wrap_run_as(command: &str, run_as: Option<&str>) -> String {
 /// directory. No-op when there's no working directory or it's root.
 fn with_workdir(command: String, workdir: Option<&str>) -> String {
     match workdir {
-        Some(dir) if dir != "/" => format!("cd {dir} && {command}"),
+        Some(dir) if dir != "/" => {
+            format!("cd '{}' && {command}", dir.replace('\'', "'\\''"))
+        }
         _ => command,
     }
 }
@@ -1050,7 +1061,11 @@ mod tests {
     fn with_workdir_prepends_cd() {
         assert_eq!(
             with_workdir("runuser -u dev -- claude".into(), Some("/workspace")),
-            "cd /workspace && runuser -u dev -- claude"
+            "cd '/workspace' && runuser -u dev -- claude"
+        );
+        assert_eq!(
+            with_workdir("ls".into(), Some("/workspace/it's here")),
+            "cd '/workspace/it'\\''s here' && ls"
         );
     }
 

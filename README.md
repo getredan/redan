@@ -357,6 +357,10 @@ forward_ports = [5432]
 
 [files]
 hide = [".env", ".env.*", "*.key"]
+
+[protected]
+remotes = ["git.example.com/finance/**"]
+paths = ["/srv/checkouts/secret"]
 ```
 
 With a policy in place:
@@ -378,6 +382,11 @@ With a policy in place:
   credential files into the guest and an audit log outside the session dir,
   and closes the guest's port 22
 - its `[files]` rules apply on top of every project's
+- the session mounts the git checkout you're in as a whole, and starts the
+  guest in your directory inside it. It refuses to start outside a
+  repository, in a repository at your home or `/`, in a worktree, in a
+  directory that holds another checkout, and in a repository whose remote
+  (any of them, as `host/path`) or path the policy protects
 
 A list you leave out allows nothing. Each session prints which policy it
 used, with its hash, and every refusal points at `redan doctor`, which

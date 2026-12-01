@@ -37,6 +37,7 @@ pub mod image_meta;
 pub mod logfmt;
 pub mod net;
 pub mod policy;
+pub mod project;
 pub mod provider;
 pub mod proxy;
 pub mod rootfs;
