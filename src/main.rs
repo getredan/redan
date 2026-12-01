@@ -675,8 +675,8 @@ fn exec_command(args: ExecArgs) {
     // 1. Config file exists → use it (existing behavior)
     // 2. Explicit CLI flags → use them (existing behavior)
     // 3. Neither → try auto-detect
-    let (cfg, run_as, stage_files) = if let Some((_, cfg)) = config_file {
-        (cfg, None, Vec::new())
+    let (cfg, agent, run_as, stage_files) = if let Some((_, cfg)) = config_file {
+        (cfg, None, None, Vec::new())
     } else if !explicit {
         // No config, no explicit flags: try auto-detect
         if let Some(auto) = redan::auto_detect::detect() {
@@ -685,7 +685,12 @@ fn exec_command(args: ExecArgs) {
                 eprintln!("  {msg}");
             }
             let run_as = auto.run_as.map(Into::into);
-            (auto.config, run_as, auto.stage_files)
+            (
+                auto.config,
+                Some(auto.agent.to_string()),
+                run_as,
+                auto.stage_files,
+            )
         } else {
             eprintln!("no redan.toml found and auto-detect failed.");
             eprintln!();
@@ -703,10 +708,10 @@ fn exec_command(args: ExecArgs) {
             std::process::exit(1);
         }
     } else {
-        (config::Config::default(), None, Vec::new())
+        (config::Config::default(), None, None, Vec::new())
     };
 
-    launch(&cfg, run_as, &stage_files, args);
+    launch(&cfg, agent, run_as, &stage_files, args);
 }
 
 /// Build an agent's image if auto-detect flagged it missing.
@@ -734,6 +739,7 @@ fn build_image_if_needed(auto: &redan::auto_detect::AutoDetected) {
 )]
 fn launch(
     cfg: &config::Config,
+    agent: Option<String>,
     detected_run_as: Option<String>,
     stage_files: &[(std::path::PathBuf, String, String)],
     args: ExecArgs,
@@ -853,50 +859,31 @@ fn launch(
             "echo 'no command specified; use: redan exec --image <name> -- <command>'".to_string()
         }
     });
+    let request = cmd::exec::LaunchRequest {
+        agent,
+        rootfs: rootfs_path,
+        command,
+        interactive,
+        timeout_secs: timeout,
+        secret_specs: secrets,
+        allow_host_specs: allow_hosts,
+        forward_specs: forwards,
+        mount_specs: mounts,
+        audit_log_path: audit_log,
+        image_name,
+        guest_env: cfg.env.clone(),
+        discover: args.discover,
+        session_name: args.name,
+        run_as,
+        stage_files: stage_files.to_vec(),
+        hide: cfg.files.hide.clone(),
+        read_only: cfg.files.read_only.clone(),
+        browser: args.browser,
+    };
     if args.mode == LaunchMode::Detached {
-        exec_detached(&DaemonConfig {
-            rootfs: rootfs_path,
-            command,
-            timeout_secs: timeout,
-            secrets,
-            allow_hosts,
-            forwards,
-            mounts,
-            audit_log,
-            image_name,
-            env: cfg.env.clone(),
-            discover: args.discover,
-            session_name: args.name,
-            run_as,
-            stage_files: stage_files.to_vec(),
-            hide: cfg.files.hide.clone(),
-            read_only: cfg.files.read_only.clone(),
-            browser: args.browser,
-        });
+        exec_detached(&request);
     } else {
-        let guest_code = cmd::exec::run(&cmd::exec::ExecConfig {
-            rootfs: &rootfs_path,
-            command: &command,
-            interactive,
-            timeout_secs: timeout,
-            secret_specs: &secrets,
-            allow_host_specs: &allow_hosts,
-            forward_specs: &forwards,
-            mount_specs: &mounts,
-            audit_log_path: audit_log.as_deref(),
-            image_name: image_name.as_deref(),
-            guest_env: &cfg.env,
-            discover: args.discover,
-            session_name: args.name.as_deref(),
-            session_id: None,
-            run_as: run_as.as_deref(),
-            stage_files,
-            hide: &cfg.files.hide,
-            read_only: &cfg.files.read_only,
-            log_destination,
-            browser: args.browser,
-        });
-        std::process::exit(guest_code);
+        std::process::exit(cmd::exec::run(&request, None, log_destination));
     }
 }
 
@@ -1005,6 +992,7 @@ fn run_command(args: RunArgs) {
 
     launch(
         &config,
+        Some(auto.agent.to_string()),
         run_as,
         &stage_files,
         ExecArgs {
@@ -1057,28 +1045,7 @@ fn shell_quote(arg: &str) -> String {
 }
 
 /// Serializable exec config for passing to the daemon process.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct DaemonConfig {
-    rootfs: String,
-    command: String,
-    timeout_secs: u64,
-    secrets: Vec<String>,
-    allow_hosts: Vec<String>,
-    forwards: Vec<String>,
-    mounts: Vec<String>,
-    audit_log: Option<String>,
-    image_name: Option<String>,
-    env: std::collections::BTreeMap<String, String>,
-    discover: bool,
-    session_name: Option<String>,
-    run_as: Option<String>,
-    stage_files: Vec<(std::path::PathBuf, String, String)>,
-    hide: Vec<String>,
-    read_only: Vec<String>,
-    browser: bool,
-}
-
-fn exec_detached(daemon_cfg: &DaemonConfig) {
+fn exec_detached(request: &cmd::exec::LaunchRequest) {
     // Create session directory and write daemon config.
     // Directory is 0o700 and config file is 0o600 because the config
     // contains secret specs that are briefly on disk until the daemon
@@ -1096,7 +1063,7 @@ fn exec_detached(daemon_cfg: &DaemonConfig) {
     }
 
     let config_path = session_dir.join("daemon_config.json");
-    let config_json = serde_json::to_string(daemon_cfg).unwrap_or_else(|e| {
+    let config_json = serde_json::to_string(request).unwrap_or_else(|e| {
         eprintln!("cannot serialize daemon config: {e}");
         std::process::exit(1);
     });
@@ -1159,19 +1126,19 @@ fn exec_detached(daemon_cfg: &DaemonConfig) {
     // Write initial session metadata
     let mut meta = session::SessionMeta::new(
         &session_id,
-        daemon_cfg.image_name.as_deref(),
-        Some(&daemon_cfg.command),
+        request.image_name.as_deref(),
+        Some(&request.command),
     );
     meta.pid = Some(daemon_pid);
-    meta.name.clone_from(&daemon_cfg.session_name);
-    if let Some(p) = &daemon_cfg.audit_log {
+    meta.name.clone_from(&request.session_name);
+    if let Some(p) = &request.audit_log_path {
         meta.set_audit_log(p);
     }
     if let Err(e) = meta.save() {
         eprintln!("warning: cannot save session metadata: {e}");
     }
 
-    let name_display = daemon_cfg
+    let name_display = request
         .session_name
         .as_deref()
         .map_or(String::new(), |n| format!(" ({n})"));
@@ -1208,35 +1175,20 @@ fn run_daemon(session_id: &str) {
         eprintln!("cannot read daemon config: {e}");
         std::process::exit(1);
     });
-    let cfg: DaemonConfig = serde_json::from_str(&config_json).unwrap_or_else(|e| {
-        eprintln!("invalid daemon config: {e}");
-        std::process::exit(1);
-    });
+    let mut request: cmd::exec::LaunchRequest =
+        serde_json::from_str(&config_json).unwrap_or_else(|e| {
+            eprintln!("invalid daemon config: {e}");
+            std::process::exit(1);
+        });
+    // The daemon has no terminal; `redan attach` connects one later.
+    request.interactive = false;
 
-    // Run the VM+proxy (non-interactive: daemon has no terminal)
-    let guest_code = cmd::exec::run(&cmd::exec::ExecConfig {
-        rootfs: &cfg.rootfs,
-        command: &cfg.command,
-        interactive: false,
-        timeout_secs: cfg.timeout_secs,
-        secret_specs: &cfg.secrets,
-        allow_host_specs: &cfg.allow_hosts,
-        forward_specs: &cfg.forwards,
-        mount_specs: &cfg.mounts,
-        audit_log_path: cfg.audit_log.as_deref(),
-        image_name: cfg.image_name.as_deref(),
-        guest_env: &cfg.env,
-        discover: cfg.discover,
-        session_name: cfg.session_name.as_deref(),
-        session_id: Some(session_id),
-        run_as: cfg.run_as.as_deref(),
-        stage_files: &cfg.stage_files,
-        hide: &cfg.hide,
-        read_only: &cfg.read_only,
-        log_destination: cmd::exec::LogDestination::Stderr,
-        browser: cfg.browser,
-    });
-    std::process::exit(guest_code);
+    // Run the VM+proxy
+    std::process::exit(cmd::exec::run(
+        &request,
+        Some(session_id),
+        cmd::exec::LogDestination::Stderr,
+    ));
 }
 
 fn attach_session(id_or_name: Option<&str>) {

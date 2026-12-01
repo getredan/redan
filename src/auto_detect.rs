@@ -163,6 +163,8 @@ pub enum AuthMethod {
 
 /// Result of auto-detection: a Config plus messages about what was detected.
 pub struct AutoDetected {
+    /// The agent profile's slug, like `claude`.
+    pub agent: &'static str,
     pub config: Config,
     /// Human-readable lines describing what was detected and chosen.
     pub messages: Vec<String>,
@@ -447,6 +449,7 @@ fn build_config(detected: &DetectedAgent) -> AutoDetected {
     }
 
     AutoDetected {
+        agent: agent.slug,
         config,
         messages,
         needs_image_build,
