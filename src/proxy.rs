@@ -29,6 +29,7 @@ use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
 use crate::audit::{AuditLog, audit};
 use crate::ca::{self, MitmCa, MitmCertResolver};
 use crate::dns;
+use crate::host;
 use crate::net::VirtioNetDevice;
 use crate::secret::SecretBinding;
 use crate::tls;
@@ -406,7 +407,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                 if let Some(h) = hostname {
                                     // Allowlist check for SSH (no SNI available).
                                     let blocked = allowed_hosts.as_ref().is_some_and(|hosts| {
-                                        !hosts.iter().any(|p| host_matches(p, h))
+                                        !hosts.iter().any(|p| host::matches(p, h))
                                     });
                                     if blocked {
                                         log::warn!("blocking SSH to {h}: not in allowlist");
@@ -425,7 +426,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                     }
                                     let allow_private =
                                         allowed_hosts.as_ref().is_some_and(|hosts| {
-                                            hosts.iter().any(|p| host_matches(p, h))
+                                            hosts.iter().any(|p| host::matches(p, h))
                                         });
                                     ConnKind::SshRelay {
                                         hostname: h.to_string(),
@@ -969,7 +970,7 @@ fn tls_connection_thread(
     // matching the list may connect upstream. Supports wildcards:
     // "*.example.com" matches "api.example.com" but not "example.com".
     if let Some(hosts) = allowed_hosts
-        && !hosts.iter().any(|pattern| host_matches(pattern, &sni))
+        && !hosts.iter().any(|pattern| host::matches(pattern, &sni))
     {
         log::warn!("blocked connection to {sni}: not in --allow-host list");
         audit(
@@ -1104,7 +1105,7 @@ fn tls_connection_thread(
     // but lets users reach localhost or internal hosts they opted into.
     let explicitly_allowed = allowed_hosts
         .as_ref()
-        .is_some_and(|hosts| hosts.iter().any(|pattern| host_matches(pattern, &sni)));
+        .is_some_and(|hosts| hosts.iter().any(|pattern| host::matches(pattern, &sni)));
     let (mut upstream_tcp, mut upstream_tls) =
         tls::connect_upstream(&sni, 443, explicitly_allowed, &intercept.upstream)?;
 
@@ -1638,54 +1639,6 @@ fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Whether `name` is a DNS hostname without a trailing dot.
-///
-/// Labels are letters, digits, hyphens and underscores, and none is empty. TLS
-/// names never have an underscore, but the SSH relay resolves names like
-/// `git_box.lan`. The last label can't be all digits, since no top-level
-/// domain is, and that's what an IPv4 address like `10.0.0.5` looks like.
-#[must_use]
-pub fn is_hostname(name: &str) -> bool {
-    let is_label = |label: &str| {
-        !label.is_empty()
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    name.len() <= 253
-        && name.split('.').all(is_label)
-        && !name
-            .rsplit('.')
-            .next()
-            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Whether `entry` is a hostname or a `*.example.com` pattern, the two forms
-/// [`host_matches`] takes.
-#[must_use]
-pub fn is_host_pattern(entry: &str) -> bool {
-    is_hostname(entry.strip_prefix("*.").unwrap_or(entry))
-}
-
-/// Check if a hostname matches an allowlist pattern.
-/// Supports exact match (case-insensitive) and wildcard prefix:
-/// - `"api.example.com"` matches `"api.example.com"` and `"API.EXAMPLE.COM"`
-/// - `"*.example.com"` matches `"api.example.com"` and `"foo.bar.example.com"`
-/// - `"*.example.com"` does NOT match `"example.com"` (must have a subdomain)
-#[must_use]
-pub fn host_matches(pattern: &str, hostname: &str) -> bool {
-    pattern.strip_prefix("*.").map_or_else(
-        || pattern.eq_ignore_ascii_case(hostname),
-        |suffix| {
-            // Wildcard: hostname must end with .suffix and have something
-            // before it. An empty suffix would match every name ending in a dot.
-            let hostname_lower = hostname.to_ascii_lowercase();
-            let suffix_lower = suffix.to_ascii_lowercase();
-            !suffix.is_empty() && hostname_lower.ends_with(&format!(".{suffix_lower}"))
-        },
-    )
 }
 
 /// Check that `data` is a single request for `sni`, the host secrets are
@@ -2222,99 +2175,6 @@ mod tests {
     fn single_content_length_ok() {
         let req = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
         assert!(!has_duplicate_content_length(req));
-    }
-
-    #[test]
-    fn wildcard_host_match() {
-        assert!(host_matches("*.example.com", "api.example.com"));
-        assert!(host_matches("*.example.com", "foo.bar.example.com"));
-        assert!(host_matches("*.example.com", "API.EXAMPLE.COM"));
-        assert!(host_matches("*.EXAMPLE.COM", "api.example.com"));
-    }
-
-    #[test]
-    fn wildcard_no_match_bare_domain() {
-        // *.example.com should NOT match example.com itself
-        assert!(!host_matches("*.example.com", "example.com"));
-    }
-
-    #[test]
-    fn wildcard_no_match_different_domain() {
-        assert!(!host_matches("*.example.com", "api.evil.com"));
-        assert!(!host_matches("*.example.com", "example.com.evil.com"));
-    }
-
-    #[test]
-    fn exact_host_match() {
-        assert!(host_matches("api.example.com", "api.example.com"));
-        assert!(host_matches("api.example.com", "API.EXAMPLE.COM"));
-        assert!(!host_matches("api.example.com", "other.example.com"));
-    }
-
-    #[test]
-    fn wildcard_with_an_empty_suffix_matches_nothing() {
-        assert!(!host_matches("*.", "evil.com."));
-        assert!(!host_matches("*.", "localhost."));
-    }
-
-    /// The guest reaches every host by name, through fake addresses from
-    /// redan's DNS, so an IP address never matches. No top-level domain is
-    /// all digits, so that's what tells one apart.
-    #[test]
-    fn is_hostname_rejects_ip_addresses() {
-        for name in ["10.0.0.5", "127.0.0.1", "example.123", "::1"] {
-            assert!(!is_hostname(name), "{name:?}");
-            assert!(!is_host_pattern(name), "{name:?}");
-        }
-        assert!(!is_host_pattern("*.0.0.5"));
-        assert!(is_hostname("1password.com"));
-        assert!(is_hostname("123.example.com"));
-    }
-
-    #[test]
-    fn is_hostname_rejects_wildcards_and_empty_labels() {
-        assert!(is_hostname("github.com"));
-        assert!(is_hostname("localhost"));
-        assert!(is_hostname("git_box.lan"));
-        for name in [
-            "",
-            "*",
-            "*.github.com",
-            "github.com.",
-            ".github.com",
-            "git..hub.com",
-        ] {
-            assert!(!is_hostname(name), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn is_host_pattern_accepts_hostnames_and_subdomain_wildcards() {
-        for entry in [
-            "github.com",
-            "api.github.com",
-            "gitlab-ci.internal",
-            "*.npmjs.org",
-        ] {
-            assert!(is_host_pattern(entry), "{entry}");
-        }
-    }
-
-    #[test]
-    fn is_host_pattern_rejects_what_the_allowlist_cannot_match() {
-        for entry in [
-            "",
-            "*",
-            "*.",
-            "*.*.com",
-            "*.com.",
-            "localhost:3000",
-            "https://github.com",
-            "github.com/org",
-            "git hub.com",
-        ] {
-            assert!(!is_host_pattern(entry), "{entry:?}");
-        }
     }
 
     #[test]

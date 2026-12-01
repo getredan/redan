@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::config::{ALLOW_ALL_HOSTS, Config};
+use crate::config::Config;
 
 /// A capability in a config that reaches host authority and therefore needs
 /// trust. The list doubles as the summary shown when granting trust.
@@ -97,7 +97,7 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
     // Hosts in network.allow only widen what the guest can reach and can't
     // leak a secret on their own, so they are safe. "*" turns the allowlist
     // off entirely. forward exposes a host-local port to the guest.
-    if network.allow.iter().any(|h| h == ALLOW_ALL_HOSTS) {
+    if network.allow.iter().any(|h| h == crate::host::ALL) {
         caps.push(Capability::AllowAllHosts);
     }
     for spec in &network.forward {

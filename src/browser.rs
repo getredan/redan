@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::proxy::host_matches;
 use crate::tls::is_private_ip;
 
 pub const CDP_PORT: u16 = 9222;
@@ -489,7 +488,9 @@ fn is_host_allowed(host: &str, allowed_hosts: Option<&[String]>) -> bool {
     let Some(hosts) = allowed_hosts else {
         return true;
     };
-    hosts.iter().any(|pattern| host_matches(pattern, host))
+    hosts
+        .iter()
+        .any(|pattern| crate::host::matches(pattern, host))
 }
 
 /// Resolve a hostname to IPv4 addresses, check for SSRF, and connect.

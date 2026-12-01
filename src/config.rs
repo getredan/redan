@@ -8,12 +8,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::proxy::is_host_pattern;
-
-/// The allowlist entry that turns the allowlist off, so the guest can reach
-/// any host.
-pub const ALLOW_ALL_HOSTS: &str = "*";
-
 /// Top-level config file structure.
 ///
 /// ```toml
@@ -280,14 +274,14 @@ fn read_claude_settings(path: &Path) -> Option<ClaudeDomains> {
     let mut skipped = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for entry in entries.iter().filter_map(serde_json::Value::as_str) {
-        if is_host_pattern(entry) {
+        if crate::host::is_pattern(entry) {
             domains.hosts.push(entry.to_string());
         } else if seen.insert(entry) {
             skipped.push(entry);
         }
     }
     for entry in skipped.iter().take(MAX_SKIP_WARNINGS) {
-        let reason = if *entry == ALLOW_ALL_HOSTS {
+        let reason = if *entry == crate::host::ALL {
             "Claude Code settings can't turn off redan's allowlist, pass --allow-host '*' for that"
         } else {
             "redan's allowlist only takes hostnames and *.domain patterns"
