@@ -3,6 +3,8 @@
 
 use env_logger::Env;
 
+use crate::cmd::Failure;
+
 /// Point stderr (fd 2) at `file`. The file stays open and owned by the caller.
 fn redirect_stderr_to(file: &std::fs::File) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -20,7 +22,7 @@ fn redirect_stderr_to(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn init(log_file: Option<&str>) {
+pub(crate) fn init(log_file: Option<&str>) -> Result<(), Failure> {
     let env = Env::default().default_filter_or("info");
     let mut builder = env_logger::Builder::from_env(env);
     if let Some(path) = log_file {
@@ -28,10 +30,7 @@ pub(crate) fn init(log_file: Option<&str>) {
             .create(true)
             .append(true)
             .open(path)
-            .unwrap_or_else(|e| {
-                eprintln!("cannot open log file {path}: {e}");
-                std::process::exit(1);
-            });
+            .map_err(|e| Failure::from(format!("cannot open log file {path}: {e}")))?;
         if let Err(e) = redirect_stderr_to(&file) {
             eprintln!("cannot redirect stderr to log file {path}: {e}");
         }
@@ -39,6 +38,7 @@ pub(crate) fn init(log_file: Option<&str>) {
     }
     // try_init: no-op if logger already initialized (interactive re-init)
     builder.try_init().ok();
+    Ok(())
 }
 
 /// Redirect stderr to a log file (for interactive mode).

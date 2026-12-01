@@ -17,11 +17,16 @@ pub(crate) mod trust;
 pub(crate) struct Failure(String);
 
 impl Failure {
-    /// Print the message and exit with status 1, for a caller that doesn't
-    /// return a `Result` yet.
-    pub(crate) fn exit(self) -> ! {
-        eprintln!("{self}");
-        std::process::exit(1)
+    /// A failure whose explanation the handler already printed.
+    pub(crate) const fn reported() -> Self {
+        Self(String::new())
+    }
+
+    /// Print the message, unless there is none.
+    pub(crate) fn print(&self) {
+        if !self.0.is_empty() {
+            eprintln!("{}", self.0);
+        }
     }
 }
 

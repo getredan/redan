@@ -255,7 +255,7 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
         secrets: &[],                           // no secrets during build
         timeout: Duration::from_secs(600),      // 10 min for builds
         allowlist: crate::host::Allowlist::All, // unrestricted during build
-        audit_log_path: None,
+        audit_log: None,
         discover: false,
         forwards: &[],
         upstream: crate::tls::Upstream::default(),

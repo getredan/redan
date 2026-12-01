@@ -126,7 +126,9 @@ pub struct ProxyConfig<'a> {
     /// The hosts the guest may reach. Discover mode replaces it with
     /// [`host::Allowlist::All`].
     pub allowlist: host::Allowlist,
-    pub audit_log_path: Option<&'a str>,
+    /// Where events go, opened by the caller so a path that can't be
+    /// written fails before the guest runs.
+    pub audit_log: AuditLog,
     /// Discover mode: allow all connections, collect hostnames.
     pub discover: bool,
     /// TCP port forwards: guest connects to `gateway:guest_port`,
@@ -165,7 +167,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         secrets,
         timeout,
         allowlist,
-        audit_log_path,
+        audit_log,
         discover,
         forwards,
         upstream,
@@ -190,13 +192,6 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         allowlist
     });
     let discovered: DiscoveredHosts = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
-
-    let audit_log: AuditLog = audit_log_path.map(|path| {
-        crate::audit::open(std::path::Path::new(path)).unwrap_or_else(|e| {
-            eprintln!("cannot open audit log {path}: {e}");
-            std::process::exit(1);
-        })
-    });
 
     let mut device = match VirtioNetDevice::new(host_sock) {
         Ok(device) => device,

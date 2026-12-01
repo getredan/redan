@@ -327,60 +327,58 @@ pub struct DiscoveredConfig {
 /// Find and read the first existing config file.
 ///
 /// Looks for a cwd `redan.toml`, then `~/.config/redan/config.toml`, reading it
-/// once so the raw content is available alongside the parsed config. Exits on a
-/// parse error; returns `None` if no config file exists.
+/// once so the raw content is available alongside the parsed config. Returns
+/// `None` if no config file exists.
 ///
 /// This is raw discovery: a project config is **not** trust-checked here.
 /// Callers that act on a cwd config must go through the trust gate
 /// (`cmd::trust::load_config`) rather than calling this directly.
-#[must_use]
-pub fn discover(dirs: &Dirs) -> Option<DiscoveredConfig> {
+///
+/// # Errors
+///
+/// Returns the message to show when a config file is there but can't be
+/// read or doesn't parse, or your user config's `[files]` doesn't.
+pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
     for (path, source) in config_candidates(dirs) {
         if !path.is_file() {
             continue;
         }
-        let content = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-            eprintln!("error: cannot read {}: {e}", path.display());
-            std::process::exit(1);
-        });
-        let mut config: Config = toml::from_str(&content).unwrap_or_else(|e| {
-            eprintln!("error: failed to parse {}: {e}", path.display());
-            std::process::exit(1);
-        });
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
+        let mut config: Config = toml::from_str(&content)
+            .map_err(|e| format!("error: failed to parse {}: {e}", path.display()))?;
         if !config.secrets.is_empty() {
             warn_if_world_readable(&path);
         }
         if matches!(source, ConfigSource::Project) {
-            config = with_user_files(config, &dirs.config().join("config.toml"));
+            config = with_user_files(config, &dirs.config().join("config.toml"))?;
         }
-        return Some(DiscoveredConfig {
+        return Ok(Some(DiscoveredConfig {
             path,
             content,
             config,
             source,
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 /// `config` with the `[files]` rules of your user config at `user` added. A
 /// project's `redan.toml` replaces your user config otherwise, and your own
-/// rules must still apply in it. Exits if the user config doesn't parse.
-fn with_user_files(mut config: Config, user: &Path) -> Config {
+/// rules must still apply in it.
+fn with_user_files(mut config: Config, user: &Path) -> Result<Config, String> {
     #[derive(Deserialize)]
     struct UserFiles {
         #[serde(default)]
         files: FilesConfig,
     }
     let Ok(content) = std::fs::read_to_string(user) else {
-        return config;
+        return Ok(config);
     };
-    let user_files: UserFiles = toml::from_str(&content).unwrap_or_else(|e| {
-        eprintln!("error: failed to parse {}: {e}", user.display());
-        std::process::exit(1);
-    });
+    let user_files: UserFiles = toml::from_str(&content)
+        .map_err(|e| format!("error: failed to parse {}: {e}", user.display()))?;
     config.files = user_files.files.merge(config.files);
-    config
+    Ok(config)
 }
 
 /// Warn if a file containing secrets is readable by other users.
@@ -484,7 +482,7 @@ target = "/workspace"
         std::fs::write(&user, "image = \"x\"\n[files]\nhide = [\".env\"]\n").unwrap();
         let project: Config = toml::from_str("[files]\nhide = [\"*.key\"]\n").unwrap();
 
-        let merged = with_user_files(project, &user);
+        let merged = with_user_files(project, &user).unwrap();
 
         assert_eq!(merged.files.hide, [".env", "*.key"]);
         assert!(merged.image.is_none());

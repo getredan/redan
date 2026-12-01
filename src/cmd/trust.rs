@@ -29,7 +29,7 @@ pub(crate) fn load_config(
         content,
         config,
         source,
-    }) = config::discover(dirs)
+    }) = config::discover(dirs)?
     else {
         return Ok(None);
     };
