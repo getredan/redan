@@ -8,8 +8,9 @@ use redan::image;
 use crate::cmd::{self, Failure};
 
 /// Whether a session runs attached to this process or in a background daemon.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum LaunchMode {
+    #[default]
     Foreground,
     Detached,
 }
@@ -24,6 +25,7 @@ impl LaunchMode {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ExecArgs {
     pub(crate) image_name: Option<String>,
     pub(crate) rootfs: Option<String>,
@@ -67,14 +69,16 @@ pub(crate) fn exec(
     // 1. Config file exists → use it (existing behavior)
     // 2. Explicit CLI flags → use them (existing behavior)
     // 3. Neither → try auto-detect
-    let (cfg, agent, run_as, stage_files, named_hosts) = if let Some((_, cfg, source)) = config_file
-    {
-        let named = if source == config::ConfigSource::User {
+    let base = if let Some((_, cfg, source)) = config_file {
+        let named_hosts = if source == config::ConfigSource::User {
             hosts_named_in(&cfg)
         } else {
             Vec::new()
         };
-        (cfg, None, None, Vec::new(), named)
+        Base {
+            named_hosts,
+            ..Base::plain(cfg)
+        }
     } else if !explicit {
         // No config, no explicit flags: try auto-detect
         if let Some(auto) = redan::auto_detect::detect(dirs) {
@@ -83,16 +87,15 @@ pub(crate) fn exec(
                 eprintln!("  {msg}");
             }
             let mut auto = auto;
-            let named = hosts_named_in(&auto.config);
+            let named_hosts = hosts_named_in(&auto.config);
             allow_git_remote_hosts(&mut auto, policy);
-            let run_as = auto.run_as.map(Into::into);
-            (
-                auto.config,
-                Some(auto.agent.to_string()),
-                run_as,
-                auto.stage_files,
-                named,
-            )
+            Base {
+                agent: Some(auto.agent.to_string()),
+                run_as: auto.run_as.map(Into::into),
+                stage_files: auto.stage_files,
+                named_hosts,
+                config: auto.config,
+            }
         } else {
             eprintln!("no redan.toml found and auto-detect failed.");
             eprintln!();
@@ -111,25 +114,36 @@ pub(crate) fn exec(
             ));
         }
     } else {
-        (
-            config::Config::default(),
-            None,
-            None,
-            Vec::new(),
-            Vec::new(),
-        )
+        Base::plain(config::Config::default())
     };
 
-    launch(
-        &cfg,
-        policy,
-        agent,
-        run_as,
-        &stage_files,
-        named_hosts,
-        args,
-        dirs,
-    )
+    launch(base, args, policy, dirs)
+}
+
+/// What a launch starts from before your flags: the config, and for an
+/// agent profile its name, its user, the files it stages and the hosts it
+/// names.
+pub(crate) struct Base {
+    pub(crate) config: config::Config,
+    pub(crate) agent: Option<String>,
+    pub(crate) run_as: Option<String>,
+    pub(crate) stage_files: Vec<(std::path::PathBuf, String, String)>,
+    /// Hosts you or the agent profile named, see
+    /// [`cmd::exec::LaunchRequest::named_hosts`].
+    pub(crate) named_hosts: Vec<String>,
+}
+
+impl Base {
+    /// `config` with nothing else, for a `redan.toml` or your flags alone.
+    pub(crate) const fn plain(config: config::Config) -> Self {
+        Self {
+            config,
+            agent: None,
+            run_as: None,
+            stage_files: Vec::new(),
+            named_hosts: Vec::new(),
+        }
+    }
 }
 
 /// The hosts `cfg` names itself: its allowlist and the hosts its secrets are
@@ -174,88 +188,122 @@ fn build_image_if_needed(
     Ok(())
 }
 
-/// Resolve final config from a base Config plus CLI overrides, then boot.
-/// Shared by `redan exec` (base from config/flags/auto-detect) and
-/// `redan run` (base from a named agent profile).
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential config merge then boot, the steps share many locals"
-)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the inputs a launch combines, until launch planning gets its own type (#142)"
-)]
+/// Read what the launch needs from this machine, plan it, apply the
+/// policy, and start the session in the foreground or in a daemon.
 fn launch(
-    cfg: &config::Config,
-    policy: Option<&redan::policy::Loaded>,
-    agent: Option<String>,
-    detected_run_as: Option<String>,
-    stage_files: &[(std::path::PathBuf, String, String)],
-    mut named_hosts: Vec<String>,
+    base: Base,
     args: ExecArgs,
+    policy: Option<&redan::policy::Loaded>,
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
-    let run_as = args.run_as.or(detected_run_as);
     if let Some(loaded) = policy
         && let Err(e) = cmd::policy::check_typed(loaded, &args.allow_hosts, &args.forwards)
     {
         return Err(Failure::from(format!("error: {e}")));
     }
-
-    let mut all_secrets =
-        cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref())?;
-    named_hosts.extend(args.allow_hosts.iter().cloned());
-    named_hosts.extend(
-        all_secrets
-            .iter()
-            .flat_map(|spec| cmd::exec::secret_spec_hosts(spec)),
-    );
-    all_secrets.extend(cfg.secret_specs());
-    let secrets = all_secrets;
-
-    let image_name = args.image_name.or_else(|| cfg.image.clone());
-    let rootfs = args.rootfs.or_else(|| cfg.rootfs.clone());
-    let command = args.command.or_else(|| cfg.command.clone());
-    let timeout = args.timeout.or(cfg.timeout).unwrap_or(3600);
-    let interactive = args.interactive || cfg.interactive.unwrap_or(false);
-    let log_destination = if interactive || redan::terminal::stdin_is_tty() {
-        cmd::exec::LogDestination::SessionFile
-    } else {
-        cmd::exec::LogDestination::Stderr
+    let cli_secrets = cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref())?;
+    // With allow-all on there's nothing for Claude Code's domains to add.
+    let allows_all = args
+        .allow_hosts
+        .iter()
+        .chain(&base.config.network.allow)
+        .any(|h| h == redan::host::ALL);
+    let facts = Facts {
+        cli_secrets,
+        claude_hosts: if allows_all {
+            Vec::new()
+        } else {
+            claude_hosts(dirs)
+        },
+        terminal: redan::terminal::stdin_is_tty(),
     };
-    let audit_log = args.audit_log.or_else(|| cfg.audit_log.clone());
+    let mode = args.mode;
 
-    let mut allow_hosts = args.allow_hosts;
-    allow_hosts.extend(cfg.network.allow.clone());
-
-    // Import allowedDomains from Claude Code settings if present. With
-    // allow-all on there's nothing for them to add.
-    if !allow_hosts.iter().any(|h| h == redan::host::ALL) {
-        let claude = config::claude_allowed_domains(std::path::Path::new("."), Some(dirs.home()));
-        for warning in &claude.warnings {
-            eprintln!("warning: {warning}");
-        }
-        if !claude.hosts.is_empty() {
-            log::info!(
-                "allowing hosts from Claude Code settings: {}",
-                claude.hosts.join(", ")
-            );
-            allow_hosts.extend(claude.hosts);
-        }
+    let Plan {
+        mut request,
+        log_destination,
+        warnings,
+    } = plan(base, args, facts, |name| find_image(name, dirs))?;
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
     }
-
-    // Validate the allowlist before anything touches the image or a detached
-    // session starts.
-    for host in &allow_hosts {
-        if let Some(e) = redan::host::entry_error(host) {
-            return Err(Failure::from(format!("error: {e}")));
-        }
+    cmd::policy::enforce(policy, &mut request, dirs)?;
+    if let Some(loaded) = policy {
+        eprintln!("policy: {}", cmd::policy::describe(loaded));
     }
-    if let Some(pattern) = cfg
-        .files
+    if mode == LaunchMode::Detached {
+        cmd::daemon::spawn(&request, dirs)?;
+        Ok(0)
+    } else {
+        cmd::exec::run(&request, None, log_destination, dirs)
+    }
+}
+
+/// The `allowedDomains` in Claude Code's settings, printing what's wrong with
+/// any it skipped.
+fn claude_hosts(dirs: &Dirs) -> Vec<String> {
+    let claude = config::claude_allowed_domains(std::path::Path::new("."), Some(dirs.home()));
+    for warning in &claude.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if !claude.hosts.is_empty() {
+        log::info!(
+            "allowing hosts from Claude Code settings: {}",
+            claude.hosts.join(", ")
+        );
+    }
+    claude.hosts
+}
+
+/// An image as a launch finds it.
+struct ImageLookup {
+    path: std::path::PathBuf,
+    exists: bool,
+    age_days: Option<u64>,
+}
+
+fn find_image(name: &str, dirs: &Dirs) -> Result<ImageLookup, String> {
+    let path = image::image_path(name, dirs).map_err(|e| e.to_string())?;
+    Ok(ImageLookup {
+        exists: path.exists(),
+        age_days: redan::image_meta::ImageMeta::load(&path).and_then(|meta| meta.age_days()),
+        path,
+    })
+}
+
+/// What a launch reads from this machine, gathered first so [`plan`] can
+/// be a pure function.
+struct Facts {
+    /// Your `--secret` and `--secret-file` specs.
+    cli_secrets: Vec<String>,
+    /// `allowedDomains` from Claude Code's settings, empty under allow-all.
+    claude_hosts: Vec<String>,
+    /// Whether stdin is a terminal.
+    terminal: bool,
+}
+
+/// A planned launch: the request a session runs, where its logs go, and
+/// what to tell you before it starts.
+struct Plan {
+    request: cmd::exec::LaunchRequest,
+    log_destination: cmd::exec::LogDestination,
+    warnings: Vec<String>,
+}
+
+/// How long a session runs when nothing says, in seconds. The help text for
+/// `--timeout` says the same.
+const DEFAULT_TIMEOUT_SECS: u64 = 3600;
+
+/// How old an image gets before a launch suggests `redan image update`.
+const STALE_IMAGE_DAYS: u64 = 30;
+
+/// Refuse `[files]` rules that would make a protected path writable or
+/// don't parse.
+fn check_files(files: &config::FilesConfig) -> Result<(), Failure> {
+    if let Some(pattern) = files
         .hide
         .iter()
-        .chain(&cfg.files.read_only)
+        .chain(&files.read_only)
         .find(|pattern| pattern.starts_with('!'))
     {
         return Err(Failure::from(format!(
@@ -263,47 +311,99 @@ fn launch(
              keeps read-only writable: {pattern:?}"
         )));
     }
-    if let Err(e) = redan::filter::Rules::new(&cfg.files.hide, &cfg.files.read_only) {
-        return Err(Failure::from(format!("error: [files] has an {e}")));
-    }
+    redan::filter::Rules::new(&files.hide, &files.read_only)
+        .map(drop)
+        .map_err(|e| Failure::from(format!("error: [files] has an {e}")))
+}
 
-    let mut forwards = args.forwards;
-    forwards.extend(cfg.network.forward.clone());
-
-    let mut mounts = args.mounts;
-    mounts.extend(cfg.mount_specs());
-
-    let rootfs_path = match (&image_name, &rootfs) {
+/// The rootfs a session boots: the image `image_name` names, looked up with
+/// `image`, or the `rootfs` path. A stale image adds to `warnings`.
+fn rootfs_for(
+    image_name: Option<&str>,
+    rootfs: Option<String>,
+    image: impl Fn(&str) -> Result<ImageLookup, String>,
+    warnings: &mut Vec<String>,
+) -> Result<String, Failure> {
+    match (image_name, rootfs) {
         (Some(name), _) => {
-            let p = match image::image_path(name, dirs) {
-                Ok(p) => p,
-                Err(e) => {
-                    return Err(Failure::from(format!("error: {e}")));
-                }
-            };
-            if !p.exists() {
+            let found = image(name).map_err(|e| Failure::from(format!("error: {e}")))?;
+            if !found.exists {
                 return Err(Failure::from(format!(
                     "image '{name}' not found. Run: redan image create {name} ..."
                 )));
             }
-            // Warn about stale images (don't block execution)
-            if let Some(meta) = redan::image_meta::ImageMeta::load(&p)
-                && let Some(days) = meta.age_days()
-                && days > 30
-            {
-                eprintln!(
-                    "warning: image '{name}' is {days} days old. Run: redan image update {name}"
-                );
+            if let Some(days) = found.age_days.filter(|days| *days > STALE_IMAGE_DAYS) {
+                warnings.push(format!(
+                    "image '{name}' is {days} days old. Run: redan image update {name}"
+                ));
             }
-            p.to_string_lossy().into_owned()
+            Ok(found.path.to_string_lossy().into_owned())
         }
-        (_, Some(path)) => path.clone(),
-        (None, None) => {
-            eprintln!("no image specified. Set image in redan.toml or pass --image <name>");
-            eprintln!("  redan init          generate a redan.toml");
-            return Err(Failure::from("  redan image list    show available images"));
-        }
+        (None, Some(path)) => Ok(path),
+        (None, None) => Err(Failure::from(
+            "no image specified. Set image in redan.toml or pass --image <name>\n  \
+             redan init          generate a redan.toml\n  \
+             redan image list    show available images",
+        )),
+    }
+}
+
+/// Combine `base` and your flags `args` into the request a session runs.
+/// Your flags win over the config, which wins over an agent profile's
+/// defaults, and lists add up. Everything that can be refused without
+/// touching the machine is refused here.
+fn plan(
+    base: Base,
+    args: ExecArgs,
+    facts: Facts,
+    image: impl Fn(&str) -> Result<ImageLookup, String>,
+) -> Result<Plan, Failure> {
+    let Base {
+        config: cfg,
+        agent,
+        run_as: base_run_as,
+        stage_files,
+        mut named_hosts,
+    } = base;
+    named_hosts.extend(args.allow_hosts.iter().cloned());
+    named_hosts.extend(
+        facts
+            .cli_secrets
+            .iter()
+            .flat_map(|spec| cmd::exec::secret_spec_hosts(spec)),
+    );
+    let mut secrets = facts.cli_secrets;
+    secrets.extend(cfg.secret_specs());
+
+    let image_name = args.image_name.or_else(|| cfg.image.clone());
+    let rootfs = args.rootfs.or_else(|| cfg.rootfs.clone());
+    let command = args.command.or_else(|| cfg.command.clone());
+    let timeout = args.timeout.or(cfg.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let interactive = args.interactive || cfg.interactive.unwrap_or(false);
+    let log_destination = if interactive || facts.terminal {
+        cmd::exec::LogDestination::SessionFile
+    } else {
+        cmd::exec::LogDestination::Stderr
     };
+
+    let mut allow_hosts = args.allow_hosts;
+    allow_hosts.extend(cfg.network.allow.clone());
+    allow_hosts.extend(facts.claude_hosts);
+    if let Some(e) = allow_hosts
+        .iter()
+        .find_map(|host| redan::host::entry_error(host))
+    {
+        return Err(Failure::from(format!("error: {e}")));
+    }
+    check_files(&cfg.files)?;
+
+    let mut forwards = args.forwards;
+    forwards.extend(cfg.network.forward.clone());
+    let mut mounts = args.mounts;
+    mounts.extend(cfg.mount_specs());
+
+    let mut warnings = Vec::new();
+    let rootfs = rootfs_for(image_name.as_deref(), rootfs, image, &mut warnings)?;
     let command = command.unwrap_or_else(|| {
         if interactive {
             "/bin/sh".to_string()
@@ -311,9 +411,10 @@ fn launch(
             "echo 'no command specified; use: redan exec --image <name> -- <command>'".to_string()
         }
     });
-    let mut request = cmd::exec::LaunchRequest {
+
+    let request = cmd::exec::LaunchRequest {
         agent,
-        rootfs: rootfs_path,
+        rootfs,
         command,
         interactive,
         timeout_secs: timeout,
@@ -322,30 +423,25 @@ fn launch(
         named_hosts,
         forward_specs: forwards,
         mount_specs: mounts,
-        audit_log_path: audit_log,
+        audit_log_path: args.audit_log.or_else(|| cfg.audit_log.clone()),
         image_name,
         guest_env: cfg.env.clone(),
         discover: args.discover,
         session_name: args.name,
-        run_as,
-        stage_files: stage_files.to_vec(),
-        hide: cfg.files.hide.clone(),
-        read_only: cfg.files.read_only.clone(),
+        run_as: args.run_as.or(base_run_as),
+        stage_files,
+        hide: cfg.files.hide,
+        read_only: cfg.files.read_only,
         browser: args.browser,
         ssh: true,
         deny_git_push: false,
         host_ceiling: None,
     };
-    cmd::policy::enforce(policy, &mut request, dirs)?;
-    if let Some(loaded) = policy {
-        eprintln!("policy: {}", cmd::policy::describe(loaded));
-    }
-    if args.mode == LaunchMode::Detached {
-        cmd::daemon::spawn(&request, dirs)?;
-        Ok(0)
-    } else {
-        cmd::exec::run(&request, None, log_destination, dirs)
-    }
+    Ok(Plan {
+        request,
+        log_destination,
+        warnings,
+    })
 }
 
 pub(crate) struct RunArgs {
@@ -434,9 +530,6 @@ pub(crate) fn run(
     let mut named_hosts = hosts_named_in(&auto.config);
     allow_git_remote_hosts(&mut auto, policy);
 
-    let run_as = auto.run_as.map(Into::into);
-    let stage_files = auto.stage_files;
-
     // The agent profile is a set of defaults; a project redan.toml layers on
     // top (overriding on conflict), then CLI flags override both in `launch`.
     // Precedence: agent defaults < redan.toml < CLI. With no redan.toml the
@@ -466,13 +559,15 @@ pub(crate) fn run(
         Some(format!("{base} {extra}").trim().to_string())
     };
 
-    launch(
-        &config,
-        policy,
-        Some(auto.agent.to_string()),
-        run_as,
-        &stage_files,
+    let base = Base {
+        config,
+        agent: Some(auto.agent.to_string()),
+        run_as: auto.run_as.map(Into::into),
+        stage_files: auto.stage_files,
         named_hosts,
+    };
+    launch(
+        base,
         ExecArgs {
             image_name: None, // the agent's Config carries the image
             rootfs: None,
@@ -488,9 +583,10 @@ pub(crate) fn run(
             discover: args.discover,
             mode: LaunchMode::from_detach_flag(args.detach),
             name: args.name,
-            run_as: None, // the agent's run_as flows via detected_run_as
+            run_as: None, // the agent's run_as comes from the base
             browser: args.browser,
         },
+        policy,
         dirs,
     )
 }
@@ -531,7 +627,227 @@ fn shell_quote(arg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_quote;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn facts() -> Facts {
+        Facts {
+            cli_secrets: Vec::new(),
+            claude_hosts: Vec::new(),
+            terminal: false,
+        }
+    }
+
+    /// Every image exists at `/images/<name>` and is a day old.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the shape plan takes for an image lookup, which can fail"
+    )]
+    fn images(name: &str) -> Result<ImageLookup, String> {
+        Ok(ImageLookup {
+            path: PathBuf::from("/images").join(name),
+            exists: true,
+            age_days: Some(1),
+        })
+    }
+
+    fn with_image(name: &str) -> Base {
+        Base::plain(config::Config {
+            image: Some(name.into()),
+            ..config::Config::default()
+        })
+    }
+
+    fn refusal(result: Result<Plan, Failure>) -> String {
+        match result {
+            Ok(_) => panic!("the plan went through"),
+            Err(failure) => failure.to_string(),
+        }
+    }
+
+    #[test]
+    fn your_flags_win_over_the_config() {
+        let base = Base::plain(config::Config {
+            image: Some("from-config".into()),
+            command: Some("config-command".into()),
+            timeout: Some(60),
+            audit_log: Some("/config.jsonl".into()),
+            ..config::Config::default()
+        });
+        let args = ExecArgs {
+            image_name: Some("from-flag".into()),
+            command: Some("flag-command".into()),
+            timeout: Some(120),
+            audit_log: Some("/flag.jsonl".into()),
+            ..ExecArgs::default()
+        };
+
+        let request = plan(base, args, facts(), images).unwrap().request;
+
+        assert_eq!(request.image_name.as_deref(), Some("from-flag"));
+        assert_eq!(request.rootfs, "/images/from-flag");
+        assert_eq!(request.command, "flag-command");
+        assert_eq!(request.timeout_secs, 120);
+        assert_eq!(request.audit_log_path.as_deref(), Some("/flag.jsonl"));
+    }
+
+    #[test]
+    fn the_config_fills_in_what_your_flags_leave_out() {
+        let base = Base::plain(config::Config {
+            image: Some("from-config".into()),
+            timeout: Some(60),
+            interactive: Some(true),
+            ..config::Config::default()
+        });
+
+        let planned = plan(base, ExecArgs::default(), facts(), images).unwrap();
+
+        assert_eq!(planned.request.image_name.as_deref(), Some("from-config"));
+        assert_eq!(planned.request.timeout_secs, 60);
+        assert!(planned.request.interactive);
+        assert_eq!(planned.request.command, "/bin/sh");
+        assert!(planned.log_destination == cmd::exec::LogDestination::SessionFile);
+    }
+
+    #[test]
+    fn a_session_without_a_timeout_runs_an_hour() {
+        let request = plan(with_image("i"), ExecArgs::default(), facts(), images)
+            .unwrap()
+            .request;
+
+        assert_eq!(request.timeout_secs, 3600);
+        assert!(request.command.starts_with("echo 'no command specified"));
+    }
+
+    #[test]
+    fn hosts_from_your_flags_the_config_and_claude_add_up() {
+        let base = Base::plain(config::Config {
+            image: Some("i".into()),
+            network: config::NetworkConfig {
+                allow: vec!["config.example".into()],
+                ..config::NetworkConfig::default()
+            },
+            ..config::Config::default()
+        });
+        let args = ExecArgs {
+            allow_hosts: vec!["flag.example".into()],
+            ..ExecArgs::default()
+        };
+        let facts = Facts {
+            claude_hosts: vec!["claude.example".into()],
+            cli_secrets: vec!["TOKEN=t:secret.example".into()],
+            terminal: false,
+        };
+
+        let request = plan(base, args, facts, images).unwrap().request;
+
+        assert_eq!(
+            request.allow_host_specs,
+            ["flag.example", "config.example", "claude.example"]
+        );
+        // Only what you typed counts as named by you, not the project's
+        // config or Claude Code's settings.
+        assert_eq!(request.named_hosts, ["flag.example", "secret.example"]);
+        assert_eq!(request.secret_specs, ["TOKEN=t:secret.example"]);
+    }
+
+    #[test]
+    fn an_allowlist_entry_that_is_not_a_host_is_refused() {
+        let args = ExecArgs {
+            allow_hosts: vec!["10.0.0.5".into()],
+            ..ExecArgs::default()
+        };
+
+        let error = refusal(plan(with_image("i"), args, facts(), images));
+
+        assert!(
+            error.contains("is an IP address, which never matches"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn files_rules_that_unprotect_or_do_not_parse_are_refused() {
+        for (hide, error) in [
+            ("!.git/hooks", "[files] patterns can't start with `!`"),
+            ("a[", "error: [files] has an"),
+        ] {
+            let base = Base::plain(config::Config {
+                image: Some("i".into()),
+                files: config::FilesConfig {
+                    hide: vec![hide.into()],
+                    ..config::FilesConfig::default()
+                },
+                ..config::Config::default()
+            });
+
+            let refused = refusal(plan(base, ExecArgs::default(), facts(), images));
+
+            assert!(refused.contains(error), "{hide}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_missing_image_is_refused_and_a_stale_one_warned_about() {
+        let missing = |name: &str| {
+            Ok(ImageLookup {
+                path: PathBuf::from("/images").join(name),
+                exists: false,
+                age_days: None,
+            })
+        };
+        let stale = |name: &str| {
+            Ok(ImageLookup {
+                path: PathBuf::from("/images").join(name),
+                exists: true,
+                age_days: Some(31),
+            })
+        };
+
+        let error = refusal(plan(
+            with_image("old"),
+            ExecArgs::default(),
+            facts(),
+            missing,
+        ));
+        let planned = plan(with_image("old"), ExecArgs::default(), facts(), stale).unwrap();
+
+        assert_eq!(
+            error,
+            "image 'old' not found. Run: redan image create old ..."
+        );
+        assert_eq!(
+            planned.warnings,
+            ["image 'old' is 31 days old. Run: redan image update old"]
+        );
+    }
+
+    #[test]
+    fn a_launch_needs_an_image_or_a_rootfs() {
+        let rootfs = ExecArgs {
+            rootfs: Some("/srv/rootfs".into()),
+            ..ExecArgs::default()
+        };
+
+        let error = refusal(plan(
+            Base::plain(config::Config::default()),
+            ExecArgs::default(),
+            facts(),
+            images,
+        ));
+        let request = plan(
+            Base::plain(config::Config::default()),
+            rootfs,
+            facts(),
+            images,
+        )
+        .unwrap()
+        .request;
+
+        assert!(error.starts_with("no image specified."), "{error}");
+        assert_eq!(request.rootfs, "/srv/rootfs");
+    }
     #[test]
     fn shell_quote_wraps_plain_arg() {
         assert_eq!(shell_quote("fix the bug"), "'fix the bug'");
