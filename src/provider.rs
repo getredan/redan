@@ -1,15 +1,10 @@
-//! Secret providers: pluggable backends for resolving secret values.
+//! Where secret values come from.
 //!
-//! The proxy needs real secret values to inject into requests. Where those
-//! values come from is the provider's concern. The open-source CLI ships
-//! with `Literal` (inline value), `env://` (a host env var),
-//! `credential://` (a file `redan login` wrote) and `Vault` (`HashiCorp`
-//! Vault KV v2).
-//!
-//! ## Adding a provider
-//!
-//! Implement [`SecretProvider`] and register it in `resolve_secret_value`
-//! in main.rs. The trait is deliberately simple: one method, no async.
+//! A secret's value in `[secrets]` or `--secret` is a [`SecretRef`]: the
+//! value itself, `env://VAR` (a host environment variable),
+//! `credential://NAME` (a file `redan login` wrote) or `vault://path#field`
+//! (Vault KV v2). [`resolve_secret_value`] turns one into the real
+//! value the proxy injects.
 
 use std::collections::HashMap;
 use std::io;
@@ -19,50 +14,71 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// Resolves a secret reference to its real value.
-///
-/// Providers are stateless per call. Connection pooling or caching is
-/// the provider's responsibility if needed.
-pub trait SecretProvider {
-    /// Fetch the secret value for the given reference.
-    ///
-    /// The reference format is provider-specific:
-    /// - Literal: the value itself
-    /// - Vault: `path#field` (e.g., `secret/redan/test#github_token`)
-    ///
-    /// # Errors
-    ///
-    /// Provider-specific. See the implementations: [`Literal`] never fails,
-    /// [`Env`] and [`Vault`] return an `io::Error` whose kind says what
-    /// went wrong.
-    fn resolve(&self, reference: &str) -> Result<String, io::Error>;
+/// Where a secret's value comes from, parsed from how `[secrets]` or
+/// `--secret` writes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SecretRef<'a> {
+    /// The value itself.
+    Literal(&'a str),
+    /// `env://VAR`: a host environment variable, read when the session
+    /// starts.
+    Env(&'a str),
+    /// `credential://NAME`: what `redan login` stored, see
+    /// [`read_credential`].
+    Credential(&'a str),
+    /// `vault://path#field`: a field of a Vault KV v2 secret.
+    Vault(&'a str),
 }
 
-/// Returns the value as-is. Used for `--secret ENV=value:hosts`.
-pub struct Literal;
+impl<'a> SecretRef<'a> {
+    /// `value` as a reference. Anything without one of the schemes is a
+    /// literal value.
+    #[must_use]
+    pub fn parse(value: &'a str) -> Self {
+        value
+            .strip_prefix("env://")
+            .map(Self::Env)
+            .or_else(|| value.strip_prefix("credential://").map(Self::Credential))
+            .or_else(|| value.strip_prefix("vault://").map(Self::Vault))
+            .unwrap_or(Self::Literal(value))
+    }
 
-impl SecretProvider for Literal {
-    fn resolve(&self, reference: &str) -> Result<String, io::Error> {
-        Ok(reference.to_string())
+    /// The name of the source, for messages: `literal`, `env`, `credential`
+    /// or `vault`.
+    #[must_use]
+    pub const fn kind(self) -> &'static str {
+        match self {
+            Self::Literal(_) => "literal",
+            Self::Env(_) => "env",
+            Self::Credential(_) => "credential",
+            Self::Vault(_) => "vault",
+        }
     }
 }
 
-/// Reads a secret from a host environment variable.
-///
-/// The reference is the variable name. The variable is read at resolve
-/// time from the host environment, not from inside the VM.
-///
-/// Fails if the variable is not set or is empty.
-pub struct Env;
-
-impl SecretProvider for Env {
-    fn resolve(&self, reference: &str) -> Result<String, io::Error> {
-        resolve_env_with(reference, |name| std::env::var(name).ok())
+impl std::fmt::Display for SecretRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Literal(value) => f.write_str(value),
+            Self::Env(var) => write!(f, "env://{var}"),
+            Self::Credential(name) => write!(f, "credential://{name}"),
+            Self::Vault(reference) => write!(f, "vault://{reference}"),
+        }
     }
 }
 
-/// Applies the `Env` provider rules on top of `lookup`, which returns the
-/// variable's value, or `None` when it is unset or not valid Unicode.
+/// A literal holds the secret itself, so it isn't printed.
+impl std::fmt::Debug for SecretRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Literal(_) => f.write_str("Literal([REDACTED])"),
+            other => write!(f, "{}({other})", other.kind()),
+        }
+    }
+}
+
+/// The value of the variable `reference`, read with `lookup`, which returns
+/// `None` when it is unset or not valid Unicode.
 fn resolve_env_with(
     reference: &str,
     lookup: impl FnOnce(&str) -> Option<String>,
@@ -272,8 +288,14 @@ struct VaultKv2Wrapper {
     data: HashMap<String, String>,
 }
 
-impl SecretProvider for Vault {
-    fn resolve(&self, reference: &str) -> Result<String, io::Error> {
+impl Vault {
+    /// The field `reference` (`path#field`) points at.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidInput` when `reference` has no `#field`, and an error
+    /// when the request fails or the secret has no such field.
+    pub fn resolve(&self, reference: &str) -> Result<String, io::Error> {
         let (path, field) = reference.split_once('#').ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -313,21 +335,17 @@ impl SecretProvider for Vault {
     }
 }
 
-/// Parse a secret value reference and resolve it via the appropriate provider.
-///
-/// Scheme detection:
-/// - `vault://path#field` -> Vault KV v2
-/// - `env://VAR_NAME`    -> host environment variable
-/// - `credential://NAME` -> what `redan login` stored, see [`read_credential`]
-/// - anything else       -> literal value (backward compatible)
+/// The real value behind `reference`, a [`SecretRef`] as `[secrets]` or
+/// `--secret` writes it.
 ///
 /// # Errors
 ///
 /// Returns an `io::Error` for a `vault://` reference when no Vault token is
-/// available or the lookup fails (see [`Vault::from_env`] and the [`Vault`]
-/// provider), and for an `env://` reference when the name is empty
+/// available or the lookup fails (see [`Vault::from_env`] and
+/// [`Vault::resolve`]), for an `env://` reference when the name is empty
 /// (`InvalidInput`), the variable is unset (`NotFound`), or it is set but
-/// empty (`InvalidData`). Literal values never fail.
+/// empty (`InvalidData`), and for a `credential://` reference when
+/// [`read_credential`] refuses the file. Literal values never fail.
 pub fn resolve_secret_value(reference: &str) -> Result<String, io::Error> {
     // SAFETY: getuid(2) takes no arguments and always succeeds.
     let uid = unsafe { libc::getuid() };
@@ -341,17 +359,15 @@ fn resolve_secret_value_with(
     env_lookup: impl FnOnce(&str) -> Option<String>,
     uid: u32,
 ) -> Result<String, io::Error> {
-    if let Some(vault_ref) = reference.strip_prefix("vault://") {
-        let vault = Vault::from_env()?;
-        vault.resolve(vault_ref)
-    } else if let Some(var_name) = reference.strip_prefix("env://") {
-        resolve_env_with(var_name, env_lookup)
-    } else if let Some(name) = reference.strip_prefix("credential://") {
-        let home = env_lookup("HOME")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        read_credential(Path::new(&home), name, uid)
-    } else {
-        Literal.resolve(reference)
+    match SecretRef::parse(reference) {
+        SecretRef::Literal(value) => Ok(value.to_string()),
+        SecretRef::Env(var) => resolve_env_with(var, env_lookup),
+        SecretRef::Credential(name) => {
+            let home = env_lookup("HOME")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+            read_credential(Path::new(&home), name, uid)
+        }
+        SecretRef::Vault(reference) => Vault::from_env()?.resolve(reference),
     }
 }
 
@@ -476,21 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn literal_returns_value() {
-        let provider = Literal;
-        assert_eq!(provider.resolve("my-secret").unwrap(), "my-secret");
-    }
-
-    #[test]
-    fn literal_preserves_special_chars() {
-        let provider = Literal;
-        assert_eq!(
-            provider.resolve("ghp_abc123!@#$%").unwrap(),
-            "ghp_abc123!@#$%"
-        );
-    }
-
-    #[test]
     fn vault_reference_requires_hash() {
         let vault = Vault::new("http://127.0.0.1:8200", "test-token");
         let err = vault.resolve("no-field-separator").unwrap_err();
@@ -577,14 +578,6 @@ mod tests {
         assert!(err.to_string().contains("empty"));
     }
 
-    // Reads the real environment, which this test only reads. The name is
-    // never set by anything in the test suite.
-    #[test]
-    fn env_provider_errors_on_unset_variable() {
-        let err = Env.resolve("_REDAN_TEST_NEVER_SET_6F1C2D").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    }
-
     #[test]
     fn resolve_env_scheme() {
         let vars = [("_REDAN_TEST_SCHEME", "from-env")];
@@ -604,6 +597,37 @@ mod tests {
     #[test]
     fn resolve_literal_no_scheme() {
         assert_eq!(resolve_secret_value("plain-value").unwrap(), "plain-value");
+        assert_eq!(
+            resolve_secret_value("ghp_abc123!@#$%").unwrap(),
+            "ghp_abc123!@#$%"
+        );
+    }
+
+    #[test]
+    fn a_secret_ref_reads_back_as_it_was_written() {
+        for (value, kind) in [
+            ("sk-ant-123", "literal"),
+            ("env://ANTHROPIC_API_KEY", "env"),
+            ("credential://CLAUDE_CODE_OAUTH_TOKEN", "credential"),
+            ("vault://ci/github#token", "vault"),
+            ("vault:/not-a-scheme", "literal"),
+        ] {
+            let reference = SecretRef::parse(value);
+            assert_eq!(reference.kind(), kind, "{value}");
+            assert_eq!(reference.to_string(), value);
+        }
+    }
+
+    #[test]
+    fn a_literal_secret_ref_is_not_debug_printed() {
+        assert_eq!(
+            format!("{:?}", SecretRef::parse("sk-ant-123")),
+            "Literal([REDACTED])"
+        );
+        assert_eq!(
+            format!("{:?}", SecretRef::parse("env://KEY")),
+            "env(env://KEY)"
+        );
     }
 
     // Live Vault integration tests are in tests/vault.rs.

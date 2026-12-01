@@ -2,6 +2,7 @@
 //! session before anything runs.
 
 use redan::policy::Loaded;
+use redan::provider::SecretRef;
 
 use crate::cmd::exec::LaunchRequest;
 
@@ -212,7 +213,8 @@ fn check_profile(
             AuthMethod::StagedFiles { .. } => None,
         })
         .flat_map(|(env_var, hosts)| {
-            ["env", "credential"].map(|scheme| format!("{env_var}={scheme}://{env_var}:{hosts}"))
+            [SecretRef::Env(env_var), SecretRef::Credential(env_var)]
+                .map(|value| format!("{env_var}={value}:{hosts}"))
         })
         .collect();
     if let Some(spec) = request

@@ -25,6 +25,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::provider::SecretRef;
 
 /// A capability in a config that reaches host authority and therefore needs
 /// trust. The list doubles as the summary shown when granting trust.
@@ -104,25 +105,24 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
         caps.push(Capability::Forward(spec.clone()));
     }
     for (name, secret) in secrets {
-        // Schemes per provider::resolve_secret_value. A literal value is the
-        // config author's own data and reads nothing from the host, so it is
-        // safe; env://, credential:// and vault:// read the operator's
-        // ambient credentials.
-        if let Some(var) = secret.value.strip_prefix("env://") {
-            caps.push(Capability::EnvSecret {
-                name: name.clone(),
+        // A literal value is the config author's own data and reads nothing
+        // from the host. Every other source reads your credentials, so a new
+        // one has to be classified here before it compiles.
+        let name = name.clone();
+        match SecretRef::parse(&secret.value) {
+            SecretRef::Literal(_) => {}
+            SecretRef::Env(var) => caps.push(Capability::EnvSecret {
+                name,
                 var: var.to_string(),
-            });
-        } else if let Some(credential) = secret.value.strip_prefix("credential://") {
-            caps.push(Capability::StoredSecret {
-                name: name.clone(),
+            }),
+            SecretRef::Credential(credential) => caps.push(Capability::StoredSecret {
+                name,
                 credential: credential.to_string(),
-            });
-        } else if let Some(reference) = secret.value.strip_prefix("vault://") {
-            caps.push(Capability::VaultSecret {
-                name: name.clone(),
+            }),
+            SecretRef::Vault(reference) => caps.push(Capability::VaultSecret {
+                name,
                 reference: reference.to_string(),
-            });
+            }),
         }
     }
     for (name, m) in mount {
