@@ -163,6 +163,7 @@ pub(crate) fn apply(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), 
         }
         allowed
     });
+    check_project(loaded, request)?;
     request.host_ceiling = Some(loaded.policy.network.clone());
     request.ssh = false;
     request.deny_git_push = true;
@@ -223,6 +224,54 @@ fn check_profile(
         return Err(format!(
             "secrets with {name}, since only its own credential may go in"
         ));
+    }
+    Ok(())
+}
+
+/// Mount the whole git checkout you started in, not only the directory, and
+/// refuse one the policy protects, one redan can't reason about, or a mount
+/// outside it.
+fn check_project(loaded: &Loaded, request: &mut LaunchRequest) -> Result<(), String> {
+    let refuse = |why: String| {
+        Err(format!(
+            "the admin policy ({}) doesn't allow this project: {why}",
+            loaded.path.display()
+        ))
+    };
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| format!("cannot resolve the current directory: {e}"))?;
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let project = match redan::project::find(&cwd, home.as_deref()) {
+        Ok(project) => project,
+        Err(why) => return refuse(why),
+    };
+    let protected = redan::policy::protected_remotes(&loaded.policy.protected)?;
+    if let Some(remote) = project
+        .remotes
+        .iter()
+        .find(|remote| protected.is_match(remote))
+    {
+        return refuse(format!("its remote {remote} is protected"));
+    }
+    for path in &loaded.policy.protected.paths {
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if project.toplevel.starts_with(&path) || path.starts_with(&project.toplevel) {
+            return refuse(format!("{} is protected", path.display()));
+        }
+    }
+    for spec in &mut request.mount_specs {
+        let (host, guest, read_only) = crate::cmd::exec::parse_mount(spec);
+        let source = std::fs::canonicalize(&host).unwrap_or_else(|_| host.clone().into());
+        if source == cwd {
+            let ro = if read_only { ":ro" } else { "" };
+            *spec = format!("{}:{guest}{ro}", project.toplevel.display());
+        } else if !source.starts_with(&project.toplevel) {
+            return refuse(format!(
+                "the mount {host} is outside {}",
+                project.toplevel.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -342,6 +391,17 @@ pub(crate) fn doctor() -> bool {
         .collect();
     println!("[ok]   policy forward ports: {}", list(&ports));
     println!("[ok]   policy hides: {}", list(&policy.files.hide));
+    println!(
+        "[ok]   policy protects remotes: {}",
+        list(&policy.protected.remotes)
+    );
+    let paths: Vec<String> = policy
+        .protected
+        .paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    println!("[ok]   policy protects paths: {}", list(&paths));
     println!(
         "[ok]   policy read-only: {} (on top of redan's built-in list)",
         list(&policy.files.read_only)

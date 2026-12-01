@@ -11,6 +11,14 @@ use super::Sandbox;
 /// A policy that lets the `test-support` build's `test` agent run.
 const AGENT_POLICY: &str = "version = 1\n[agents]\nallow = [\"test\"]\n";
 
+/// A sandbox under `policy` whose project is a git repository, which a
+/// policy needs to mount it.
+fn agent_sandbox(policy: &str) -> Sandbox {
+    let sandbox = Sandbox::new("test").with_policy(policy);
+    sandbox.git(&["init", "-q"]);
+    sandbox
+}
+
 /// Run `script` in a `redan run test` session, with `flags` before `--`.
 fn run_test_agent(sandbox: &Sandbox, flags: &[&str], script: &str) -> Output {
     let mut args = vec!["run", "test", "--timeout", "60"];
@@ -96,7 +104,7 @@ fn policy_that_others_can_write_stops_redan() {
 /// and the session says which policy applied.
 #[test]
 fn policy_closes_ssh_and_names_itself() {
-    let sandbox = Sandbox::new("test").with_policy(&format!(
+    let sandbox = agent_sandbox(&format!(
         "{AGENT_POLICY}[network]\nallow = [\"github.com\"]\n"
     ));
 
@@ -122,8 +130,7 @@ fn policy_closes_ssh_and_names_itself() {
 /// The policy's `[files]` rules apply on top of the project's.
 #[test]
 fn policy_hides_files_from_the_guest() {
-    let sandbox =
-        Sandbox::new("test").with_policy(&format!("{AGENT_POLICY}[files]\nhide = [\"*.key\"]\n"));
+    let sandbox = agent_sandbox(&format!("{AGENT_POLICY}[files]\nhide = [\"*.key\"]\n"));
     sandbox.write("project/deploy.key", "hidden-key-value");
 
     let out = run_test_agent(
@@ -172,7 +179,7 @@ fn policy_refuses_a_typed_host_outside_its_ceiling() {
 /// policy, and the guest can't reach it.
 #[test]
 fn policy_drops_a_configured_host_outside_its_ceiling() {
-    let sandbox = Sandbox::new("test").with_policy(&format!(
+    let sandbox = agent_sandbox(&format!(
         "{AGENT_POLICY}[network]\nallow = [\"*.npmjs.org\"]\n"
     ));
     sandbox.write(
@@ -251,7 +258,7 @@ fn policy_limits_agents_and_skips_git_remote_hosts() {
 /// agent's own.
 #[test]
 fn policy_runs_only_unchanged_agent_profiles() {
-    let sandbox = Sandbox::new("test").with_policy(&format!(
+    let sandbox = agent_sandbox(&format!(
         "{AGENT_POLICY}[network]\nallow = [\"api.fake.test\"]\n"
     ));
     let refused = |out: &Output, what: &str| {
@@ -284,7 +291,7 @@ fn policy_runs_only_unchanged_agent_profiles() {
 /// holds for fetching can't write.
 #[test]
 fn policy_refuses_git_pushes() {
-    let sandbox = Sandbox::new("test").with_policy(&format!(
+    let sandbox = agent_sandbox(&format!(
         "{AGENT_POLICY}[network]\nallow = [\"api.fake.test\"]\n"
     ));
     let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
@@ -356,6 +363,79 @@ fn doctor_shows_the_policy_and_fails_on_a_broken_one() {
         !out.status.success()
             && String::from_utf8_lossy(&out.stdout).contains("[err]  policy: ")
             && String::from_utf8_lossy(&out.stdout).contains("writable by group or others"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// Under a policy the session mounts the whole checkout you're in, and the
+/// guest starts in your directory inside it.
+#[test]
+fn policy_mounts_the_git_toplevel() {
+    let sandbox = agent_sandbox(AGENT_POLICY);
+    sandbox.write("project/top.txt", "top");
+    sandbox.write("project/sub/inner.txt", "inner");
+
+    let out = sandbox.redan_in(
+        "project/sub",
+        &[
+            "run",
+            "test",
+            "--timeout",
+            "60",
+            "--",
+            "-c",
+            "pwd; cat /workspace/top.txt",
+        ],
+        &[("REDAN_TEST_AGENT_TOKEN", "t".into())],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("/workspace/sub\ntop"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// A repository whose remote the policy protects isn't mounted, and neither
+/// is a directory holding several checkouts.
+#[test]
+fn policy_refuses_protected_and_nested_repositories() {
+    let sandbox = agent_sandbox(&format!(
+        "{AGENT_POLICY}[protected]\nremotes = [\"git.example.com/finance/*\"]\n"
+    ));
+    sandbox.git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://deploy@git.example.com/Finance/ledger.git",
+    ]);
+
+    let out = run_test_agent(&sandbox, &[], "true");
+
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr)
+                .contains("its remote git.example.com/finance/ledger is protected"),
+        "{}",
+        sandbox.explain(&out)
+    );
+
+    sandbox.git(&["remote", "remove", "upstream"]);
+    std::fs::create_dir_all(sandbox.path("project/vendor/other")).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(sandbox.path("project/vendor/other"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let out = run_test_agent(&sandbox, &[], "true");
+
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("holds another checkout at"),
         "{}",
         sandbox.explain(&out)
     );
