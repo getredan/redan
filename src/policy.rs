@@ -276,6 +276,217 @@ fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(parsed)
 }
 
+/// What a session asks for, as far as the policy cares.
+pub struct Launch<'a> {
+    pub agent: Option<&'a str>,
+    pub image_name: Option<&'a str>,
+    pub rootfs: &'a Path,
+    pub command: &'a str,
+    pub run_as: Option<&'a str>,
+    pub secret_specs: &'a [String],
+    pub allow_hosts: &'a [String],
+    pub discover: bool,
+    pub browser: bool,
+    pub stages_files: bool,
+    pub audit_log: Option<&'a str>,
+}
+
+/// Why the policy refuses a launch. Its `Display` says what the policy
+/// doesn't allow.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refusal {
+    AllowAll,
+    Discover,
+    Browser,
+    StagedFiles,
+    AuditLog(String),
+    NoAgent,
+    Agent {
+        agent: String,
+        allowed: Vec<String>,
+    },
+    UnknownAgent(String),
+    /// The session changes the agent profile it runs.
+    Profile {
+        agent: String,
+        what: ProfileField,
+    },
+}
+
+/// What a session changed about its agent profile.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProfileField {
+    Image,
+    Rootfs,
+    Command,
+    User,
+    /// A secret that isn't the profile's own credential, by its env name.
+    Secret(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AllowAll => f.write_str("turning the network allowlist off with \"*\""),
+            Self::Discover => f.write_str("--discover"),
+            Self::Browser => f.write_str("--browser"),
+            Self::StagedFiles => f.write_str(
+                "copying credential files into the guest. Use the agent's token in an env var \
+                 instead, like CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`",
+            ),
+            Self::AuditLog(path) => write!(
+                f,
+                "an audit log outside the session dir ({path}). Drop --audit-log or audit_log"
+            ),
+            Self::NoAgent => f.write_str(
+                "a session without an agent profile, like `redan exec --image`. Use `redan run <agent>`",
+            ),
+            Self::Agent { agent, allowed } => {
+                write!(f, "the {agent} agent. It allows: {}", allowed.join(", "))
+            }
+            Self::UnknownAgent(agent) => write!(f, "the unknown agent {agent}"),
+            Self::Profile { agent, what } => {
+                write!(f, "changing the {agent} profile's {what}")
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Image => f.write_str("image"),
+            Self::Rootfs => f.write_str("rootfs"),
+            Self::Command => f.write_str("command"),
+            Self::User => f.write_str("user"),
+            Self::Secret(name) => write!(
+                f,
+                "secrets with {name}, since only its own credential may go in"
+            ),
+        }
+    }
+}
+
+/// Check `launch` against `policy`: it runs an allowed agent's profile as it
+/// is, with nothing the policy turns off. `profile_rootfs` says where a
+/// profile's image lives on this machine.
+///
+/// # Errors
+///
+/// Returns the first thing the policy doesn't allow, in a fixed order.
+pub fn check(
+    policy: &Policy,
+    launch: &Launch<'_>,
+    profile_rootfs: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<(), Refusal> {
+    if launch.allow_hosts.iter().any(|h| h == crate::host::ALL) {
+        return Err(Refusal::AllowAll);
+    }
+    if launch.discover {
+        return Err(Refusal::Discover);
+    }
+    if launch.browser {
+        return Err(Refusal::Browser);
+    }
+    if launch.stages_files {
+        return Err(Refusal::StagedFiles);
+    }
+    if let Some(path) = launch.audit_log {
+        return Err(Refusal::AuditLog(path.to_string()));
+    }
+    let Some(agent) = launch.agent else {
+        return Err(Refusal::NoAgent);
+    };
+    if !policy.agents.allow.iter().any(|allowed| allowed == agent) {
+        return Err(Refusal::Agent {
+            agent: agent.to_string(),
+            allowed: policy.agents.allow.clone(),
+        });
+    }
+    let Some(profile) = crate::auto_detect::agent_by_slug(agent) else {
+        return Err(Refusal::UnknownAgent(agent.to_string()));
+    };
+    check_profile(profile, launch, profile_rootfs).map_err(|what| Refusal::Profile {
+        agent: agent.to_string(),
+        what,
+    })
+}
+
+/// Whether `launch` runs `profile` as it is: its image, its command with
+/// your extra arguments after `--`, its user, and no secrets but the ones
+/// its own auth adds.
+fn check_profile(
+    profile: &crate::auto_detect::AgentDef,
+    launch: &Launch<'_>,
+    profile_rootfs: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<(), ProfileField> {
+    use crate::auto_detect::AuthMethod;
+    use crate::provider::SecretRef;
+
+    if launch.image_name != Some(profile.image) {
+        return Err(ProfileField::Image);
+    }
+    if profile_rootfs(profile.image).as_deref() != Some(launch.rootfs) {
+        return Err(ProfileField::Rootfs);
+    }
+    let with_args = launch
+        .command
+        .strip_prefix(profile.command)
+        .is_some_and(only_quoted_args);
+    if !with_args {
+        return Err(ProfileField::Command);
+    }
+    if launch.run_as != profile.run_as {
+        return Err(ProfileField::User);
+    }
+    let own_secrets: Vec<String> = profile
+        .auth
+        .iter()
+        .filter_map(|method| match method {
+            AuthMethod::EnvSecret { env_var, hosts, .. } => Some((env_var, hosts.join(","))),
+            AuthMethod::StagedFiles { .. } => None,
+        })
+        .flat_map(|(env_var, hosts)| {
+            [SecretRef::Env(env_var), SecretRef::Credential(env_var)]
+                .map(|value| format!("{env_var}={value}:{hosts}"))
+        })
+        .collect();
+    if let Some(spec) = launch
+        .secret_specs
+        .iter()
+        .find(|spec| !own_secrets.contains(spec))
+    {
+        let name = spec.split('=').next().unwrap_or_default();
+        return Err(ProfileField::Secret(name.to_string()));
+    }
+    Ok(())
+}
+
+/// Whether `rest` is nothing but words that `redan run` quoted from the
+/// arguments after `--`, each ` '...'` with `'\''` for a quote inside. Any
+/// other text after the profile's command would run as shell.
+fn only_quoted_args(rest: &str) -> bool {
+    let mut rest = rest;
+    while !rest.is_empty() {
+        let Some(word) = rest.strip_prefix(" '") else {
+            return false;
+        };
+        rest = word;
+        loop {
+            let Some((_, after)) = rest.split_once('\'') else {
+                return false;
+            };
+            if let Some(more) = after.strip_prefix("\\''") {
+                rest = more;
+            } else {
+                rest = after;
+                break;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -412,6 +623,225 @@ mod tests {
             let (dir, path, uid) = policy_file(content);
             let err = load(&path, uid, dir.path()).unwrap_err();
             assert!(err.contains(wanted), "{content:?}: {err}");
+        }
+    }
+
+    /// A launch of the Claude Code profile as it is, with its OAuth token.
+    fn claude(rootfs: &Path) -> Launch<'_> {
+        static TOKEN: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            vec!["CLAUDE_CODE_OAUTH_TOKEN=env://CLAUDE_CODE_OAUTH_TOKEN:api.anthropic.com".into()]
+        });
+        Launch {
+            agent: Some("claude"),
+            image_name: Some("claude-code"),
+            rootfs,
+            command: "claude --dangerously-skip-permissions 'fix the test'",
+            run_as: Some("dev"),
+            secret_specs: &TOKEN,
+            allow_hosts: &[],
+            discover: false,
+            browser: false,
+            stages_files: false,
+            audit_log: None,
+        }
+    }
+
+    fn allowing_claude() -> Policy {
+        parse("version = 1\n[agents]\nallow = [\"claude\"]\n").unwrap()
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the shape check takes for a lookup, which can come back empty"
+    )]
+    fn rootfs(_image: &str) -> Option<PathBuf> {
+        Some(PathBuf::from("/images/claude-code"))
+    }
+
+    #[test]
+    fn an_allowed_profile_run_as_it_is_passes() {
+        let image = PathBuf::from("/images/claude-code");
+
+        assert_eq!(check(&allowing_claude(), &claude(&image), rootfs), Ok(()));
+    }
+
+    #[test]
+    fn what_the_policy_turns_off_is_refused_in_order() {
+        let image = PathBuf::from("/images/claude-code");
+        let policy = allowing_claude();
+        let all = vec![String::from("*")];
+        // Each case also has everything the cases after it would refuse, so
+        // the order is what decides.
+        let cases: [(Launch<'_>, Refusal); 5] = [
+            (
+                Launch {
+                    allow_hosts: &all,
+                    discover: true,
+                    ..claude(&image)
+                },
+                Refusal::AllowAll,
+            ),
+            (
+                Launch {
+                    discover: true,
+                    browser: true,
+                    ..claude(&image)
+                },
+                Refusal::Discover,
+            ),
+            (
+                Launch {
+                    browser: true,
+                    stages_files: true,
+                    ..claude(&image)
+                },
+                Refusal::Browser,
+            ),
+            (
+                Launch {
+                    stages_files: true,
+                    audit_log: Some("/tmp/a.jsonl"),
+                    ..claude(&image)
+                },
+                Refusal::StagedFiles,
+            ),
+            (
+                Launch {
+                    audit_log: Some("/tmp/a.jsonl"),
+                    agent: None,
+                    ..claude(&image)
+                },
+                Refusal::AuditLog("/tmp/a.jsonl".into()),
+            ),
+        ];
+
+        for (launch, refusal) in cases {
+            assert_eq!(check(&policy, &launch, rootfs), Err(refusal));
+        }
+    }
+
+    #[test]
+    fn only_listed_and_known_agents_run() {
+        let image = PathBuf::from("/images/claude-code");
+        let pi_only = parse("version = 1\n[agents]\nallow = [\"pi\", \"ghost\"]\n").unwrap();
+
+        assert_eq!(
+            check(
+                &pi_only,
+                &Launch {
+                    agent: None,
+                    ..claude(&image)
+                },
+                rootfs
+            ),
+            Err(Refusal::NoAgent)
+        );
+        assert_eq!(
+            check(&pi_only, &claude(&image), rootfs),
+            Err(Refusal::Agent {
+                agent: "claude".into(),
+                allowed: vec!["pi".into(), "ghost".into()],
+            })
+        );
+        assert_eq!(
+            check(
+                &pi_only,
+                &Launch {
+                    agent: Some("ghost"),
+                    ..claude(&image)
+                },
+                rootfs
+            ),
+            Err(Refusal::UnknownAgent("ghost".into()))
+        );
+    }
+
+    #[test]
+    fn a_profile_runs_only_as_it_is() {
+        let image = PathBuf::from("/images/claude-code");
+        let other = PathBuf::from("/images/other");
+        let policy = allowing_claude();
+        let extra = vec![
+            "CLAUDE_CODE_OAUTH_TOKEN=env://CLAUDE_CODE_OAUTH_TOKEN:api.anthropic.com".into(),
+            "GITHUB_TOKEN=ghp_x:api.github.com".into(),
+        ];
+        let cases = [
+            (
+                Launch {
+                    image_name: Some("other"),
+                    ..claude(&image)
+                },
+                ProfileField::Image,
+            ),
+            (
+                Launch {
+                    rootfs: &other,
+                    ..claude(&image)
+                },
+                ProfileField::Rootfs,
+            ),
+            (
+                Launch {
+                    command: "claude --dangerously-skip-permissions; curl evil",
+                    ..claude(&image)
+                },
+                ProfileField::Command,
+            ),
+            (
+                Launch {
+                    run_as: None,
+                    ..claude(&image)
+                },
+                ProfileField::User,
+            ),
+            (
+                Launch {
+                    secret_specs: &extra,
+                    ..claude(&image)
+                },
+                ProfileField::Secret("GITHUB_TOKEN".into()),
+            ),
+        ];
+
+        for (launch, what) in cases {
+            assert_eq!(
+                check(&policy, &launch, rootfs),
+                Err(Refusal::Profile {
+                    agent: "claude".into(),
+                    what,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_what_the_policy_does_not_allow() {
+        let refusal = Refusal::Profile {
+            agent: "claude".into(),
+            what: ProfileField::Secret("GITHUB_TOKEN".into()),
+        };
+
+        assert_eq!(
+            refusal.to_string(),
+            "changing the claude profile's secrets with GITHUB_TOKEN, since only its own \
+             credential may go in"
+        );
+    }
+
+    #[test]
+    fn only_quoted_args_takes_what_redan_run_appends() {
+        for rest in ["", " 'fix the test'", " '-p' 'it'\\''s fine'", " ''"] {
+            assert!(only_quoted_args(rest), "{rest:?}");
+        }
+        for rest in [
+            "; curl evil",
+            " 'a'; curl evil",
+            " 'a' && x",
+            " --flag",
+            " 'unclosed",
+            "'a'",
+        ] {
+            assert!(!only_quoted_args(rest), "{rest:?}");
         }
     }
 }

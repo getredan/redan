@@ -3,7 +3,6 @@
 
 use redan::dirs::Dirs;
 use redan::policy::Loaded;
-use redan::provider::SecretRef;
 
 use crate::cmd::Failure;
 use crate::cmd::exec::LaunchRequest;
@@ -110,54 +109,25 @@ pub(crate) fn apply(
     request: &mut LaunchRequest,
     dirs: &Dirs,
 ) -> Result<(), String> {
-    let refuse = |what: &str| {
-        Err(format!(
-            "the admin policy ({}) doesn't allow {what}\n       run `redan doctor` to see what it allows",
-            loaded.path.display()
-        ))
+    let launch = redan::policy::Launch {
+        agent: request.agent.as_deref(),
+        image_name: request.image_name.as_deref(),
+        rootfs: std::path::Path::new(&request.rootfs),
+        command: &request.command,
+        run_as: request.run_as.as_deref(),
+        secret_specs: &request.secret_specs,
+        allow_hosts: &request.allow_host_specs,
+        discover: request.discover,
+        browser: request.browser,
+        stages_files: !request.stage_files.is_empty(),
+        audit_log: request.audit_log_path.as_deref(),
     };
-    if request
-        .allow_host_specs
-        .iter()
-        .any(|h| h == redan::host::ALL)
-    {
-        return refuse("turning the network allowlist off with \"*\"");
-    }
-    if request.discover {
-        return refuse("--discover");
-    }
-    if request.browser {
-        return refuse("--browser");
-    }
-    if !request.stage_files.is_empty() {
-        return refuse(
-            "copying credential files into the guest. Use the agent's token in an env var \
-             instead, like CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`",
-        );
-    }
-    if let Some(path) = &request.audit_log_path {
-        return refuse(&format!(
-            "an audit log outside the session dir ({path}). Drop --audit-log or audit_log"
-        ));
-    }
-    let Some(agent) = &request.agent else {
-        return refuse(
-            "a session without an agent profile, like `redan exec --image`. Use `redan run <agent>`",
-        );
-    };
-    if !loaded.policy.agents.allow.contains(agent) {
-        return refuse(&format!(
-            "the {agent} agent. It allows: {}",
-            loaded.policy.agents.allow.join(", ")
-        ));
-    }
-    let Some(profile) = redan::auto_detect::agent_by_slug(agent) else {
-        return refuse(&format!("the unknown agent {agent}"));
-    };
-    check_profile(profile, request, dirs).map_err(|what| {
+    redan::policy::check(&loaded.policy, &launch, |image| {
+        redan::image::image_path(image, dirs).ok()
+    })
+    .map_err(|refusal| {
         format!(
-            "the admin policy ({}) doesn't allow changing the {agent} profile's {what}\n       \
-             run `redan doctor` to see what it allows",
+            "the admin policy ({}) doesn't allow {refusal}\n       run `redan doctor` to see what it allows",
             loaded.path.display()
         )
     })?;
@@ -183,58 +153,6 @@ pub(crate) fn apply(
     };
     add(&mut request.hide, &loaded.policy.files.hide);
     add(&mut request.read_only, &loaded.policy.files.read_only);
-    Ok(())
-}
-
-/// Check that `request` runs `profile` as it is: its image, its command with
-/// your extra arguments after `--`, its user, and no secrets but the ones
-/// its own auth adds. Returns what differs.
-fn check_profile(
-    profile: &redan::auto_detect::AgentDef,
-    request: &LaunchRequest,
-    dirs: &Dirs,
-) -> Result<(), String> {
-    use redan::auto_detect::AuthMethod;
-
-    if request.image_name.as_deref() != Some(profile.image) {
-        return Err("image".into());
-    }
-    let image = redan::image::image_path(profile.image, dirs).map_err(|e| e.to_string())?;
-    if std::path::Path::new(&request.rootfs) != image {
-        return Err("rootfs".into());
-    }
-    let with_args = request
-        .command
-        .strip_prefix(profile.command)
-        .is_some_and(only_quoted_args);
-    if !with_args {
-        return Err("command".into());
-    }
-    if request.run_as.as_deref() != profile.run_as {
-        return Err("user".into());
-    }
-    let own_secrets: Vec<String> = profile
-        .auth
-        .iter()
-        .filter_map(|method| match method {
-            AuthMethod::EnvSecret { env_var, hosts, .. } => Some((env_var, hosts.join(","))),
-            AuthMethod::StagedFiles { .. } => None,
-        })
-        .flat_map(|(env_var, hosts)| {
-            [SecretRef::Env(env_var), SecretRef::Credential(env_var)]
-                .map(|value| format!("{env_var}={value}:{hosts}"))
-        })
-        .collect();
-    if let Some(spec) = request
-        .secret_specs
-        .iter()
-        .find(|spec| !own_secrets.contains(spec))
-    {
-        let name = spec.split('=').next().unwrap_or_default();
-        return Err(format!(
-            "secrets with {name}, since only its own credential may go in"
-        ));
-    }
     Ok(())
 }
 
@@ -285,31 +203,6 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
         }
     }
     Ok(())
-}
-
-/// Whether `rest` is nothing but words that `redan run` quoted from the
-/// arguments after `--`, each ` '...'` with `'\''` for a quote inside. Any
-/// other text after the profile's command would run as shell.
-fn only_quoted_args(rest: &str) -> bool {
-    let mut rest = rest;
-    while !rest.is_empty() {
-        let Some(word) = rest.strip_prefix(" '") else {
-            return false;
-        };
-        rest = word;
-        loop {
-            let Some((_, after)) = rest.split_once('\'') else {
-                return false;
-            };
-            if let Some(more) = after.strip_prefix("\\''") {
-                rest = more;
-            } else {
-                rest = after;
-                break;
-            }
-        }
-    }
-    true
 }
 
 /// Apply the policy, if there is one, to `request`, or say why it refuses.
@@ -426,26 +319,4 @@ pub(crate) fn doctor(dirs: &Dirs) -> bool {
 /// The policy's location shown to you, for refusals and the session start.
 pub(crate) fn describe(loaded: &Loaded) -> String {
     format!("{} ({})", loaded.path.display(), loaded.hash)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_quoted_args_takes_what_redan_run_appends() {
-        for rest in ["", " 'fix the test'", " '-p' 'it'\\''s fine'", " ''"] {
-            assert!(only_quoted_args(rest), "{rest:?}");
-        }
-        for rest in [
-            "; curl evil",
-            " 'a'; curl evil",
-            " 'a' && x",
-            " --flag",
-            " 'unclosed",
-            "'a'",
-        ] {
-            assert!(!only_quoted_args(rest), "{rest:?}");
-        }
-    }
 }
