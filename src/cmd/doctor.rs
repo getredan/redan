@@ -1,6 +1,8 @@
 use std::path::Path;
 
 use super::exec::parse_secret;
+
+use redan::dirs::Dirs;
 use redan::image;
 use redan::image_meta::ImageMeta;
 
@@ -8,7 +10,7 @@ use redan::image_meta::ImageMeta;
     clippy::too_many_lines,
     reason = "one linear sequence of independent environment checks, splitting it would only scatter them"
 )]
-pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
+pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>, dirs: &Dirs) {
     let mut ok = true;
 
     // KVM
@@ -85,7 +87,7 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
     }
 
     // Images
-    let images = image::list();
+    let images = image::list(dirs);
     if images.is_empty() {
         println!("[warn] images: none");
         println!(
@@ -97,7 +99,7 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
 
     // Check image freshness
     for name in &images {
-        if let Ok(path) = image::image_path(name)
+        if let Ok(path) = image::image_path(name, dirs)
             && let Some(meta) = ImageMeta::load(&path)
             && let Some(days) = meta.age_days()
             && days > 30
@@ -108,7 +110,7 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
     }
 
     if let Some(name) = check_image {
-        match image::image_path(name) {
+        match image::image_path(name, dirs) {
             Ok(p) if p.exists() => println!("[ok]   image {name}: found"),
             Ok(_) => {
                 println!("[err]  image {name}: not found");
@@ -131,7 +133,7 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
         if !images.iter().any(|name| name == agent.image) {
             continue;
         }
-        let Ok(auto) = redan::auto_detect::resolve_by_slug(slug) else {
+        let Ok(auto) = redan::auto_detect::resolve_by_slug(slug, dirs) else {
             println!("[warn] {slug} credential: not found");
             println!("       run `redan login {slug}`");
             continue;
@@ -175,9 +177,9 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>) {
         }
     }
 
-    println!("[info] image dir: {}", image::image_dir().display());
+    println!("[info] image dir: {}", image::image_dir(dirs).display());
 
-    if !crate::cmd::policy::doctor() {
+    if !crate::cmd::policy::doctor(dirs) {
         ok = false;
     }
 

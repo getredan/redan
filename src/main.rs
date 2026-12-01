@@ -1,6 +1,7 @@
 use clap::Parser;
 use env_logger::Env;
 use redan::config;
+use redan::dirs::Dirs;
 use redan::image;
 use redan::session;
 
@@ -388,6 +389,13 @@ fn main() {
         _ => None,
     };
     init_logging(log_file.as_deref());
+    if matches!(cli, Cli::FuseFilter) {
+        std::process::exit(cmd::filter::serve());
+    }
+    let dirs = Dirs::current().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
     // `redan doctor` reports a broken policy instead of stopping on it.
     let policy = match cli {
         Cli::Doctor { .. } | Cli::FuseFilter => None,
@@ -401,7 +409,7 @@ fn main() {
             image,
         } => {
             let all_secrets = cmd::exec::collect_secret_specs(&secrets, secret_file.as_deref());
-            cmd::doctor::run(&all_secrets, image.as_deref());
+            cmd::doctor::run(&all_secrets, image.as_deref(), &dirs);
         }
         Cli::Exec {
             image: image_name,
@@ -441,6 +449,7 @@ fn main() {
                     browser,
                 },
                 policy.as_ref(),
+                &dirs,
             );
         }
         Cli::Run {
@@ -475,11 +484,12 @@ fn main() {
                     extra,
                 },
                 policy.as_ref(),
+                &dirs,
             );
         }
-        Cli::Attach { session } => attach_session(session.as_deref()),
-        Cli::Stop { session } => stop_session(session.as_deref()),
-        Cli::Daemon { session } => run_daemon(&session, policy.as_ref()),
+        Cli::Attach { session } => attach_session(session.as_deref(), &dirs),
+        Cli::Stop { session } => stop_session(session.as_deref(), &dirs),
+        Cli::Daemon { session } => run_daemon(&session, policy.as_ref(), &dirs),
 
         Cli::Image { action } => match action {
             ImageAction::Create {
@@ -492,7 +502,7 @@ fn main() {
                         "warning: creating image with no packages or commands. Use --packages or --run."
                     );
                 }
-                match image::create(&name, &packages, &run_commands) {
+                match image::create(&name, &packages, &run_commands, &dirs) {
                     Ok(_) => {}
                     Err(e) => {
                         eprintln!("image create failed: {e}");
@@ -501,14 +511,14 @@ fn main() {
                 }
             }
             ImageAction::List => {
-                let images = image::list();
+                let images = image::list(&dirs);
                 if images.is_empty() {
                     eprintln!(
                         "no images. Create one with: redan image create <name> --packages 'nodejs npm'"
                     );
                 } else {
                     for name in images {
-                        let Ok(path) = image::image_path(&name) else {
+                        let Ok(path) = image::image_path(&name, &dirs) else {
                             continue;
                         };
                         let size = cmd::doctor::dir_size(&path);
@@ -519,8 +529,8 @@ fn main() {
                     }
                 }
             }
-            ImageAction::Update { name } => update_image(&name),
-            ImageAction::Remove { name } => match image::remove(&name) {
+            ImageAction::Update { name } => update_image(&name, &dirs),
+            ImageAction::Remove { name } => match image::remove(&name, &dirs) {
                 Ok(()) => eprintln!("removed image '{name}'"),
                 Err(e) => {
                     eprintln!("remove failed: {e}");
@@ -534,7 +544,7 @@ fn main() {
                 devcontainer,
                 force,
             } => {
-                let result = import_image(&name, from, dockerfile, devcontainer, force);
+                let result = import_image(&name, from, dockerfile, devcontainer, force, &dirs);
                 if let Err(e) = result {
                     eprintln!("import failed: {e}");
                     std::process::exit(1);
@@ -545,15 +555,18 @@ fn main() {
             session,
             follow,
             json,
-        } => cmd::logs::run(session.as_deref(), follow, json),
+        } => cmd::logs::run(session.as_deref(), follow, json, &dirs),
         Cli::Init { claude } => cmd::init::run(claude),
-        Cli::Login { agent, env } => std::process::exit(cmd::login::run(&agent, env.as_deref())),
-        Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref()),
-        Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref()),
-        Cli::FuseFilter => std::process::exit(cmd::filter::serve()),
+        Cli::Login { agent, env } => {
+            std::process::exit(cmd::login::run(&agent, env.as_deref(), &dirs))
+        }
+        Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref(), &dirs),
+        Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref(), &dirs),
+        // Served above, before the directories it doesn't need.
+        Cli::FuseFilter => {}
         Cli::Sessions { action } => match action {
             None => {
-                let sessions = session::list_sessions();
+                let sessions = session::list_sessions(&dirs);
                 if sessions.is_empty() {
                     eprintln!("no sessions. Run: redan exec");
                 } else {
@@ -577,7 +590,7 @@ fn main() {
                     eprintln!("invalid session ID: {id}");
                     std::process::exit(1);
                 }
-                let dir = session::session_dir(&id);
+                let dir = session::session_dir(&id, &dirs);
                 let meta_path = dir.join("meta.json");
                 if let Ok(content) = std::fs::read_to_string(&meta_path) {
                     let meta: session::SessionMeta =
@@ -612,7 +625,7 @@ fn main() {
                         eprintln!("invalid session ID: {id}");
                         std::process::exit(1);
                     }
-                    let dir = session::session_dir(&id);
+                    let dir = session::session_dir(&id, &dirs);
                     if dir.exists() {
                         std::fs::remove_dir_all(&dir).unwrap_or_else(|e| {
                             eprintln!("cannot remove session {id}: {e}");
@@ -624,7 +637,7 @@ fn main() {
                         std::process::exit(1);
                     }
                 } else {
-                    let sessions = session::list_sessions();
+                    let sessions = session::list_sessions(&dirs);
                     let mut removed = 0;
                     for s in &sessions {
                         let is_dead = matches!(
@@ -633,7 +646,7 @@ fn main() {
                         ) || (matches!(s.status, session::SessionStatus::Running)
                             && !s.is_alive());
                         if is_dead {
-                            let dir = session::session_dir(&s.id);
+                            let dir = session::session_dir(&s.id, &dirs);
                             if std::fs::remove_dir_all(&dir).is_ok() {
                                 removed += 1;
                             }
@@ -682,8 +695,8 @@ struct ExecArgs {
     browser: bool,
 }
 
-fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
-    let config_file = cmd::trust::load_config();
+fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
+    let config_file = cmd::trust::load_config(dirs);
     if let Some((ref path, _, _)) = config_file {
         eprintln!("config: {}", path.display());
     }
@@ -712,8 +725,8 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
         (cfg, None, None, Vec::new(), named)
     } else if !explicit {
         // No config, no explicit flags: try auto-detect
-        if let Some(auto) = redan::auto_detect::detect() {
-            build_image_if_needed(&auto);
+        if let Some(auto) = redan::auto_detect::detect(dirs) {
+            build_image_if_needed(&auto, dirs);
             for msg in &auto.messages {
                 eprintln!("  {msg}");
             }
@@ -754,7 +767,16 @@ fn exec_command(args: ExecArgs, policy: Option<&redan::policy::Loaded>) {
         )
     };
 
-    launch(&cfg, policy, agent, run_as, &stage_files, named_hosts, args);
+    launch(
+        &cfg,
+        policy,
+        agent,
+        run_as,
+        &stage_files,
+        named_hosts,
+        args,
+        dirs,
+    );
 }
 
 /// The hosts `cfg` names itself: its allowlist and the hosts its secrets are
@@ -784,13 +806,13 @@ fn allow_git_remote_hosts(
 }
 
 /// Build an agent's image if auto-detect flagged it missing.
-fn build_image_if_needed(auto: &redan::auto_detect::AutoDetected) {
+fn build_image_if_needed(auto: &redan::auto_detect::AutoDetected, dirs: &Dirs) {
     if !auto.needs_image_build {
         return;
     }
     let image_name = auto.config.image.as_deref().unwrap_or("unknown");
     eprintln!("Building {image_name} image (this may take a minute)...");
-    match build_bundled_image(image_name) {
+    match build_bundled_image(image_name, dirs) {
         Ok(_) => eprintln!("Image {image_name} built successfully."),
         Err(e) => {
             eprintln!("error: failed to build {image_name} image: {e}");
@@ -806,6 +828,10 @@ fn build_image_if_needed(auto: &redan::auto_detect::AutoDetected) {
     clippy::too_many_lines,
     reason = "sequential config merge then boot, the steps share many locals"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the inputs a launch combines, until launch planning gets its own type (#142)"
+)]
 fn launch(
     cfg: &config::Config,
     policy: Option<&redan::policy::Loaded>,
@@ -814,6 +840,7 @@ fn launch(
     stage_files: &[(std::path::PathBuf, String, String)],
     mut named_hosts: Vec<String>,
     args: ExecArgs,
+    dirs: &Dirs,
 ) {
     let run_as = args.run_as.or(detected_run_as);
     if let Some(loaded) = policy
@@ -852,8 +879,7 @@ fn launch(
     // Import allowedDomains from Claude Code settings if present. With
     // allow-all on there's nothing for them to add.
     if !allow_hosts.iter().any(|h| h == redan::host::ALL) {
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let claude = config::claude_allowed_domains(std::path::Path::new("."), home.as_deref());
+        let claude = config::claude_allowed_domains(std::path::Path::new("."), Some(dirs.home()));
         for warning in &claude.warnings {
             eprintln!("warning: {warning}");
         }
@@ -900,7 +926,7 @@ fn launch(
 
     let rootfs_path = match (&image_name, &rootfs) {
         (Some(name), _) => {
-            let p = match image::image_path(name) {
+            let p = match image::image_path(name, dirs) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -962,14 +988,14 @@ fn launch(
         deny_git_push: false,
         host_ceiling: None,
     };
-    cmd::policy::apply_or_exit(policy, &mut request);
+    cmd::policy::apply_or_exit(policy, &mut request, dirs);
     if let Some(loaded) = policy {
         eprintln!("policy: {}", cmd::policy::describe(loaded));
     }
     if args.mode == LaunchMode::Detached {
-        exec_detached(&request);
+        exec_detached(&request, dirs);
     } else {
-        std::process::exit(cmd::exec::run(&request, None, log_destination));
+        std::process::exit(cmd::exec::run(&request, None, log_destination, dirs));
     }
 }
 
@@ -992,11 +1018,11 @@ struct RunArgs {
 /// Resolve which agent `redan run` should launch. Exits with a helpful
 /// message if the slug is unknown, the agent lacks credentials, or no
 /// agent could be auto-detected.
-fn resolve_run_target(agent: Option<&str>) -> redan::auto_detect::AutoDetected {
+fn resolve_run_target(agent: Option<&str>, dirs: &Dirs) -> redan::auto_detect::AutoDetected {
     use redan::auto_detect::{self, ResolveError};
 
     let Some(slug) = agent else {
-        let Some(auto) = auto_detect::detect() else {
+        let Some(auto) = auto_detect::detect(dirs) else {
             eprintln!(
                 "no agent detected. Known agents: {}",
                 auto_detect::agent_slugs().join(", ")
@@ -1010,7 +1036,7 @@ fn resolve_run_target(agent: Option<&str>) -> redan::auto_detect::AutoDetected {
         return auto;
     };
 
-    match auto_detect::resolve_by_slug(slug) {
+    match auto_detect::resolve_by_slug(slug, dirs) {
         Ok(auto) => auto,
         Err(ResolveError::Unknown) => {
             eprintln!(
@@ -1033,16 +1059,16 @@ fn resolve_run_target(agent: Option<&str>) -> redan::auto_detect::AutoDetected {
 
 /// `redan run <agent>`: launch a named agent profile (or auto-detect when
 /// no agent is given), then funnel into the shared `launch` path.
-fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
+fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
     // Trust-gate the project redan.toml up front, before any agent setup,
     // messages, or image build, so an untrusted config stops here cleanly
     // instead of after a wall of setup output. load_config exits the process
     // if the config needs trust it doesn't have.
-    let project_config = cmd::trust::load_config();
+    let project_config = cmd::trust::load_config(dirs);
 
-    let auto = resolve_run_target(args.agent.as_deref());
+    let auto = resolve_run_target(args.agent.as_deref(), dirs);
 
-    build_image_if_needed(&auto);
+    build_image_if_needed(&auto, dirs);
     for msg in &auto.messages {
         eprintln!("  {msg}");
     }
@@ -1107,6 +1133,7 @@ fn run_command(args: RunArgs, policy: Option<&redan::policy::Loaded>) {
             run_as: None, // the agent's run_as flows via detected_run_as
             browser: args.browser,
         },
+        dirs,
     );
 }
 
@@ -1145,13 +1172,13 @@ fn shell_quote(arg: &str) -> String {
 }
 
 /// Serializable exec config for passing to the daemon process.
-fn exec_detached(request: &cmd::exec::LaunchRequest) {
+fn exec_detached(request: &cmd::exec::LaunchRequest, dirs: &Dirs) {
     // Create session directory and write daemon config.
     // Directory is 0o700 and config file is 0o600 because the config
     // contains secret specs that are briefly on disk until the daemon
     // reads and deletes them.
     let session_id = session::new_id();
-    let session_dir = session::session_dir(&session_id);
+    let session_dir = session::session_dir(&session_id, dirs);
     std::fs::create_dir_all(&session_dir).unwrap_or_else(|e| {
         eprintln!("cannot create session dir: {e}");
         std::process::exit(1);
@@ -1234,7 +1261,7 @@ fn exec_detached(request: &cmd::exec::LaunchRequest) {
     if let Some(p) = &request.audit_log_path {
         meta.set_audit_log(p);
     }
-    if let Err(e) = meta.save() {
+    if let Err(e) = meta.save(dirs) {
         eprintln!("warning: cannot save session metadata: {e}");
     }
 
@@ -1247,12 +1274,12 @@ fn exec_detached(request: &cmd::exec::LaunchRequest) {
     eprintln!("  redan stop {session_id}     stop session");
 }
 
-fn run_daemon(session_id: &str, policy: Option<&redan::policy::Loaded>) {
+fn run_daemon(session_id: &str, policy: Option<&redan::policy::Loaded>, dirs: &Dirs) {
     if !session::valid_session_id(session_id) {
         eprintln!("invalid session ID: {session_id}");
         std::process::exit(1);
     }
-    let session_dir = session::session_dir(session_id);
+    let session_dir = session::session_dir(session_id, dirs);
     let config_path = session_dir.join("daemon_config.json");
 
     // Open the file, then unlink it before reading. The fd keeps the
@@ -1282,18 +1309,19 @@ fn run_daemon(session_id: &str, policy: Option<&redan::policy::Loaded>) {
         });
     // The daemon has no terminal; `redan attach` connects one later.
     request.interactive = false;
-    cmd::policy::apply_or_exit(policy, &mut request);
+    cmd::policy::apply_or_exit(policy, &mut request, dirs);
 
     // Run the VM+proxy
     std::process::exit(cmd::exec::run(
         &request,
         Some(session_id),
         cmd::exec::LogDestination::Stderr,
+        dirs,
     ));
 }
 
-fn attach_session(id_or_name: Option<&str>) {
-    let mut meta = session::find_session(id_or_name).unwrap_or_else(|| {
+fn attach_session(id_or_name: Option<&str>, dirs: &Dirs) {
+    let mut meta = session::find_session(id_or_name, dirs).unwrap_or_else(|| {
         if let Some(q) = id_or_name {
             eprintln!("session '{q}' not found");
         } else {
@@ -1316,7 +1344,7 @@ fn attach_session(id_or_name: Option<&str>) {
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
             // Reload meta in case the daemon updated it
-            let meta_path = session::session_dir(&meta.id).join("meta.json");
+            let meta_path = session::session_dir(&meta.id, dirs).join("meta.json");
             if let Ok(json) = std::fs::read_to_string(&meta_path)
                 && let Ok(fresh) = serde_json::from_str::<session::SessionMeta>(&json)
             {
@@ -1425,8 +1453,8 @@ fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
     }
 }
 
-fn stop_session(id_or_name: Option<&str>) {
-    let meta = session::find_session(id_or_name).unwrap_or_else(|| {
+fn stop_session(id_or_name: Option<&str>, dirs: &Dirs) {
+    let meta = session::find_session(id_or_name, dirs).unwrap_or_else(|| {
         if let Some(q) = id_or_name {
             eprintln!("session '{q}' not found");
         } else {
@@ -1481,8 +1509,8 @@ fn stop_session(id_or_name: Option<&str>) {
     }
 }
 
-fn update_image(name: &str) {
-    let path = match image::image_path(name) {
+fn update_image(name: &str, dirs: &Dirs) {
+    let path = match image::image_path(name, dirs) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -1521,16 +1549,20 @@ fn update_image(name: &str) {
     }
 
     let result = match &meta.source {
-        redan::image_meta::ImageSource::Dockerfile { path } => image::import_dockerfile(name, path),
-        redan::image_meta::ImageSource::Docker { image: img } => image::import_docker(name, img),
+        redan::image_meta::ImageSource::Dockerfile { path } => {
+            image::import_dockerfile(name, path, dirs)
+        }
+        redan::image_meta::ImageSource::Docker { image: img } => {
+            image::import_docker(name, img, dirs)
+        }
         redan::image_meta::ImageSource::Devcontainer { path } => {
             let config_path = cmd::init::resolve_devcontainer_path(path);
-            image::import_devcontainer(name, &config_path)
+            image::import_devcontainer(name, &config_path, dirs)
         }
         redan::image_meta::ImageSource::Create {
             packages,
             run_commands,
-        } => image::create(name, packages, run_commands),
+        } => image::create(name, packages, run_commands, dirs),
         redan::image_meta::ImageSource::Unknown => unreachable!(),
     };
 
@@ -1559,25 +1591,26 @@ fn import_image(
     dockerfile: Option<String>,
     devcontainer: Option<String>,
     force: bool,
+    dirs: &Dirs,
 ) -> std::io::Result<()> {
     if force
-        && let Ok(path) = image::image_path(name)
+        && let Ok(path) = image::image_path(name, dirs)
         && path.exists()
     {
         eprintln!("removing existing image '{name}'...");
-        image::remove(name)?;
+        image::remove(name, dirs)?;
     }
     if let Some(docker_image) = from {
-        image::import_docker(name, &docker_image)?;
+        image::import_docker(name, &docker_image, dirs)?;
         return Ok(());
     }
     if let Some(path) = dockerfile {
-        image::import_dockerfile(name, &path)?;
+        image::import_dockerfile(name, &path, dirs)?;
         return Ok(());
     }
     if let Some(path) = devcontainer {
         let config_path = cmd::init::resolve_devcontainer_path(&path);
-        image::import_devcontainer(name, &config_path)?;
+        image::import_devcontainer(name, &config_path, dirs)?;
         return Ok(());
     }
     eprintln!("specify --from <image>, --dockerfile <path>, or --devcontainer <path>");
@@ -1594,7 +1627,7 @@ fn session_status_label(s: &session::SessionMeta) -> &'static str {
 }
 
 /// Build an agent image from a Dockerfile embedded in the binary.
-fn build_bundled_image(name: &str) -> std::io::Result<std::path::PathBuf> {
+fn build_bundled_image(name: &str, dirs: &Dirs) -> std::io::Result<std::path::PathBuf> {
     /// Each agent's Dockerfile with the npm manifest and lockfile it copies.
     const AGENT_IMAGES: &[(&str, [(&str, &str); 3])] = &[
         (
@@ -1660,7 +1693,7 @@ fn build_bundled_image(name: &str) -> std::io::Result<std::path::PathBuf> {
         std::fs::write(tmp.join(file), content)?;
     }
     let df_path = tmp.join("Dockerfile");
-    let result = image::import_dockerfile(name, df_path.to_str().unwrap_or(""));
+    let result = image::import_dockerfile(name, df_path.to_str().unwrap_or(""), dirs);
     let _ = std::fs::remove_dir_all(&tmp);
     result
 }

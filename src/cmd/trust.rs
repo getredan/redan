@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use redan::config::{self, ConfigSource};
+use redan::dirs::Dirs;
 use redan::trust::{self, Capability, Decision};
 
 /// Discover the config and apply the trust gate.
@@ -18,13 +19,13 @@ use redan::trust::{self, Capability, Decision};
 /// is a hard stop (the process exits), never a silent fall-through to
 /// auto-detect: a `redan.toml` you can see should be used or refused, not
 /// quietly replaced by something else.
-pub(crate) fn load_config() -> Option<(PathBuf, config::Config, ConfigSource)> {
+pub(crate) fn load_config(dirs: &Dirs) -> Option<(PathBuf, config::Config, ConfigSource)> {
     let config::DiscoveredConfig {
         path,
         content,
         config,
         source,
-    } = config::discover()?;
+    } = config::discover(dirs)?;
 
     // The user's own config (~/.config/redan/config.toml) is implicitly trusted.
     if source == ConfigSource::User {
@@ -33,7 +34,7 @@ pub(crate) fn load_config() -> Option<(PathBuf, config::Config, ConfigSource)> {
 
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let caps = trust::analyze(&config, &project_root);
-    let already_trusted = trust::is_trusted(&path, content.as_bytes());
+    let already_trusted = trust::is_trusted(&path, content.as_bytes(), dirs);
     let interactive = redan::terminal::stdin_is_tty();
 
     match trust::decide(!caps.is_empty(), already_trusted, interactive) {
@@ -41,7 +42,7 @@ pub(crate) fn load_config() -> Option<(PathBuf, config::Config, ConfigSource)> {
         Decision::Prompt => {
             print_capabilities(&path, &caps);
             if confirm("Trust this config and continue?") {
-                if let Err(e) = trust::trust(&path, content.as_bytes()) {
+                if let Err(e) = trust::trust(&path, content.as_bytes(), dirs) {
                     eprintln!("warning: could not record trust: {e}");
                 }
                 Some((path, config, source))
@@ -63,7 +64,7 @@ pub(crate) fn load_config() -> Option<(PathBuf, config::Config, ConfigSource)> {
 }
 
 /// `redan trust [path]`: review what a config grants, then record it as trusted.
-pub(crate) fn trust_cmd(path_arg: Option<&str>) {
+pub(crate) fn trust_cmd(path_arg: Option<&str>, dirs: &Dirs) {
     let path = resolve_config_path(path_arg);
     let content = read_or_exit(&path);
     let cfg: config::Config = toml::from_str(&content).unwrap_or_else(|e| {
@@ -82,7 +83,7 @@ pub(crate) fn trust_cmd(path_arg: Option<&str>) {
         print_capabilities(&path, &caps);
     }
 
-    match trust::trust(&path, content.as_bytes()) {
+    match trust::trust(&path, content.as_bytes(), dirs) {
         Ok(()) => eprintln!("trusted {}", path.display()),
         Err(e) => {
             eprintln!("error: cannot record trust: {e}");
@@ -92,9 +93,9 @@ pub(crate) fn trust_cmd(path_arg: Option<&str>) {
 }
 
 /// `redan untrust [path]`: remove a config from the trust store.
-pub(crate) fn untrust_cmd(path_arg: Option<&str>) {
+pub(crate) fn untrust_cmd(path_arg: Option<&str>, dirs: &Dirs) {
     let path = resolve_config_path(path_arg);
-    match trust::untrust(&path) {
+    match trust::untrust(&path, dirs) {
         Ok(()) => eprintln!("no longer trusting {}", path.display()),
         Err(e) => {
             eprintln!("error: cannot update trust store: {e}");

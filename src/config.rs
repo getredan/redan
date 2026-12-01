@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dirs::Dirs;
+
 /// Top-level config file structure.
 ///
 /// ```toml
@@ -332,8 +334,8 @@ pub struct DiscoveredConfig {
 /// Callers that act on a cwd config must go through the trust gate
 /// (`cmd::trust::load_config`) rather than calling this directly.
 #[must_use]
-pub fn discover() -> Option<DiscoveredConfig> {
-    for (path, source) in config_candidates() {
+pub fn discover(dirs: &Dirs) -> Option<DiscoveredConfig> {
+    for (path, source) in config_candidates(dirs) {
         if !path.is_file() {
             continue;
         }
@@ -348,10 +350,8 @@ pub fn discover() -> Option<DiscoveredConfig> {
         if !config.secrets.is_empty() {
             warn_if_world_readable(&path);
         }
-        if matches!(source, ConfigSource::Project)
-            && let Some(user) = dirs_path().map(|dir| dir.join("config.toml"))
-        {
-            config = with_user_files(config, &user);
+        if matches!(source, ConfigSource::Project) {
+            config = with_user_files(config, &dirs.config().join("config.toml"));
         }
         return Some(DiscoveredConfig {
             path,
@@ -403,16 +403,11 @@ fn warn_if_world_readable(path: &Path) {
 #[cfg(not(unix))]
 fn warn_if_world_readable(_path: &Path) {}
 
-fn config_candidates() -> Vec<(PathBuf, ConfigSource)> {
-    let mut paths = vec![(PathBuf::from("redan.toml"), ConfigSource::Project)];
-    if let Some(config_dir) = dirs_path() {
-        paths.push((config_dir.join("config.toml"), ConfigSource::User));
-    }
-    paths
-}
-
-fn dirs_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| Path::new(&home).join(".config/redan"))
+fn config_candidates(dirs: &Dirs) -> [(PathBuf, ConfigSource); 2] {
+    [
+        (PathBuf::from("redan.toml"), ConfigSource::Project),
+        (dirs.config().join("config.toml"), ConfigSource::User),
+    ]
 }
 
 #[cfg(test)]

@@ -87,6 +87,7 @@ internet (only allowed hosts)
 | `audit.rs` | Session audit log: JSON lines from the proxy and the project filter |
 | `ca.rs` | Ephemeral MITM CA, per-hostname leaf certs |
 | `config.rs` | `redan.toml` parsing: `[secrets]`, `[network]`, `[mount]`, `[env]` |
+| `dirs.rs` | Where redan keeps its files, read from the environment once in `main` |
 | `dns.rs` | Synthetic DNS (A queries -> gateway IP) |
 | `error.rs` | Error types |
 | `filter.rs` | Project filter: FUSE passthrough with hide and read-only rules, served by `redan fuse-filter` |

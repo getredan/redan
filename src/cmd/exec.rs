@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use redan::ca::MitmCa;
+use redan::dirs::Dirs;
 use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
@@ -85,6 +86,7 @@ pub(crate) fn run(
     cfg: &LaunchRequest,
     existing_session: Option<&str>,
     log_destination: LogDestination,
+    dirs: &Dirs,
 ) -> i32 {
     // Create or reuse session
     let session_id = existing_session.map_or_else(session::new_id, Into::into);
@@ -94,7 +96,7 @@ pub(crate) fn run(
     }
     let mut meta = if existing_session.is_some() {
         // Daemon mode: reload existing metadata (written by exec_detached)
-        let meta_path = session::session_dir(&session_id).join("meta.json");
+        let meta_path = session::session_dir(&session_id, dirs).join("meta.json");
         let json = std::fs::read_to_string(&meta_path).unwrap_or_else(|e| {
             eprintln!("cannot read session metadata {}: {e}", meta_path.display());
             std::process::exit(1);
@@ -110,7 +112,7 @@ pub(crate) fn run(
         if let Some(p) = &cfg.audit_log_path {
             m.set_audit_log(p);
         }
-        if let Err(e) = m.save() {
+        if let Err(e) = m.save(dirs) {
             log::warn!("cannot save session metadata: {e}");
         }
         m
@@ -119,13 +121,13 @@ pub(crate) fn run(
 
     // Redirect logs to a file so they don't interleave with guest output.
     if log_destination == LogDestination::SessionFile {
-        let log_path = session::session_dir(&session_id).join("redan.log");
+        let log_path = session::session_dir(&session_id, dirs).join("redan.log");
         eprintln!("session: {session_id} (logs: {})", log_path.display());
         crate::redirect_logs_to_file(&log_path);
     }
 
     // Use session audit log if no explicit --audit-log
-    let session_audit = session::audit_log_path(&session_id);
+    let session_audit = session::audit_log_path(&session_id, dirs);
     let audit_log_path = cfg
         .audit_log_path
         .clone()
@@ -248,7 +250,7 @@ pub(crate) fn run(
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(&session_id, &tag, &host_path, cfg, audit_log_path);
+        let filter = start_filter(&session_id, &tag, &host_path, cfg, audit_log_path, dirs);
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -333,7 +335,7 @@ pub(crate) fn run(
             std::fs::canonicalize(&cfg.rootfs).unwrap_or_else(|_| cfg.rootfs.clone().into());
         (
             format!("/home/{user}"),
-            session::agent_home_dir(&rootfs, project),
+            session::agent_home_dir(&rootfs, project, dirs),
         )
     });
     if let Some((_, host_home)) = &home {
@@ -356,7 +358,7 @@ pub(crate) fn run(
 
     // Everything the guest gets from this session goes through a share of
     // its own, so nothing is written into the image.
-    let share = session::session_dir(&session_id).join("guest");
+    let share = session::session_dir(&session_id, dirs).join("guest");
     let share_files = SessionShare {
         ca_pem: ca.ca_cert_pem(),
         policy: &templates::guest_policy(allowed_hosts.as_ref()),
@@ -569,7 +571,7 @@ pub(crate) fn run(
         eprintln!("]");
     }
 
-    meta.finish(guest_code == 0);
+    meta.finish(guest_code == 0, dirs);
     log::info!("session {session_id} finished (guest exit code {guest_code})");
     guest_code
 }
@@ -785,8 +787,11 @@ fn start_filter(
     host_path: &str,
     cfg: &LaunchRequest,
     audit_log_path: Option<&str>,
+    dirs: &Dirs,
 ) -> FilterProcess {
-    let mountpoint = session::session_dir(session_id).join("fuse").join(tag);
+    let mountpoint = session::session_dir(session_id, dirs)
+        .join("fuse")
+        .join(tag);
     if let Err(e) = std::fs::create_dir_all(&mountpoint) {
         eprintln!("error: cannot create {}: {e}", mountpoint.display());
         std::process::exit(1);

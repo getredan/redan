@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::dirs::Dirs;
+
 /// Short hex session ID (8 chars from random bytes).
 #[must_use]
 pub fn new_id() -> String {
@@ -43,24 +45,10 @@ mod hex {
     }
 }
 
-/// Base directory for session state.
-///
-/// Exits the process with status 1 if neither `$XDG_STATE_HOME` nor `$HOME`
-/// is set, because no state directory can be determined.
+/// Where sessions keep their state.
 #[must_use]
-pub fn sessions_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
-        .map_or_else(
-            || {
-                let home = std::env::var_os("HOME").unwrap_or_else(|| {
-                    eprintln!("$HOME not set -- cannot determine state directory");
-                    std::process::exit(1);
-                });
-                PathBuf::from(home).join(".local/state")
-            },
-            PathBuf::from,
-        )
-        .join("redan/sessions")
+pub fn sessions_dir(dirs: &Dirs) -> PathBuf {
+    dirs.state().join("sessions")
 }
 
 /// Host directory that holds the agent user's home for `rootfs` in `project`.
@@ -69,12 +57,12 @@ pub fn sessions_dir() -> PathBuf {
 /// like Claude's onboarding lasts from one session to the next, and none of
 /// it carries over to another project or image.
 #[must_use]
-pub fn agent_home_dir(rootfs: &Path, project: &Path) -> PathBuf {
+pub fn agent_home_dir(rootfs: &Path, project: &Path, dirs: &Dirs) -> PathBuf {
     let key = format!("{}\0{}", rootfs.display(), project.display());
     let digest = crate::trust::fingerprint(key.as_bytes());
     let hex = digest.trim_start_matches("sha256:");
-    sessions_dir()
-        .with_file_name("homes")
+    dirs.state()
+        .join("homes")
         .join(hex.get(..16).unwrap_or(hex))
 }
 
@@ -86,21 +74,21 @@ pub fn valid_session_id(id: &str) -> bool {
 
 /// Directory for a specific session.
 #[must_use]
-pub fn session_dir(id: &str) -> PathBuf {
-    sessions_dir().join(id)
+pub fn session_dir(id: &str, dirs: &Dirs) -> PathBuf {
+    sessions_dir(dirs).join(id)
 }
 
 /// Default audit log path for a session.
 #[must_use]
-pub fn audit_log_path(id: &str) -> PathBuf {
-    session_dir(id).join("audit.jsonl")
+pub fn audit_log_path(id: &str, dirs: &Dirs) -> PathBuf {
+    session_dir(id, dirs).join("audit.jsonl")
 }
 
 /// Resolved audit log path: custom path from metadata if set, default otherwise.
-pub fn resolved_audit_log_path(meta: &SessionMeta) -> PathBuf {
+pub fn resolved_audit_log_path(meta: &SessionMeta, dirs: &Dirs) -> PathBuf {
     meta.audit_log
         .as_deref()
-        .map_or_else(|| audit_log_path(&meta.id), PathBuf::from)
+        .map_or_else(|| audit_log_path(&meta.id, dirs), PathBuf::from)
 }
 
 /// `path` made absolute against `base`, unchanged if it already is.
@@ -177,8 +165,8 @@ impl SessionMeta {
     ///
     /// Returns a message if the session directory cannot be created, the
     /// metadata cannot be serialized, or `meta.json` cannot be written.
-    pub fn save(&self) -> Result<(), String> {
-        let dir = session_dir(&self.id);
+    pub fn save(&self, dirs: &Dirs) -> Result<(), String> {
+        let dir = session_dir(&self.id, dirs);
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create session dir {}: {e}", dir.display()))?;
         let path = dir.join("meta.json");
@@ -195,26 +183,26 @@ impl SessionMeta {
     }
 
     /// Update status and re-save.
-    pub fn finish(&mut self, success: bool) {
+    pub fn finish(&mut self, success: bool, dirs: &Dirs) {
         self.status = if success {
             SessionStatus::Finished
         } else {
             SessionStatus::Failed
         };
-        let _ = self.save();
+        let _ = self.save(dirs);
     }
 }
 
 /// Path to the console unix socket for a session.
 #[must_use]
-pub fn console_socket_path(id: &str) -> std::path::PathBuf {
-    session_dir(id).join("console.sock")
+pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
+    session_dir(id, dirs).join("console.sock")
 }
 
 /// Find a session by ID prefix or name. Returns the full session metadata.
 #[must_use]
-pub fn find_session(id_or_name: Option<&str>) -> Option<SessionMeta> {
-    let sessions = list_sessions();
+pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta> {
+    let sessions = list_sessions(dirs);
     let Some(query) = id_or_name else {
         // No query: return most recent running session, or most recent overall
         return sessions
@@ -241,8 +229,8 @@ pub fn find_session(id_or_name: Option<&str>) -> Option<SessionMeta> {
 
 /// List recent sessions, newest first.
 #[must_use]
-pub fn list_sessions() -> Vec<SessionMeta> {
-    let dir = sessions_dir();
+pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
+    let dir = sessions_dir(dirs);
     let mut sessions: Vec<SessionMeta> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -262,6 +250,10 @@ pub fn list_sessions() -> Vec<SessionMeta> {
 mod tests {
     use super::*;
 
+    fn dirs() -> Dirs {
+        Dirs::from_env(|var| (var == "HOME").then(|| "/home/you".into())).unwrap()
+    }
+
     #[test]
     fn new_id_is_8_hex_chars() {
         let id = new_id();
@@ -271,8 +263,10 @@ mod tests {
 
     #[test]
     fn session_dir_structure() {
-        let dir = session_dir("abcd1234");
-        assert!(dir.to_string_lossy().contains("redan/sessions/abcd1234"));
+        assert_eq!(
+            session_dir("abcd1234", &dirs()),
+            Path::new("/home/you/.local/state/redan/sessions/abcd1234")
+        );
     }
 
     #[test]
@@ -304,29 +298,36 @@ mod tests {
     fn agent_home_dir_is_one_per_image_and_project() {
         let image = Path::new("/images/claude-code");
         let project = Path::new("/src/project");
-        let home = agent_home_dir(image, project);
+        let dirs = dirs();
+        let home = agent_home_dir(image, project, &dirs);
 
-        assert_eq!(home, agent_home_dir(image, project));
-        assert_ne!(home, agent_home_dir(image, Path::new("/src/other")));
-        assert_ne!(home, agent_home_dir(Path::new("/images/pi"), project));
+        assert_eq!(home, agent_home_dir(image, project, &dirs));
+        assert_ne!(home, agent_home_dir(image, Path::new("/src/other"), &dirs));
+        assert_ne!(
+            home,
+            agent_home_dir(Path::new("/images/pi"), project, &dirs)
+        );
         assert_eq!(
             home.parent(),
-            Some(sessions_dir().with_file_name("homes").as_path())
+            Some(Path::new("/home/you/.local/state/redan/homes"))
         );
     }
 
     #[test]
     fn resolved_audit_log_uses_default_when_no_override() {
         let meta = SessionMeta::new("aabb0011", Some("test"), Some("bash"));
-        let path = resolved_audit_log_path(&meta);
-        assert!(path.ends_with("redan/sessions/aabb0011/audit.jsonl"));
+        let path = resolved_audit_log_path(&meta, &dirs());
+        assert_eq!(
+            path,
+            Path::new("/home/you/.local/state/redan/sessions/aabb0011/audit.jsonl")
+        );
     }
 
     #[test]
     fn resolved_audit_log_uses_custom_path_when_set() {
         let mut meta = SessionMeta::new("aabb0011", Some("test"), Some("bash"));
         meta.audit_log = Some("/tmp/custom-events.jsonl".into());
-        let path = resolved_audit_log_path(&meta);
+        let path = resolved_audit_log_path(&meta, &dirs());
         assert_eq!(path, PathBuf::from("/tmp/custom-events.jsonl"));
     }
 

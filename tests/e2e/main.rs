@@ -81,7 +81,9 @@ impl Sandbox {
         let kvm = redan::check_kvm();
         assert!(kvm.is_ok(), "KVM required: {kvm:?}");
         assert!(
-            redan::image::list().iter().any(|name| name == image),
+            redan::image::list(&redan::dirs::Dirs::current().unwrap())
+                .iter()
+                .any(|name| name == image),
             "{image} image not found, see the top of tests/e2e/main.rs for how to create it"
         );
         let root = tempfile::tempdir().unwrap();
@@ -124,7 +126,7 @@ impl Sandbox {
     /// libkrun is found.
     fn command(&self, program: &str) -> Command {
         // image_dir() is <data home>/redan/images.
-        let images = redan::image::image_dir();
+        let images = redan::image::image_dir(&redan::dirs::Dirs::current().unwrap());
         let data_home = images.ancestors().nth(2).unwrap();
         let mut command = Command::new(program);
         command

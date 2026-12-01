@@ -123,7 +123,7 @@ fn guest_user_cannot_become_root() {
 #[test]
 fn guest_cannot_change_the_image() {
     let sandbox = Sandbox::new("test");
-    let image = redan::image::image_path("test").unwrap();
+    let image = redan::image::image_path("test", &redan::dirs::Dirs::current().unwrap()).unwrap();
     let probes = ["usr/bin/redan-escape-probe", "etc/redan-escape-probe"];
 
     sandbox.attempt(

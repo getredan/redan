@@ -25,6 +25,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
+use crate::dirs::Dirs;
 use crate::provider::SecretRef;
 
 /// A capability in a config that reaches host authority and therefore needs
@@ -192,12 +193,9 @@ type Store = BTreeMap<String, String>;
 
 const STORE_FILE: &str = "trust.json";
 
-/// `~/.local/state/redan/trust.json` (honoring `XDG_STATE_HOME`).
-fn store_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("redan").join(STORE_FILE))
+/// The trust store, `~/.local/state/redan/trust.json`.
+fn store_path(dirs: &Dirs) -> PathBuf {
+    dirs.state().join(STORE_FILE)
 }
 
 /// SHA-256 of `content`, prefixed for algorithm agility.
@@ -291,45 +289,35 @@ fn untrust_in(store_path: &Path, config_path: &Path) -> io::Result<()> {
     write_store(store_path, &store)
 }
 
-fn no_store_dir() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        "cannot determine state directory (set HOME or XDG_STATE_HOME)",
-    )
-}
-
 /// Whether `config_path` with these exact `content` bytes is trusted.
 ///
 /// Hash the same bytes you go on to parse, so the trust decision and the load
 /// see identical content (no check-then-read gap).
 #[must_use]
-pub fn is_trusted(config_path: &Path, content: &[u8]) -> bool {
-    store_path().is_some_and(|sp| is_trusted_in(&sp, config_path, content))
+pub fn is_trusted(config_path: &Path, content: &[u8], dirs: &Dirs) -> bool {
+    is_trusted_in(&store_path(dirs), config_path, content)
 }
 
 /// Record `config_path` with these `content` bytes as trusted.
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::NotFound`] if neither `$XDG_STATE_HOME` nor
-/// `$HOME` is set, or if `config_path` cannot be canonicalized (for example
-/// because it does not exist). It also returns any I/O or serialization error
-/// from writing the trust store.
-pub fn trust(config_path: &Path, content: &[u8]) -> io::Result<()> {
-    let sp = store_path().ok_or_else(no_store_dir)?;
-    trust_in(&sp, config_path, content)
+/// Returns [`io::ErrorKind::NotFound`] if `config_path` cannot be
+/// canonicalized (for example because it does not exist). It also returns
+/// any I/O or serialization error from writing the trust store.
+pub fn trust(config_path: &Path, content: &[u8], dirs: &Dirs) -> io::Result<()> {
+    trust_in(&store_path(dirs), config_path, content)
 }
 
 /// Remove `config_path` from the trust store.
 ///
 /// # Errors
 ///
-/// Fails in the same ways as [`trust`]: [`io::ErrorKind::NotFound`] when there
-/// is no state directory or `config_path` cannot be canonicalized, plus any
-/// I/O or serialization error from writing the trust store.
-pub fn untrust(config_path: &Path) -> io::Result<()> {
-    let sp = store_path().ok_or_else(no_store_dir)?;
-    untrust_in(&sp, config_path)
+/// Fails in the same ways as [`trust`]: [`io::ErrorKind::NotFound`] when
+/// `config_path` cannot be canonicalized, plus any I/O or serialization error
+/// from writing the trust store.
+pub fn untrust(config_path: &Path, dirs: &Dirs) -> io::Result<()> {
+    untrust_in(&store_path(dirs), config_path)
 }
 
 #[cfg(test)]
