@@ -121,9 +121,32 @@ fn print_capabilities(path: &Path, caps: &[Capability]) {
     }
 }
 
-/// Human-readable summary lines for a capability list.
+/// Human-readable summary lines for a capability list. The values come from
+/// a config you haven't trusted yet, so control characters and bidi
+/// overrides in them are escaped: otherwise a cloned repo's `redan.toml`
+/// could rewrite or hide the lines around them right before you answer.
 fn describe_all(caps: &[Capability]) -> Vec<String> {
-    caps.iter().map(describe).collect()
+    caps.iter()
+        .map(|cap| escape_controls(&describe(cap)))
+        .collect()
+}
+
+/// `line` with every control character and bidi override written as its
+/// Rust escape, like `\u{1b}`.
+fn escape_controls(line: &str) -> String {
+    let mut escaped = String::with_capacity(line.len());
+    for c in line.chars() {
+        let bidi = matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        if c.is_control() || bidi {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
 }
 
 fn describe(cap: &Capability) -> String {
@@ -169,6 +192,19 @@ fn confirm(question: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cloned repo's `redan.toml` can put terminal escapes or bidi
+    /// overrides in a path, and the prompt prints it right before you
+    /// answer y/N.
+    #[test]
+    fn describe_escapes_control_characters_from_the_config() {
+        let caps = vec![Capability::LogFile("/tmp/x\u{1b}[2K\r\u{202e}".into())];
+
+        assert_eq!(
+            describe_all(&caps),
+            [r"write logs to host path /tmp/x\u{1b}[2K\r\u{202e}"]
+        );
+    }
 
     #[test]
     fn describe_flags_dangerous_capabilities() {
