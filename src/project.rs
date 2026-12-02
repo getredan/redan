@@ -17,10 +17,12 @@ pub struct Project {
     pub remotes: Vec<String>,
 }
 
-/// The environment variables host git gets: enough to find itself and your
-/// global config. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG_*` and the like
-/// would let whoever starts redan show it another repository or config than
-/// the checkout's own.
+/// The environment variables host git gets.
+///
+/// That's enough to find git itself and your global config, whose `insteadOf` rules can be what turns a short remote
+/// into the URL a policy protects. A `GIT_DIR`, `GIT_WORK_TREE` or
+/// `GIT_CONFIG_*` left in your shell by a script or another tool would show
+/// git another repository or config than the checkout's own.
 const GIT_ENV: &[&str] = &["PATH", "HOME", "XDG_CONFIG_HOME"];
 
 /// Run host git in `dir` with `args`. `core.fsmonitor` is off, since a
@@ -72,7 +74,7 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
             toplevel.display()
         ));
     }
-    let mut urls = remote_urls(&toplevel)?;
+    let mut remotes = remotes_of(&toplevel)?;
     let nested = nested_checkouts(&toplevel)?;
     if let Some(unlisted) = nested.unlisted {
         return Err(format!(
@@ -85,22 +87,40 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
     // A listed submodule's checkout can be anything that has a `.git`,
     // whatever URL `.gitmodules` gives it, so its own remotes count too.
     for submodule in &nested.submodules {
-        urls.extend(remote_urls(submodule)?);
+        remotes.extend(remotes_of(submodule)?);
     }
-    let remotes = urls
-        .iter()
-        .map(|url| {
-            normalize_remote(url).ok_or_else(|| format!("can't read the remote URL {url:?}"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    remotes.sort();
+    remotes.dedup();
     Ok(Project { toplevel, remotes })
 }
 
-/// Every URL git would fetch from or push to for `toplevel`: each remote's
-/// fetch and push URLs as `git remote get-url` expands them, so an
+/// The remotes of the checkout at `dir`, normalized.
+fn remotes_of(dir: &Path) -> Result<Vec<String>, String> {
+    remote_urls(dir)?
+        .iter()
+        .map(|url| {
+            // The URL can hold a token, so the message names the checkout.
+            normalize_remote(url).ok_or_else(|| {
+                format!(
+                    "can't read a remote URL of {}, see `git -C {0} remote -v`",
+                    dir.display()
+                )
+            })
+        })
+        .collect()
+}
+
+/// Every URL git would fetch from or push to for `toplevel`.
+///
+/// That's each remote's fetch and push URLs as `git remote get-url` expands them, so an
 /// `insteadOf` shortcut can't hide the real host, and the URL of every
 /// submodule that's been initialized, whose files are in the checkout.
-fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
+///
+/// # Errors
+///
+/// Returns git's message when `toplevel` isn't in a repository or git can't
+/// run.
+pub fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
     let mut urls = Vec::new();
     for remote in git(toplevel, &["remote"])?.lines() {
         for push in [false, true] {
@@ -476,23 +496,40 @@ mod tests {
         );
     }
 
+    /// Listing one checkout in `.gitmodules` doesn't let another one in.
     #[test]
-    fn find_refuses_a_remote_it_cannot_read() {
-        let repo = tempfile::tempdir().unwrap();
-        git_init(repo.path());
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(["remote", "add", "origin", "/srv/git/secret.git"])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    fn find_refuses_a_checkout_missing_from_gitmodules() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        git_init(&top);
+        git_init(&top.join("vendor/ledger"));
+        git_init(&top.join("work/other"));
+        std::fs::write(
+            top.join(".gitmodules"),
+            "[submodule \"ledger\"]\n\tpath = vendor/ledger\n\turl = https://example.com/ledger.git\n",
+        )
+        .unwrap();
 
-        let err = find(repo.path(), None).unwrap_err();
+        let err = find(&top, None).unwrap_err();
 
-        assert!(
-            err.contains("can't read the remote URL \"/srv/git/secret.git\""),
-            "{err}"
-        );
+        assert!(err.contains("holds another checkout at"), "{err}");
+        assert!(err.contains("work/other"), "{err}");
+    }
+
+    #[test]
+    fn find_refuses_a_remote_it_cannot_read_without_printing_it() {
+        for url in [
+            "/srv/git/secret.git",
+            "https://x-access-token:SECRET@git.example.com/finance%2Fledger.git",
+        ] {
+            let repo = tempfile::tempdir().unwrap();
+            git_init(repo.path());
+            git_config(repo.path(), "remote.origin.url", url);
+
+            let err = find(repo.path(), None).unwrap_err();
+
+            assert!(err.contains("can't read a remote URL of"), "{err}");
+            assert!(!err.contains("secret") && !err.contains("SECRET"), "{err}");
+        }
     }
 }

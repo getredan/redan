@@ -545,23 +545,13 @@ fn image_exists(name: &str, dirs: &Dirs) -> bool {
     image::image_path(name, dirs).is_ok_and(|p| p.exists())
 }
 
-/// Extract hostnames from git remote URLs in the current directory.
+/// The hosts of the current directory's git remotes, read the way the
+/// policy reads them.
 fn git_remote_hosts() -> Vec<String> {
-    let output = std::process::Command::new("git")
-        .args(["remote", "-v"])
-        .stderr(std::process::Stdio::null())
-        .output();
-    let output = match output {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut hosts: Vec<String> = stdout
-        .lines()
-        .filter_map(|line| {
-            let url = line.split_whitespace().nth(1)?;
-            host_from_remote_url(url)
-        })
+    let mut hosts: Vec<String> = crate::project::remote_urls(Path::new("."))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|url| host_from_remote_url(url))
         .collect();
     hosts.sort();
     hosts.dedup();
