@@ -349,13 +349,17 @@ fn run(cli: Cli) -> Result<i32, Failure> {
         _ => None,
     };
     logging::init(log_file.as_deref())?;
-    if matches!(cli, Cli::FuseFilter) {
-        return Ok(cmd::filter::serve());
+    // These two need neither redan's directories nor the policy. `redan
+    // init` only writes into the current directory.
+    match cli {
+        Cli::FuseFilter => return Ok(cmd::filter::serve()),
+        Cli::Init { claude } => return cmd::init::run(claude).map(|()| 0),
+        _ => {}
     }
     let dirs = Dirs::current().map_err(|e| Failure::from(format!("error: {e}")))?;
     // `redan doctor` reports a broken policy instead of stopping on it.
     let policy = match cli {
-        Cli::Doctor { .. } | Cli::FuseFilter => None,
+        Cli::Doctor { .. } | Cli::FuseFilter | Cli::Init { .. } => None,
         _ => cmd::policy::load()?,
     };
 
@@ -470,12 +474,11 @@ fn run(cli: Cli) -> Result<i32, Failure> {
             follow,
             json,
         } => cmd::logs::run(session.as_deref(), follow, json, &dirs).map(|()| 0),
-        Cli::Init { claude } => cmd::init::run(claude).map(|()| 0),
         Cli::Login { agent, env } => Ok(cmd::login::run(&agent, env.as_deref(), &dirs)),
         Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref(), &dirs).map(|()| 0),
         Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref(), &dirs).map(|()| 0),
-        // Served above, before the directories it doesn't need.
-        Cli::FuseFilter => Ok(0),
+        // Served above, before the directories they don't need.
+        Cli::FuseFilter | Cli::Init { .. } => Ok(0),
         Cli::Sessions { action } => match action {
             None => {
                 cmd::session::list(&dirs);

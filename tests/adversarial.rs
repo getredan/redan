@@ -429,7 +429,6 @@ fn c01_all_dns_queries_resolve_to_gateway() {
         "evil.com",
         "attacker-controlled.example.org",
         "data.exfil.evil.com",
-        "a]b]c]d.evil.com", // weird but valid-ish
     ];
     for domain in &domains {
         let query = dns_query(domain, 1); // A record

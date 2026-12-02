@@ -27,18 +27,19 @@ impl Dirs {
     ///
     /// # Errors
     ///
-    /// Returns a message when `$HOME` isn't set or isn't absolute.
+    /// Returns a message when `$HOME` isn't an absolute UTF-8 path. An
+    /// `XDG_*` variable that isn't one is ignored like an unset one, since
+    /// the image path goes to libkrun as a string.
     pub fn from_env(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
-        let home = lookup("HOME")
-            .map(PathBuf::from)
-            .filter(|home| home.is_absolute())
-            .ok_or(
-                "$HOME isn't set, so redan can't find its config, state and image directories",
-            )?;
+        let usable = |path: &PathBuf| path.is_absolute() && path.to_str().is_some();
+        let home = lookup("HOME").map(PathBuf::from).filter(usable).ok_or(
+            "$HOME isn't set to an absolute path, so redan can't find its config, state \
+                 and image directories",
+        )?;
         let base = |var: &str, default: &str| {
             lookup(var)
                 .map(PathBuf::from)
-                .filter(|dir| dir.is_absolute())
+                .filter(usable)
                 .unwrap_or_else(|| home.join(default))
                 .join("redan")
         };
@@ -146,11 +147,30 @@ mod tests {
         assert_eq!(dirs.data(), Path::new("/home/you/.local/share/redan"));
     }
 
+    /// The image path goes to libkrun as a string, so a directory that isn't
+    /// UTF-8 would boot from a different path than the one redan checked.
+    #[test]
+    fn an_xdg_directory_that_is_not_utf8_is_ignored() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dirs = Dirs::from_env(|name| match name {
+            "HOME" => Some("/home/you".into()),
+            "XDG_DATA_HOME" => Some(OsString::from_vec(b"/tmp/redan-\xff".to_vec())),
+            _ => None,
+        })
+        .unwrap();
+
+        assert_eq!(dirs.data(), Path::new("/home/you/.local/share/redan"));
+    }
+
     #[test]
     fn redan_needs_an_absolute_home() {
         for vars in [&[][..], &[("HOME", "")], &[("HOME", "you")]] {
             let error = Dirs::from_env(lookup(vars)).unwrap_err();
-            assert!(error.contains("$HOME isn't set"), "{error}");
+            assert!(
+                error.contains("$HOME isn't set to an absolute path"),
+                "{error}"
+            );
         }
     }
 }

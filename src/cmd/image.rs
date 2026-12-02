@@ -85,18 +85,18 @@ pub(crate) fn update(name: &str, dirs: &Dirs) -> Result<(), Failure> {
     }
 
     let Some(meta) = redan::image_meta::ImageMeta::load(&path) else {
-        eprintln!("image '{name}' has no build metadata (cannot determine how it was built)");
         return Err(Failure::from(format!(
-            "  remove and rebuild manually: redan image remove {name}"
+            "image '{name}' has no build metadata (cannot determine how it was built)\n  \
+             remove and rebuild manually: redan image remove {name}"
         )));
     };
 
     eprintln!("updating image '{name}'...");
 
     if matches!(meta.source, redan::image_meta::ImageSource::Unknown) {
-        eprintln!("image '{name}' was built from an unknown source, cannot update");
         return Err(Failure::from(format!(
-            "  remove and rebuild manually: redan image remove {name}"
+            "image '{name}' was built from an unknown source, cannot update\n  \
+             remove and rebuild manually: redan image remove {name}"
         )));
     }
 

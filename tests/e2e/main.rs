@@ -431,6 +431,27 @@ fn guest_command_can_be_long_and_hold_any_text() {
     );
 }
 
+/// `image import --force` checks its source before it removes the image it
+/// would replace, so leaving out `--from` keeps the image.
+#[test]
+fn image_import_force_without_a_source_keeps_the_image() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("data/redan/images/kept/marker", "rootfs");
+
+    let out = sandbox.redan(
+        &["image", "import", "kept", "--force"],
+        &[("XDG_DATA_HOME", sandbox.path("data").into())],
+    );
+
+    assert!(!out.status.success(), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("specify --from"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    assert!(sandbox.path("data/redan/images/kept/marker").exists());
+}
+
 /// A `!` pattern in `[files]` would make a path redan keeps read-only, like
 /// the git hooks, writable again, so a repo can't ship one.
 #[test]

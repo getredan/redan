@@ -466,17 +466,11 @@ fn process_dns(
         let Ok((data, sender)) = sock.recv() else {
             continue;
         };
-        // Parse hostname first so we can allocate the per-host IP.
+        // Parse hostname first so we can allocate the per-host IP. A name
+        // that isn't a hostname gets no answer.
         let Some(hostname) = dns::query_hostname(data) else {
             continue;
         };
-        // The guest picks the name, and it reaches log lines, the audit log
-        // and, for SSH, your resolver. A name that isn't a hostname gets no
-        // answer.
-        if !host::is_name(&hostname) {
-            log::warn!("ignored a DNS query for {hostname:?}, which isn't a hostname");
-            continue;
-        }
         // localhost is handled inside dns::handle_query (always → 127.0.0.1).
         // For all other hostnames, allocate a unique IP from the host pool.
         let resolve_ip = if hostname.eq_ignore_ascii_case("localhost") {
