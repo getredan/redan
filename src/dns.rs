@@ -126,12 +126,11 @@ fn parse_qname(packet: &[u8], start: usize) -> Option<(String, usize)> {
         return None;
     }
 
+    // The guest picks the name, and it reaches log lines, the audit log and,
+    // for SSH, your resolver, so a name that isn't a hostname gets no answer.
+    // That also keeps it within 253 characters (RFC 1035 s2.3.4).
     let name = labels.join(".");
-    // RFC 1035 s2.3.4: total name length must not exceed 253 characters
-    if name.len() > 253 {
-        return None;
-    }
-    Some((name, pos))
+    crate::host::is_name(&name).then_some((name, pos))
 }
 
 /// DNS name compression pointer to the question name at byte offset 12.
@@ -262,6 +261,24 @@ mod tests {
         assert_eq!(hostname, "localhost");
         let ip_offset = response.len() - 4;
         assert_eq!(&response[ip_offset..], &[127, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_hostname_gets_no_answer() {
+        for name in [
+            "a]b.example.com",
+            "esc\x1b[2J.example.com",
+            "10.0.0.5",
+            "a b.example",
+        ] {
+            let query = build_query(1, name, 1);
+            assert_eq!(query_hostname(&query), None, "{name:?}");
+            assert_eq!(
+                handle_query(&query, Ipv4Address::new(192, 168, 127, 1)),
+                None,
+                "{name:?}"
+            );
+        }
     }
 
     #[test]
