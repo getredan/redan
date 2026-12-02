@@ -19,10 +19,11 @@ pub struct Project {
 
 /// The environment variables host git gets.
 ///
-/// That's enough to find git itself and your global config, whose `insteadOf` rules can be what turns a short remote
-/// into the URL a policy protects. A `GIT_DIR`, `GIT_WORK_TREE` or
-/// `GIT_CONFIG_*` left in your shell by a script or another tool would show
-/// git another repository or config than the checkout's own.
+/// That's enough to find git itself and your global config, whose
+/// `insteadOf` rules can be what turns a short remote into the URL a policy
+/// protects. A `GIT_DIR`, `GIT_WORK_TREE` or `GIT_CONFIG_*` left in your
+/// shell by a script or another tool would show git another repository or
+/// config than the checkout's own.
 const GIT_ENV: &[&str] = &["PATH", "HOME", "XDG_CONFIG_HOME"];
 
 /// Run host git in `dir` with `args`. `core.fsmonitor` is off, since a
@@ -112,9 +113,9 @@ fn remotes_of(dir: &Path) -> Result<Vec<String>, String> {
 
 /// Every URL git would fetch from or push to for `toplevel`.
 ///
-/// That's each remote's fetch and push URLs as `git remote get-url` expands them, so an
-/// `insteadOf` shortcut can't hide the real host, and the URL of every
-/// submodule that's been initialized, whose files are in the checkout.
+/// That's each remote's fetch and push URLs as `git remote get-url` expands
+/// them, so an `insteadOf` shortcut can't hide the real host, and the URL of
+/// every submodule that's been initialized, whose files are in the checkout.
 ///
 /// # Errors
 ///
