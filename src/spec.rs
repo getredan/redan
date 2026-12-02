@@ -48,6 +48,13 @@ impl FromStr for SecretSpec {
         if env.len() > 256 {
             return Err("env name too long (max 256 bytes)".into());
         }
+        if env.starts_with(|c: char| c.is_ascii_digit())
+            || !env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!(
+                "env names are letters, digits and underscores, got {env:?}"
+            ));
+        }
         Ok(Self {
             env: env.to_string(),
             value: Zeroizing::new(value.to_string()),
@@ -193,6 +200,22 @@ mod tests {
             long.parse::<SecretSpec>().unwrap_err(),
             "env name too long (max 256 bytes)"
         );
+    }
+
+    /// The name ends up in the guest's environment and in log lines, so a
+    /// newline in it could add a variable or a fake log line.
+    #[test]
+    fn a_secret_spec_name_is_an_env_var_name() {
+        for name in ["A\nB", "A B", "1KEY", "KEY-NAME"] {
+            let err = format!("{name}=v:h").parse::<SecretSpec>().unwrap_err();
+            assert!(err.starts_with("env names are"), "{name:?}: {err}");
+        }
+        for name in ["KEY", "_key", "Key_2"] {
+            assert!(
+                format!("{name}=v:h").parse::<SecretSpec>().is_ok(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
