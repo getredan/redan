@@ -13,7 +13,9 @@ pub(crate) mod trust;
 
 /// Why a subcommand failed, as the line you see. `main` prints it to stderr
 /// and exits with status 1, so whatever a handler holds is dropped on the
-/// way out, like a mounted filter or a raw terminal.
+/// way out, like a mounted filter. The terminal isn't restored yet when a
+/// session fails after boot, see
+/// <https://github.com/getredan/redan/issues/146>.
 #[derive(Debug)]
 pub(crate) struct Failure(String);
 

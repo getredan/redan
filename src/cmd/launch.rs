@@ -460,9 +460,9 @@ pub(crate) struct RunArgs {
     pub(crate) extra: Vec<String>,
 }
 
-/// Resolve which agent `redan run` should launch. Exits with a helpful
-/// message if the slug is unknown, the agent lacks credentials, or no
-/// agent could be auto-detected.
+/// Resolve which agent `redan run` should launch. Fails with a message
+/// saying what to do if the slug is unknown, the agent lacks credentials, or
+/// no agent could be auto-detected.
 fn resolve_run_target(
     agent: Option<&str>,
     dirs: &Dirs,

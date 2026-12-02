@@ -95,7 +95,7 @@ pub(crate) fn run(
         return Err(Failure::from(format!("invalid session ID: {session_id}")));
     }
     let mut meta = if existing_session.is_some() {
-        // Daemon mode: reload existing metadata (written by exec_detached)
+        // Daemon mode: reload existing metadata (written by `cmd::daemon::spawn`)
         let meta_path = session::session_dir(&session_id, dirs).join("meta.json");
         let json = std::fs::read_to_string(&meta_path).map_err(|e| {
             Failure::from(format!(
@@ -783,8 +783,8 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
 }
 
 /// Start the project filter for the mount `tag` of `host_path`, with the
-/// built-in read-only list and the session's `[files]` rules. Exits the
-/// process if it can't, since the session must not see the directory
+/// built-in read-only list and the session's `[files]` rules. If it can't,
+/// the session doesn't start, since it must not see the directory
 /// unfiltered.
 fn start_filter(
     session_id: &str,
