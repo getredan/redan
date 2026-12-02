@@ -87,7 +87,8 @@ pub fn progress(data: &[u8], max_body: usize) -> Progress {
 }
 
 /// The head of a request: its line and headers, and where its body starts.
-#[derive(Debug)]
+/// It holds header values like `Authorization` verbatim, so it has no
+/// `Debug`.
 pub struct RequestHead<'a> {
     method: &'a str,
     target: &'a str,
