@@ -27,8 +27,9 @@ happens are listed at the end.
   through a VM, a real terminal or the process environment, split the decision
   from the I/O: a pure function that takes plain values (`&[u8]`, `&str`,
   `&Path`, a parsed config) and returns a decision, and a thin shell that does
-  the I/O. The proxy's checks are the model: `is_git_push(&[u8])` is unit
-  tested, and `tls_connection_thread` only calls it.
+  the I/O. The proxy's checks are the model: `screen` takes the request
+  bytes and returns the first refusal, and `tls_connection_thread` only acts
+  on it.
 - **One direction of dependencies.** Draw the module graph. Library modules
   shouldn't reach back into `cmd/` or `main.rs`, and low-level modules
   (`net`, `dns`, `tls`, `secret`) shouldn't know about config files, sessions
@@ -118,8 +119,8 @@ happens are listed at the end.
 
 Don't trade readability for fewer lines, don't merge unrelated concerns into
 one function, and keep an abstraction that names a real domain concept even
-when it's small. Security checks stay explicit at their call site, so a
-reader of `tls_connection_thread` sees every refusal in order.
+when it's small. Security checks stay explicit and in one place, so a
+reader of `screen` sees every refusal in order.
 
 ## Where redan's rules win
 
