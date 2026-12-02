@@ -1793,19 +1793,19 @@ mod tests {
         let headers = "X-Pad: v\r\n".repeat(http::MAX_HEADERS);
         let too_many = format!("GET / HTTP/1.1\r\nHost: api.example.com\r\n{headers}\r\n");
 
-        assert_eq!(
-            screen(too_many.as_bytes(), "api.example.com", false, &[]),
-            Err(Refusal::TooManyHeaders)
-        );
-        assert_eq!(
-            screen(
-                b"\x16\x03\x01 not http\r\n\r\n",
-                "api.example.com",
-                false,
-                &[]
-            ),
-            Err(Refusal::Malformed)
-        );
+        let refusal = screen(too_many.as_bytes(), "api.example.com", false, &[]).unwrap_err();
+        assert_eq!(refusal, Refusal::TooManyHeaders);
+        assert_eq!(refusal.status(), "431 Request Header Fields Too Large");
+
+        let refusal = screen(
+            b"\x16\x03\x01 not http\r\n\r\n",
+            "api.example.com",
+            false,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(refusal, Refusal::Malformed);
+        assert_eq!(refusal.status(), "400 Bad Request");
     }
 
     // --- write_scrubbed_chunk overlap tests ---
