@@ -420,8 +420,6 @@ fn policy_mounts_the_git_toplevel() {
     );
 }
 
-/// A repository whose remote the policy protects isn't mounted, and neither
-/// is a directory holding several checkouts.
 /// The policy reads the checkout's remotes with git, and git takes its
 /// repository from `GIT_DIR` before anything else. A decoy there mustn't
 /// hide the protected remote of the checkout you're in.
@@ -466,6 +464,8 @@ fn policy_reads_the_checkouts_own_remotes_whatever_git_dir_says() {
     );
 }
 
+/// A repository whose remote the policy protects isn't mounted, and neither
+/// is a directory holding several checkouts.
 #[test]
 fn policy_refuses_protected_and_nested_repositories() {
     let sandbox = agent_sandbox(&format!(
