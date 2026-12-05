@@ -330,14 +330,13 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                 ConnKind::TcpForward { host_port }
                             }
                             BacklogKind::Ssh => {
-                                let dest_ip = sock.local_endpoint().and_then(|ep| {
-                                    if let smoltcp::wire::IpAddress::Ipv4(ip) = ep.addr {
-                                        Some(ip)
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let hostname = dest_ip.and_then(|ip| host_map.hostname_for_ip(ip));
+                                let hostname = if let Some(ep) = sock.local_endpoint()
+                                    && let smoltcp::wire::IpAddress::Ipv4(ip) = ep.addr
+                                {
+                                    host_map.hostname_for_ip(ip)
+                                } else {
+                                    None
+                                };
 
                                 if let Some(h) = hostname {
                                     // Allowlist check for SSH (no SNI available).
@@ -409,10 +408,10 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
     }
 
     // Return discovered hosts (empty if not in discover mode)
-    discovered
-        .lock()
-        .map(|hosts| hosts.iter().cloned().collect())
-        .unwrap_or_default()
+    let Ok(hosts) = discovered.lock() else {
+        return Vec::new();
+    };
+    hosts.iter().cloned().collect()
 }
 
 /// What kind of traffic a listener expects.
@@ -1254,7 +1253,6 @@ fn tcp_forward_thread(
     let mut upstream_w = upstream;
 
     // Upstream -> guest
-    let port_copy = host_port;
     let read_thread = std::thread::spawn(move || {
         let mut buf = vec![0u8; 16384];
         loop {
@@ -1267,7 +1265,7 @@ fn tcp_forward_thread(
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
                 Err(e) => {
-                    log::debug!("TCP forward upstream read error for port {port_copy}: {e}");
+                    log::debug!("TCP forward upstream read error for port {host_port}: {e}");
                     break;
                 }
             }
@@ -1467,13 +1465,9 @@ fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
-        let hex = |offset: usize| {
-            bytes
-                .get(i.saturating_add(offset))
-                .and_then(|d| char::from(*d).to_digit(16))
-        };
         if b == b'%'
-            && let (Some(high), Some(low)) = (hex(1), hex(2))
+            && let Some(high) = hex_digit_at(bytes, i.saturating_add(1))
+            && let Some(low) = hex_digit_at(bytes, i.saturating_add(2))
             && let Ok(decoded) = u8::try_from(high * 16 + low)
         {
             out.push(decoded.to_ascii_lowercase());
@@ -1484,6 +1478,13 @@ fn percent_decode_lowercase(bytes: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The value of the hex digit at `bytes[index]`, or `None` if there's no
+/// byte there or it isn't a hex digit.
+fn hex_digit_at(bytes: &[u8], index: usize) -> Option<u32> {
+    let byte = bytes.get(index)?;
+    char::from(*byte).to_digit(16)
 }
 
 fn rewrite_connection_close(data: &[u8]) -> Vec<u8> {

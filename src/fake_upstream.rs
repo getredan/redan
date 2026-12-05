@@ -63,15 +63,10 @@ impl FakeUpstream {
 
         let leaf_key = KeyPair::generate().map_err(|e| e.to_string())?;
         let mut leaf_params = CertificateParams::default();
-        leaf_params.subject_alt_names = hosts
-            .iter()
-            .map(|host| {
-                (*host)
-                    .try_into()
-                    .map(SanType::DnsName)
-                    .map_err(|e| format!("{host:?}: {e}"))
-            })
-            .collect::<Result<_, _>>()?;
+        for host in hosts {
+            let name = (*host).try_into().map_err(|e| format!("{host:?}: {e}"))?;
+            leaf_params.subject_alt_names.push(SanType::DnsName(name));
+        }
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         leaf_params.use_authority_key_identifier_extension = true;
         let leaf = leaf_params
@@ -187,12 +182,18 @@ fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut req = httparse::Request::new(&mut headers);
         if let Ok(httparse::Status::Complete(head_len)) = req.parse(&data) {
-            let body_len: usize = req
+            let content_length = req
                 .headers
                 .iter()
-                .find(|header| header.name.eq_ignore_ascii_case("content-length"))
-                .and_then(|header| std::str::from_utf8(header.value).ok()?.parse().ok())
-                .unwrap_or(0);
+                .find(|header| header.name.eq_ignore_ascii_case("content-length"));
+            let body_len: usize = if let Some(header) = content_length
+                && let Ok(value) = std::str::from_utf8(header.value)
+                && let Ok(length) = value.parse()
+            {
+                length
+            } else {
+                0
+            };
             break (head_len, body_len);
         }
     };
