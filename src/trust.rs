@@ -220,7 +220,8 @@ pub fn config_dir(path: &Path) -> &Path {
 }
 
 /// The store key for the config at `path`: its directory, canonicalized,
-/// plus its own file name, or `None` if the directory can't resolve.
+/// plus its own file name, or `None` if the directory can't resolve or the
+/// path isn't UTF-8, since a lossy conversion would give two paths one key.
 ///
 /// The file itself isn't resolved, so a `redan.toml` that links to a config
 /// trusted elsewhere has a key of its own and doesn't share that config's
@@ -228,14 +229,12 @@ pub fn config_dir(path: &Path) -> &Path {
 /// key records always had.
 fn trust_key(path: &Path) -> Option<String> {
     let name = path.file_name()?;
-    Some(
-        config_dir(path)
-            .canonicalize()
-            .ok()?
-            .join(name)
-            .to_string_lossy()
-            .into_owned(),
-    )
+    config_dir(path)
+        .canonicalize()
+        .ok()?
+        .join(name)
+        .to_str()
+        .map(str::to_owned)
 }
 
 fn read_store(store_path: &Path) -> Store {
@@ -420,6 +419,26 @@ mod tests {
         // An edit (e.g. by the guest agent) changes the bytes -> not trusted.
         write(&cfg, "image = \"x\"\nrootfs = \"/\"\n");
         assert!(!is_trusted_in(&store, &cfg, &std::fs::read(&cfg).unwrap()));
+    }
+
+    /// Two directory names that differ only in bytes that aren't UTF-8 would
+    /// read the same after a lossy conversion, so neither gets a record.
+    #[test]
+    fn a_config_in_a_directory_that_is_not_utf8_is_never_trusted() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust.json");
+        let [trusted, other] =
+            [b"p\xff", b"p\xfe"].map(|name| dir.path().join(std::ffi::OsStr::from_bytes(name)));
+        for project in [&trusted, &other] {
+            std::fs::create_dir(project).unwrap();
+            write(&project.join("redan.toml"), "image = \"test\"\n");
+        }
+        let content = std::fs::read(trusted.join("redan.toml")).unwrap();
+
+        assert!(trust_in(&store, &trusted.join("redan.toml"), &content).is_err());
+        assert!(!is_trusted_in(&store, &other.join("redan.toml"), &content));
     }
 
     /// A `redan.toml` that links to another project's trusted config has to
