@@ -35,12 +35,16 @@ impl<'a> SecretRef<'a> {
     /// literal value.
     #[must_use]
     pub fn parse(value: &'a str) -> Self {
-        value
-            .strip_prefix("env://")
-            .map(Self::Env)
-            .or_else(|| value.strip_prefix("credential://").map(Self::Credential))
-            .or_else(|| value.strip_prefix("vault://").map(Self::Vault))
-            .unwrap_or(Self::Literal(value))
+        if let Some(var) = value.strip_prefix("env://") {
+            return Self::Env(var);
+        }
+        if let Some(name) = value.strip_prefix("credential://") {
+            return Self::Credential(name);
+        }
+        if let Some(reference) = value.strip_prefix("vault://") {
+            return Self::Vault(reference);
+        }
+        Self::Literal(value)
     }
 
     /// The name of the source, for messages: `literal`, `env`, `credential`
@@ -247,12 +251,14 @@ impl Vault {
         let addr =
             std::env::var("VAULT_ADDR").unwrap_or_else(|_| "http://127.0.0.1:8200".to_string());
 
-        let token = std::env::var("VAULT_TOKEN").or_else(|_| {
+        let token = if let Ok(token) = std::env::var("VAULT_TOKEN") {
+            token
+        } else {
             let home = std::env::var("HOME")
                 .map_err(|_| io::Error::new(io::ErrorKind::NotFound, "$HOME not set"))?;
-            std::fs::read_to_string(format!("{home}/.vault-token"))
-                .map(|token| token.trim().to_string())
-        })?;
+            let token = std::fs::read_to_string(format!("{home}/.vault-token"))?;
+            token.trim().to_string()
+        };
 
         if token.is_empty() {
             return Err(io::Error::new(
@@ -306,10 +312,8 @@ impl Vault {
         // Vault KV v2: GET /v1/secret/data/<path>
         // The mount point is "secret" by default. If the path already
         // starts with the mount, the user can use the full API path.
-        let api_path = path.strip_prefix("secret/").map_or_else(
-            || format!("secret/data/{path}"),
-            |rest| format!("secret/data/{rest}"),
-        );
+        let path_in_mount = path.strip_prefix("secret/").unwrap_or(path);
+        let api_path = format!("secret/data/{path_in_mount}");
 
         let url = format!("{}/v1/{api_path}", self.addr);
 

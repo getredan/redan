@@ -31,15 +31,15 @@ impl Dirs {
     /// `XDG_*` variable that isn't one is ignored like an unset one, since
     /// the image path goes to libkrun as a string.
     pub fn from_env(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
-        let usable = |path: &PathBuf| path.is_absolute() && path.to_str().is_some();
-        let home = lookup("HOME").map(PathBuf::from).filter(usable).ok_or(
-            "$HOME isn't set to an absolute path, so redan can't find its config, state \
-                 and image directories",
-        )?;
+        let Some(home) = usable_path(lookup("HOME")) else {
+            return Err(
+                "$HOME isn't set to an absolute path, so redan can't find its config, \
+                 state and image directories"
+                    .into(),
+            );
+        };
         let base = |var: &str, default: &str| {
-            lookup(var)
-                .map(PathBuf::from)
-                .filter(usable)
+            usable_path(lookup(var))
                 .unwrap_or_else(|| home.join(default))
                 .join("redan")
         };
@@ -90,6 +90,16 @@ impl Dirs {
     #[must_use]
     pub fn cache(&self) -> &Path {
         &self.cache
+    }
+}
+
+/// `value` as a path, or `None` when it's unset, relative or not UTF-8.
+fn usable_path(value: Option<OsString>) -> Option<PathBuf> {
+    let path = PathBuf::from(value?);
+    if path.is_absolute() && path.to_str().is_some() {
+        Some(path)
+    } else {
+        None
     }
 }
 

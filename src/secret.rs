@@ -308,25 +308,34 @@ pub fn misdirected_secret<'a>(
     hostname: &str,
     secrets: &'a [SecretBinding],
 ) -> Option<&'a SecretBinding> {
-    let contains = |haystack: &[u8], needle: &[u8]| {
-        !needle.is_empty()
-            && haystack
-                .windows(needle.len())
-                .any(|window| window == needle)
-    };
     let basic = basic_credentials(request);
-    secrets
-        .iter()
-        .filter(|secret| {
-            !secret
-                .allowed_hosts()
-                .iter()
-                .any(|host| host.eq_ignore_ascii_case(hostname))
-        })
-        .find(|secret| {
-            let value = secret.real_value().as_bytes();
-            contains(request, value) || basic.iter().any(|decoded| contains(decoded, value))
-        })
+    for secret in secrets {
+        if secret
+            .allowed_hosts()
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(hostname))
+        {
+            continue;
+        }
+        let value = secret.real_value().as_bytes();
+        if contains(request, value) {
+            return Some(secret);
+        }
+        for decoded in &basic {
+            if contains(decoded, value) {
+                return Some(secret);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `needle` occurs in `haystack`. An empty needle never does.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// The decoded credentials of every `Authorization: Basic` header in

@@ -280,9 +280,8 @@ fn is_trusted_in(store_path: &Path, config_path: &Path, content: &[u8]) -> bool 
     let Some(key) = trust_key(config_path) else {
         return false;
     };
-    read_store(store_path)
-        .get(&key)
-        .is_some_and(|stored| *stored == fingerprint(content))
+    let store = read_store(store_path);
+    store.get(&key) == Some(&fingerprint(content))
 }
 
 fn trust_in(store_path: &Path, config_path: &Path, content: &[u8]) -> io::Result<()> {
