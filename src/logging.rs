@@ -41,8 +41,17 @@ pub(crate) fn init(log_file: Option<&str>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Redirect stderr to a log file (for interactive mode).
-pub(crate) fn redirect_logs_to_file(path: &std::path::Path) {
+/// Redirect stderr to a log file, and return a copy of the stderr it
+/// replaced, so what the session reports at its end still reaches your
+/// terminal.
+pub(crate) fn redirect_logs_to_file(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::AsFd as _;
+
+    let terminal = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .ok()
+        .map(std::fs::File::from);
     if let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -51,4 +60,5 @@ pub(crate) fn redirect_logs_to_file(path: &std::path::Path) {
     {
         eprintln!("cannot redirect stderr to the session log: {e}");
     }
+    terminal
 }

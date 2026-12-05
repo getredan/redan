@@ -606,6 +606,32 @@ fn trusting_a_config_elsewhere_shows_its_out_of_tree_mounts() {
     );
 }
 
+/// `--discover` lets the guest reach any host and ends with the hosts it
+/// used, as a `[network]` block. In a terminal redan's logs go to the
+/// session's `redan.log`, and the report still has to land on your screen.
+#[test]
+fn discover_report_shows_in_a_terminal() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        r#"
+image = "test"
+command = "wget -q -T 10 -O /dev/null https://example.com/"
+timeout = 60
+"#,
+    );
+
+    let out = sandbox.redan_in_terminal(&["exec", "--discover"], "");
+
+    let output = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", sandbox.explain(&out));
+    assert!(
+        output.contains("Suggested redan.toml:") && output.contains("\"example.com\","),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.
