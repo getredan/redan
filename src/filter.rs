@@ -153,11 +153,11 @@ fn base_glob(pattern: &str) -> String {
 }
 
 /// A set of `(pattern, glob)` pairs. Errors name the pattern as you wrote it.
-fn glob_set<'a>(globs: impl IntoIterator<Item = (&'a str, String)>) -> Result<GlobSet, String> {
+fn glob_set(globs: &[(&str, String)]) -> Result<GlobSet, String> {
     let mut builder = GlobSetBuilder::new();
     for (pattern, glob) in globs {
         builder.add(
-            GlobBuilder::new(&glob)
+            GlobBuilder::new(glob)
                 .literal_separator(true)
                 .build()
                 .map_err(|e| format!("invalid pattern {pattern:?}: {}", e.kind()))?,
@@ -172,6 +172,21 @@ fn with_children(pattern: &str) -> [(&str, String); 2] {
     [(pattern, format!("{base}/**")), (pattern, base)]
 }
 
+/// The globs for the directories above what a pattern matches. A leading
+/// `**` is left out, since it matches every directory.
+fn parents_of(pattern: &str) -> Vec<(&str, String)> {
+    let base = base_glob(pattern);
+    let parts: Vec<&str> = base.split('/').collect();
+    let mut parents = Vec::new();
+    for n in 1..parts.len() {
+        let parent = parts[..n].join("/");
+        if parent != "**" {
+            parents.push((pattern, parent));
+        }
+    }
+    parents
+}
+
 impl Rules {
     /// Rules for `hide` and `read_only` patterns.
     ///
@@ -179,30 +194,27 @@ impl Rules {
     ///
     /// Returns a message naming the pattern if one isn't a valid glob.
     pub fn new(hide: &[String], read_only: &[String]) -> Result<Self, String> {
-        let (writable, read_only): (Vec<&String>, Vec<&String>) = read_only
-            .iter()
-            .partition(|pattern| pattern.starts_with('!'));
-        let parents = hide
-            .iter()
-            .chain(read_only.iter().copied())
-            .flat_map(|pattern| {
-                let base = base_glob(pattern);
-                let parts: Vec<&str> = base.split('/').collect();
-                (1..parts.len())
-                    .map(|n| parts[..n].join("/"))
-                    .filter(|parent| parent != "**")
-                    .map(|parent| (pattern.as_str(), parent))
-                    .collect::<Vec<_>>()
-            });
+        let mut hide_globs = Vec::new();
+        let mut read_only_globs = Vec::new();
+        let mut writable_globs = Vec::new();
+        let mut parent_globs = Vec::new();
+        for pattern in hide {
+            hide_globs.extend(with_children(pattern));
+            parent_globs.extend(parents_of(pattern));
+        }
+        for pattern in read_only {
+            if let Some(writable) = pattern.strip_prefix('!') {
+                writable_globs.extend(with_children(writable));
+            } else {
+                read_only_globs.extend(with_children(pattern));
+                parent_globs.extend(parents_of(pattern));
+            }
+        }
         Ok(Self {
-            hide: glob_set(hide.iter().flat_map(|p| with_children(p)))?,
-            read_only: glob_set(read_only.iter().flat_map(|p| with_children(p)))?,
-            writable: glob_set(
-                writable
-                    .iter()
-                    .flat_map(|p| with_children(p.strip_prefix('!').unwrap_or(p))),
-            )?,
-            parents: glob_set(parents)?,
+            hide: glob_set(&hide_globs)?,
+            read_only: glob_set(&read_only_globs)?,
+            writable: glob_set(&writable_globs)?,
+            parents: glob_set(&parent_globs)?,
         })
     }
 
@@ -379,15 +391,13 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
 
     /// Record a lookup the kernel now holds on `inode`, known as `path`.
     fn remember(&self, inode: u64, path: String) {
-        self.known
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(inode)
-            .and_modify(|known| {
-                known.path.clone_from(&path);
-                known.lookups += 1;
-            })
-            .or_insert(Known { path, lookups: 1 });
+        let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = known.get_mut(&inode) {
+            entry.path = path;
+            entry.lookups += 1;
+        } else {
+            known.insert(inode, Known { path, lookups: 1 });
+        }
     }
 
     fn forget_lookups(&self, inode: u64, count: u64) {
@@ -454,9 +464,9 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
         };
         let mut known = self.known.write().unwrap_or_else(PoisonError::into_inner);
         for entry in known.values_mut() {
-            let moved = rename(&entry.path, old, new)
-                .or_else(|| exchange.then(|| rename(&entry.path, new, old)).flatten());
-            if let Some(moved) = moved {
+            if let Some(moved) = rename(&entry.path, old, new) {
+                entry.path = moved;
+            } else if exchange && let Some(moved) = rename(&entry.path, new, old) {
                 entry.path = moved;
             }
         }
@@ -482,24 +492,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
             self.report(path, "symlink", "read_only");
             return Err(err(libc::EACCES));
         }
-        let resolved = target.to_str().ok().and_then(|target| {
-            if target.starts_with('/') {
-                return None;
-            }
-            let mut parts: Vec<&str> = path.split('/').collect();
-            parts.pop();
-            for part in target.split('/') {
-                match part {
-                    "" | "." => {}
-                    ".." => {
-                        parts.pop()?;
-                    }
-                    name => parts.push(name),
-                }
-            }
-            Some(parts.join("/"))
-        });
-        match resolved {
+        match link_target(path, target) {
             Some(resolved) if !self.rules.hidden(&resolved) && !self.rules.fixed(&resolved) => {
                 Ok(())
             }
@@ -509,6 +502,28 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
             }
         }
     }
+}
+
+/// Where a symlink at `path` to `target` points, relative to the root.
+/// `None` for a target that isn't UTF-8, is absolute or climbs out of the
+/// share.
+fn link_target(path: &str, target: &CStr) -> Option<String> {
+    let target = target.to_str().ok()?;
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = path.split('/').collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// Whether `path` is inside a `.git` directory.
@@ -674,8 +689,12 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         }
         // A moved symlink resolves from its new place.
         if let Ok(entry) = self.inner.lookup(ctx, olddir, oldname) {
-            let target = (entry.attr.st_mode & libc::S_IFMT == libc::S_IFLNK)
-                .then(|| self.inner.readlink(ctx, entry.inode));
+            let is_link = entry.attr.st_mode & libc::S_IFMT == libc::S_IFLNK;
+            let target = if is_link {
+                Some(self.inner.readlink(ctx, entry.inode))
+            } else {
+                None
+            };
             self.inner.forget(ctx, entry.inode, 1);
             if let Some(target) = target {
                 let target = std::ffi::CString::new(target?).map_err(|_| err(libc::EINVAL))?;
@@ -1023,9 +1042,9 @@ mod tests {
     use super::*;
 
     fn rules(hide: &[&str], read_only: &[&str]) -> Rules {
-        let owned =
-            |patterns: &[&str]| patterns.iter().map(ToString::to_string).collect::<Vec<_>>();
-        Rules::new(&owned(hide), &owned(read_only)).unwrap()
+        let hide: Vec<String> = hide.iter().map(ToString::to_string).collect();
+        let read_only: Vec<String> = read_only.iter().map(ToString::to_string).collect();
+        Rules::new(&hide, &read_only).unwrap()
     }
 
     #[test]

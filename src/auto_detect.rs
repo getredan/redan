@@ -336,39 +336,46 @@ fn resolve_auth(
     env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
 ) -> Option<ResolvedAuth> {
-    let exported = agent.auth.iter().find(|method| {
-        matches!(method, AuthMethod::EnvSecret { env_var, .. }
-            if env(env_var).is_some_and(|v| !v.trim().is_empty()))
-    });
-    if let Some(method) = exported {
-        return Some(ResolvedAuth {
-            method,
-            host_dir: None,
-            stored: false,
-        });
-    }
-    agent.auth.iter().find_map(|method| match method {
-        AuthMethod::EnvSecret { env_var, .. } => {
-            let stored = home.is_some_and(|home| {
-                crate::provider::credentials_dir(home)
-                    .join(env_var)
-                    .exists()
-            });
-            stored.then_some(ResolvedAuth {
+    for method in agent.auth {
+        if let AuthMethod::EnvSecret { env_var, .. } = method
+            && env(env_var).is_some_and(|v| !v.trim().is_empty())
+        {
+            return Some(ResolvedAuth {
                 method,
                 host_dir: None,
-                stored,
-            })
-        }
-        AuthMethod::StagedFiles { dir, probe, .. } => {
-            let dir = home?.join(dir);
-            dir.join(probe).exists().then_some(ResolvedAuth {
-                method,
-                host_dir: Some(dir),
                 stored: false,
-            })
+            });
         }
-    })
+    }
+    // A stored credential and a staged file are both found under `$HOME`.
+    let home = home?;
+    for method in agent.auth {
+        match method {
+            AuthMethod::EnvSecret { env_var, .. } => {
+                if crate::provider::credentials_dir(home)
+                    .join(env_var)
+                    .exists()
+                {
+                    return Some(ResolvedAuth {
+                        method,
+                        host_dir: None,
+                        stored: true,
+                    });
+                }
+            }
+            AuthMethod::StagedFiles { dir, probe, .. } => {
+                let dir = home.join(dir);
+                if dir.join(probe).exists() {
+                    return Some(ResolvedAuth {
+                        method,
+                        host_dir: Some(dir),
+                        stored: false,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +623,13 @@ mod tests {
 
     /// An env lookup returning `val` for `name` and nothing else.
     fn only(name: &'static str, val: &'static str) -> impl Fn(&str) -> Option<String> {
-        move |var| (var == name).then(|| val.to_string())
+        move |var| {
+            if var == name {
+                Some(val.to_string())
+            } else {
+                None
+            }
+        }
     }
 
     /// The env var of a resolved `EnvSecret` method, if any.
@@ -958,11 +971,16 @@ mod tests {
 
     #[test]
     fn resolve_unknown_slug_errors() {
+        let dirs = Dirs::from_env(|var| {
+            if var == "HOME" {
+                Some("/home/you".into())
+            } else {
+                None
+            }
+        })
+        .unwrap();
         assert!(matches!(
-            resolve_by_slug(
-                "nope",
-                &Dirs::from_env(|var| (var == "HOME").then(|| "/home/you".into())).unwrap()
-            ),
+            resolve_by_slug("nope", &dirs),
             Err(ResolveError::Unknown)
         ));
     }
