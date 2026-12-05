@@ -800,12 +800,12 @@ fn bad_secret_mount_or_forward_is_refused_before_the_session() {
 
     for (config, flags, error) in cases {
         sandbox.write("project/redan.toml", &format!("{base}{config}"));
-        for detach in [&[][..], &["--detach"]] {
-            let args: Vec<&str> = std::iter::once(&"exec")
-                .chain(detach)
-                .chain(flags)
-                .copied()
-                .collect();
+        for detach in [false, true] {
+            let mut args = vec!["exec"];
+            if detach {
+                args.push("--detach");
+            }
+            args.extend(flags);
             let out = sandbox.redan(&args, &[]);
 
             assert_eq!(
