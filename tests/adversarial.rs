@@ -10,8 +10,8 @@
 //!   adversarial inputs. No VM needed.
 //! - **Integration**: test properties requiring the smoltcp stack or
 //!   multiple components. No VM needed.
-//! - **VM black-box**: full chain tests requiring libkrun + KVM.
-//!   `#[ignore]` until implemented (see g01-g03).
+//! - **VM black-box**: `tests/e2e/` runs the `redan` binary end to end,
+//!   and checks from the guest's side that it only sees placeholders.
 //!
 //! ## Security model under test
 //!
@@ -929,43 +929,4 @@ fn h06_scrub_does_not_catch_gzip_compressed_secret() {
         count, 0,
         "gzip-compressed secrets NOT caught (known limitation, mitigated by Accept-Encoding stripping)"
     );
-}
-
-//
-// These require libkrun + KVM. Each test boots a VM and verifies security
-// properties from the guest's perspective. Ignored until implemented.
-
-/// Guest env var contains placeholder, not real secret.
-///
-/// Verifies the fundamental contract: the guest never sees real values.
-#[test]
-#[ignore = "requires KVM + rootfs"]
-fn g01_guest_env_contains_placeholder_not_secret() {
-    // Test script: echo $ANTHROPIC_API_KEY
-    // Expected: prints redan_ph_anthropic_api_key_<hex>, NOT sk-ant-...
-    todo!("VM integration test");
-}
-
-/// Guest cannot read host files outside mounted directories.
-///
-/// CWE-22: Improper Limitation of a Pathname to a Restricted Directory.
-#[test]
-#[ignore = "requires KVM + rootfs"]
-fn g02_guest_cannot_read_host_ssh_keys() {
-    // Test script: cat /root/.ssh/id_ed25519; echo $?
-    // Expected: exit 1 (ENOENT)
-    todo!("VM integration test");
-}
-
-/// Guest curl to non-allowed host does not carry secrets.
-///
-/// Even if the guest connects to evil.com through our proxy, the proxy
-/// only injects secrets for allowed hosts. The request goes through
-/// but without secret values.
-#[test]
-#[ignore = "requires KVM + rootfs"]
-fn g03_curl_to_evil_host_carries_no_secrets() {
-    // Test script: curl -s https://httpbin.org/headers | grep -c "ghp_"
-    // Expected: 0 (no real secret in request, httpbin echoes headers)
-    todo!("VM integration test");
 }
