@@ -188,7 +188,7 @@ pub const fn decide(needs_trust: bool, already_trusted: bool, interactive: bool)
 
 // --- Trust store ---
 
-/// canonical config path -> `"sha256:<hex>"` of the trusted contents.
+/// [`trust_key`] of a config -> `"sha256:<hex>"` of the trusted contents.
 type Store = BTreeMap<String, String>;
 
 const STORE_FILE: &str = "trust.json";
@@ -210,11 +210,31 @@ pub fn fingerprint(content: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-/// Canonical absolute path as the store key, or `None` if it can't resolve.
-fn canonical_key(path: &Path) -> Option<String> {
-    path.canonicalize()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
+/// The directory a config's relative paths are read from and its mounts
+/// judged against: the one it sits in.
+#[must_use]
+pub fn config_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// The store key for the config at `path`: its directory, canonicalized,
+/// plus its own file name, or `None` if the directory can't resolve or the
+/// path isn't UTF-8, since a lossy conversion would give two paths one key.
+///
+/// The file itself isn't resolved, so a `redan.toml` that links to a config
+/// trusted elsewhere has a key of its own and doesn't share that config's
+/// record. For a config that isn't a link, this is its canonical path, the
+/// key records always had.
+fn trust_key(path: &Path) -> Option<String> {
+    let name = path.file_name()?;
+    config_dir(path)
+        .canonicalize()
+        .ok()?
+        .join(name)
+        .to_str()
+        .map(str::to_owned)
 }
 
 fn read_store(store_path: &Path) -> Store {
@@ -257,7 +277,7 @@ fn write_store(store_path: &Path, store: &Store) -> io::Result<()> {
 }
 
 fn is_trusted_in(store_path: &Path, config_path: &Path, content: &[u8]) -> bool {
-    let Some(key) = canonical_key(config_path) else {
+    let Some(key) = trust_key(config_path) else {
         return false;
     };
     read_store(store_path)
@@ -266,7 +286,7 @@ fn is_trusted_in(store_path: &Path, config_path: &Path, content: &[u8]) -> bool 
 }
 
 fn trust_in(store_path: &Path, config_path: &Path, content: &[u8]) -> io::Result<()> {
-    let key = canonical_key(config_path).ok_or_else(|| {
+    let key = trust_key(config_path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("cannot resolve {}", config_path.display()),
@@ -278,7 +298,7 @@ fn trust_in(store_path: &Path, config_path: &Path, content: &[u8]) -> io::Result
 }
 
 fn untrust_in(store_path: &Path, config_path: &Path) -> io::Result<()> {
-    let key = canonical_key(config_path).ok_or_else(|| {
+    let key = trust_key(config_path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("cannot resolve {}", config_path.display()),
@@ -302,9 +322,9 @@ pub fn is_trusted(config_path: &Path, content: &[u8], dirs: &Dirs) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`io::ErrorKind::NotFound`] if `config_path` cannot be
-/// canonicalized (for example because it does not exist). It also returns
-/// any I/O or serialization error from writing the trust store.
+/// Returns [`io::ErrorKind::NotFound`] if the directory of `config_path`
+/// cannot be canonicalized (for example because it does not exist). It also
+/// returns any I/O or serialization error from writing the trust store.
 pub fn trust(config_path: &Path, content: &[u8], dirs: &Dirs) -> io::Result<()> {
     trust_in(&store_path(dirs), config_path, content)
 }
@@ -313,9 +333,9 @@ pub fn trust(config_path: &Path, content: &[u8], dirs: &Dirs) -> io::Result<()> 
 ///
 /// # Errors
 ///
-/// Fails in the same ways as [`trust`]: [`io::ErrorKind::NotFound`] when
-/// `config_path` cannot be canonicalized, plus any I/O or serialization error
-/// from writing the trust store.
+/// Fails in the same ways as [`trust`]: [`io::ErrorKind::NotFound`] when the
+/// directory of `config_path` cannot be canonicalized, plus any I/O or
+/// serialization error from writing the trust store.
 pub fn untrust(config_path: &Path, dirs: &Dirs) -> io::Result<()> {
     untrust_in(&store_path(dirs), config_path)
 }
@@ -399,6 +419,60 @@ mod tests {
         // An edit (e.g. by the guest agent) changes the bytes -> not trusted.
         write(&cfg, "image = \"x\"\nrootfs = \"/\"\n");
         assert!(!is_trusted_in(&store, &cfg, &std::fs::read(&cfg).unwrap()));
+    }
+
+    /// Two directory names that differ only in bytes that aren't UTF-8 would
+    /// read the same after a lossy conversion, so neither gets a record.
+    #[test]
+    fn a_config_in_a_directory_that_is_not_utf8_is_never_trusted() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust.json");
+        let [trusted, other] =
+            [b"p\xff", b"p\xfe"].map(|name| dir.path().join(std::ffi::OsStr::from_bytes(name)));
+        for project in [&trusted, &other] {
+            std::fs::create_dir(project).unwrap();
+            write(&project.join("redan.toml"), "image = \"test\"\n");
+        }
+        let content = std::fs::read(trusted.join("redan.toml")).unwrap();
+
+        assert!(trust_in(&store, &trusted.join("redan.toml"), &content).is_err());
+        assert!(!is_trusted_in(&store, &other.join("redan.toml"), &content));
+    }
+
+    /// A `redan.toml` that links to another project's trusted config has to
+    /// be trusted on its own, it doesn't inherit that project's record.
+    #[test]
+    fn a_linked_config_does_not_borrow_another_projects_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust.json");
+        for project in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(project)).unwrap();
+        }
+        let trusted = dir.path().join("b/redan.toml");
+        write(&trusted, "[network]\nallow = [\"*\"]\n");
+        let content = std::fs::read(&trusted).unwrap();
+        trust_in(&store, &trusted, &content).unwrap();
+        let linked = dir.path().join("a/redan.toml");
+        std::os::unix::fs::symlink("../b/redan.toml", &linked).unwrap();
+
+        assert!(!is_trusted_in(&store, &linked, &content));
+        assert!(is_trusted_in(&store, &trusted, &content));
+    }
+
+    /// Records written before trust was bound to the project stay valid for
+    /// a config that isn't a link.
+    #[test]
+    fn a_plain_config_keeps_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("redan.toml");
+        write(&cfg, "image = \"x\"\n");
+
+        assert_eq!(
+            trust_key(&cfg),
+            Some(cfg.canonicalize().unwrap().to_string_lossy().into_owned())
+        );
     }
 
     #[test]
