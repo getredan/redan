@@ -61,6 +61,9 @@ undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+# Nursery lint that asks for `map_or_else` with two closures, or a guard
+# clause, where a plain `match` on an `Option` reads better.
+option_if_let_else = "allow"
 # Nursery lint that asks for `pub` inside private modules. `pub(crate)` states
 # the intended visibility of the `cmd` handlers, so that wins.
 redundant_pub_crate = "allow"
