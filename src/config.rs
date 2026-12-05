@@ -91,7 +91,7 @@ impl FilesConfig {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct NetworkConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::host::deserialize_entries")]
     pub allow: Vec<String>,
     /// TCP port forwards: `"9222"` or `"9222:3000"` (`guest_port:host_port`).
     #[serde(default)]
@@ -417,6 +417,20 @@ mod tests {
         let config: Config = toml::from_str("").unwrap();
         assert!(config.image.is_none());
         assert!(config.secrets.is_empty());
+    }
+
+    #[test]
+    fn a_config_with_an_allow_entry_that_is_not_a_host_fails_to_load() {
+        for entry in ["https://example.com", "1.2.3.4", "*."] {
+            let err = toml::from_str::<Config>(&format!("[network]\nallow = [{entry:?}]\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&format!("{entry:?}")), "{entry}: {err}");
+        }
+        let config: Config =
+            toml::from_str("[network]\nallow = [\"*\", \"*.github.com\", \"example.com\"]\n")
+                .unwrap();
+        assert_eq!(config.network.allow, ["*", "*.github.com", "example.com"]);
     }
 
     #[test]

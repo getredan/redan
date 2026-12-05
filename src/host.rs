@@ -91,6 +91,37 @@ pub fn entry_error(entry: &str) -> Option<String> {
     ))
 }
 
+/// `entry` if it can go on the allowlist, for parsing `--allow-host`.
+///
+/// # Errors
+///
+/// Returns [`entry_error`]'s message when it can't.
+pub fn parse_entry(entry: &str) -> Result<String, String> {
+    match entry_error(entry) {
+        Some(e) => Err(e),
+        None => Ok(entry.to_string()),
+    }
+}
+
+/// Deserialize `[network] allow`, refusing an entry [`entry_error`] refuses,
+/// so a config that can't run fails to load before you're asked to trust it.
+///
+/// # Errors
+///
+/// Returns the deserializer's error, or [`entry_error`]'s message.
+pub fn deserialize_entries<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: Vec<String> = serde::Deserialize::deserialize(deserializer)?;
+    for entry in &entries {
+        if let Some(e) = entry_error(entry) {
+            return Err(serde::de::Error::custom(e));
+        }
+    }
+    Ok(entries)
+}
+
 /// Who put an entry on the allowlist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {

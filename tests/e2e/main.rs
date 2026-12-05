@@ -716,6 +716,57 @@ allow = ["*."]
     );
 }
 
+/// A bad allowlist entry is refused before redan asks you to trust the
+/// config, so you aren't asked to approve a config that can't run, and no
+/// trust gets recorded for it.
+#[test]
+fn redan_toml_bad_allow_entry_is_refused_before_the_trust_prompt() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        r#"
+image = "test"
+command = "true"
+timeout = 60
+
+[network]
+allow = ["*", "https://example.com"]
+"#,
+    );
+
+    let out = sandbox.redan_in_terminal(&["exec"], "y\n");
+
+    let output = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+    assert!(
+        output.contains(r#"got "https://example.com""#),
+        "{}",
+        sandbox.explain(&out)
+    );
+    assert!(
+        !output.contains("Trust this config"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    assert!(!sandbox.path("state/redan/trust.json").exists());
+}
+
+/// A bad `--allow-host` is refused before anything else happens, like an
+/// agent's image being built for `redan run`.
+#[test]
+fn bad_allow_host_flag_is_refused_before_anything_else() {
+    let sandbox = Sandbox::new("test");
+
+    let out = sandbox.redan(&["run", "--allow-host", "https://example.com"], &[]);
+
+    assert_eq!(out.status.code(), Some(2), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(r#"got "https://example.com""#),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// The Claude credentials set in your environment, the way your shell passes
 /// them to `redan run claude`.
 fn claude_credentials() -> Vec<(&'static str, OsString)> {
