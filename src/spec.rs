@@ -60,9 +60,13 @@ impl FromStr for SecretSpec {
             .map(|host| host.trim().to_string())
             .collect();
         // Injection matches the TLS SNI exactly, so a pattern or anything else
-        // that isn't a hostname would never get the value.
-        if let Some(host) = hosts.iter().find(|host| !crate::host::is_name(host)) {
-            return Err(format!("secret hosts are exact hostnames, got {host:?}"));
+        // that isn't a hostname would never get the value. The message doesn't
+        // repeat the host: in a spec that's missing its hosts, what follows
+        // the last `:` is part of the value.
+        for host in &hosts {
+            if !crate::host::is_name(host) {
+                return Err("secret hosts are exact hostnames, like api.github.com".into());
+            }
         }
         Ok(Self {
             env: env.to_string(),
@@ -182,18 +186,29 @@ mod tests {
 
     #[test]
     fn a_secret_spec_takes_only_exact_hostnames() {
-        for (spec, host) in [
-            ("KEY=v:*.npmjs.org", "*.npmjs.org"),
-            ("KEY=v:https://api.github.com", "//api.github.com"),
-            ("KEY=v:api.github.com,", ""),
-            ("KEY=v:1.2.3.4", "1.2.3.4"),
+        for spec in [
+            "KEY=v:*.npmjs.org",
+            "KEY=v:https://api.github.com",
+            "KEY=v:api.github.com,",
+            "KEY=v:1.2.3.4",
         ] {
             assert_eq!(
                 spec.parse::<SecretSpec>().unwrap_err(),
-                format!("secret hosts are exact hostnames, got {host:?}"),
+                "secret hosts are exact hostnames, like api.github.com",
                 "{spec}"
             );
         }
+    }
+
+    /// A spec that's missing its hosts splits at the last `:` inside the
+    /// value, so the error must not repeat what came after it.
+    #[test]
+    fn a_secret_spec_error_does_not_repeat_the_value() {
+        let err = "DB=postgres://user:pass@db"
+            .parse::<SecretSpec>()
+            .unwrap_err();
+
+        assert!(!err.contains("pass"), "{err}");
     }
 
     #[test]

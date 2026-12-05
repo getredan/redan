@@ -779,12 +779,12 @@ fn bad_secret_mount_or_forward_is_refused_before_the_session() {
         (
             "[secrets.NPM_TOKEN]\nvalue = \"npm-token\"\nhosts = [\"*.npmjs.org\"]\n",
             &[],
-            r#"secret hosts are exact hostnames, got "*.npmjs.org""#,
+            "secret hosts are exact hostnames",
         ),
         (
             "",
             &["--secret", "GH=tok:https://api.github.com"],
-            r#"secret hosts are exact hostnames, got "//api.github.com""#,
+            "secret hosts are exact hostnames",
         ),
         (
             "",
