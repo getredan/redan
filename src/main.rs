@@ -86,7 +86,7 @@ enum Cli {
         /// Allow outbound HTTPS to a host or a *.domain pattern. Default: deny
         /// all. Hosts from --secret specs are included automatically.
         /// Use '*' to allow all outbound connections.
-        #[arg(long = "allow-host", value_name = "HOST")]
+        #[arg(long = "allow-host", value_name = "HOST", value_parser = redan::host::parse_entry)]
         allow_hosts: Vec<String>,
 
         /// Forward a guest TCP port to host localhost.
@@ -143,7 +143,7 @@ enum Cli {
 
         /// Allow outbound HTTPS to a host or a *.domain pattern (in addition
         /// to the agent's own). Use '*' to allow all outbound connections.
-        #[arg(long = "allow-host", value_name = "HOST")]
+        #[arg(long = "allow-host", value_name = "HOST", value_parser = redan::host::parse_entry)]
         allow_hosts: Vec<String>,
 
         /// Launch headless Chrome on the host with CDP access from the guest.
