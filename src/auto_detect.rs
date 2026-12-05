@@ -579,9 +579,17 @@ fn remote_url_host(url: &str) -> Option<String> {
         let host_and_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
         return host_and_port.split(':').next().map(String::from);
     }
-    // SCP style: user@host:path
-    let (_user, host_and_path) = url.split_once('@')?;
-    host_and_path.split(':').next().map(String::from)
+    // Any other scheme (file://, git://) isn't reachable through redan.
+    if url.contains("://") {
+        return None;
+    }
+    // SCP style: [user@]host:path. The host ends at the first `:`, and only
+    // an `@` before it ends a user part.
+    let (user_and_host, _path) = url.split_once(':')?;
+    let host = user_and_host
+        .rsplit_once('@')
+        .map_or(user_and_host, |(_, host)| host);
+    Some(host.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1085,22 @@ mod tests {
             ("ssh://git@github.com/org/repo@v2.git", "github.com"),
         ] {
             assert_eq!(host_from_remote_url(url).as_deref(), Some(host), "{url}");
+        }
+    }
+
+    /// An SCP-style remote is `[user@]host:path`, so only an `@` before the
+    /// first `:` ends a user part, and other URL schemes or local paths name
+    /// no host.
+    #[test]
+    fn host_from_scp_style_remote_ends_at_the_first_colon() {
+        for (url, host) in [
+            ("github.com:org/repo@evil.example", Some("github.com")),
+            ("github.com:org/repo.git", Some("github.com")),
+            ("git@github.com:org/repo@v2.git", Some("github.com")),
+            ("file:///srv/git/repo.git", None),
+            ("/srv/git/repo.git", None),
+        ] {
+            assert_eq!(host_from_remote_url(url).as_deref(), host, "{url}");
         }
     }
 

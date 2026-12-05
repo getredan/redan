@@ -23,10 +23,13 @@ description = "Run all tests (requires KVM + test image + Vault)"
 # Vm::boot forks; forking from a threaded test harness can deadlock
 # the child on locks held by other test threads. Only integration
 # tests call Vm::boot, so only that binary is serialized. The e2e
-# tests boot VMs inside the redan processes they start.
+# tests boot VMs inside the redan processes they start. Both commands
+# run even when the first fails, so you see every failure at once.
 run = """
-cargo test --no-fail-fast --lib --bin redan --test adversarial --test vault --test e2e && \
-cargo test --test integration -- --test-threads=1
+status=0
+cargo test --no-fail-fast --lib --bin redan --test adversarial --test vault --test e2e || status=1
+cargo test --test integration -- --test-threads=1 || status=1
+exit $status
 """
 
 [tasks.e2e]
