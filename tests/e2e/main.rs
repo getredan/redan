@@ -767,6 +767,68 @@ fn bad_allow_host_flag_is_refused_before_anything_else() {
     );
 }
 
+/// A secret is only injected when the SNI matches one of its hosts exactly,
+/// so a pattern like `*.npmjs.org` there can never work. It, and any other
+/// bad secret, mount or forward spec, is refused before the session starts,
+/// so a detached run fails in your terminal like a foreground one.
+#[test]
+fn bad_secret_mount_or_forward_is_refused_before_the_session() {
+    let sandbox = Sandbox::new("test");
+    let base = "image = \"test\"\ncommand = \"true\"\ntimeout = 60\n";
+    let cases: [(&str, &[&str], &str); 4] = [
+        (
+            "[secrets.NPM_TOKEN]\nvalue = \"npm-token\"\nhosts = [\"*.npmjs.org\"]\n",
+            &[],
+            "secret hosts are exact hostnames",
+        ),
+        (
+            "",
+            &["--secret", "GH=tok:https://api.github.com"],
+            "secret hosts are exact hostnames",
+        ),
+        (
+            "",
+            &["--mount", "/nonexistent:/x"],
+            "mount source does not exist",
+        ),
+        (
+            "",
+            &["--forward", "not-a-port"],
+            "invalid --forward spec 'not-a-port'",
+        ),
+    ];
+
+    for (config, flags, error) in cases {
+        sandbox.write("project/redan.toml", &format!("{base}{config}"));
+        for detach in [false, true] {
+            let mut args = vec!["exec"];
+            if detach {
+                args.push("--detach");
+            }
+            args.extend(flags);
+            let out = sandbox.redan(&args, &[]);
+
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{args:?}: {}",
+                sandbox.explain(&out)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(error),
+                "{args:?}: {}",
+                sandbox.explain(&out)
+            );
+        }
+    }
+    let sessions = sandbox.redan(&["sessions"], &[]);
+    assert!(
+        String::from_utf8_lossy(&sessions.stderr).contains("no sessions"),
+        "{}",
+        sandbox.explain(&sessions)
+    );
+}
+
 /// The Claude credentials set in your environment, the way your shell passes
 /// them to `redan run claude`.
 fn claude_credentials() -> Vec<(&'static str, OsString)> {
