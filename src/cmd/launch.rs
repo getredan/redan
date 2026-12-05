@@ -401,6 +401,7 @@ fn plan(
     forwards.extend(cfg.network.forward.clone());
     let mut mounts = args.mounts;
     mounts.extend(cfg.mount_specs());
+    cmd::exec::check_specs(&secrets, &mounts, &forwards)?;
 
     let mut warnings = Vec::new();
     let rootfs = rootfs_for(image_name.as_deref(), rootfs, image, &mut warnings)?;

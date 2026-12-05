@@ -55,13 +55,19 @@ impl FromStr for SecretSpec {
                 "env names are letters, digits and underscores, got {env:?}"
             ));
         }
+        let hosts: Vec<String> = hosts
+            .split(',')
+            .map(|host| host.trim().to_string())
+            .collect();
+        // Injection matches the TLS SNI exactly, so a pattern or anything else
+        // that isn't a hostname would never get the value.
+        if let Some(host) = hosts.iter().find(|host| !crate::host::is_name(host)) {
+            return Err(format!("secret hosts are exact hostnames, got {host:?}"));
+        }
         Ok(Self {
             env: env.to_string(),
             value: Zeroizing::new(value.to_string()),
-            hosts: hosts
-                .split(',')
-                .map(|host| host.trim().to_string())
-                .collect(),
+            hosts,
         })
     }
 }
@@ -172,6 +178,22 @@ mod tests {
             SecretRef::Literal("postgres://user:pass@host:5432")
         );
         assert_eq!(spec.hosts, ["db.example.com"]);
+    }
+
+    #[test]
+    fn a_secret_spec_takes_only_exact_hostnames() {
+        for (spec, host) in [
+            ("KEY=v:*.npmjs.org", "*.npmjs.org"),
+            ("KEY=v:https://api.github.com", "//api.github.com"),
+            ("KEY=v:api.github.com,", ""),
+            ("KEY=v:1.2.3.4", "1.2.3.4"),
+        ] {
+            assert_eq!(
+                spec.parse::<SecretSpec>().unwrap_err(),
+                format!("secret hosts are exact hostnames, got {host:?}"),
+                "{spec}"
+            );
+        }
     }
 
     #[test]
