@@ -24,19 +24,6 @@ use crate::rootfs::Rootfs;
 
 const GUEST_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
-/// Like assert!, but logs at error level before panicking.
-/// VM thread panics are caught by `catch_unwind` and abort,
-/// so we need the log message to reach stderr first.
-macro_rules! krun_check {
-    ($cond:expr, $($arg:tt)+) => {
-        if !$cond {
-            let msg = format!($($arg)+);
-            log::error!("{msg}");
-            panic!("{msg}");
-        }
-    };
-}
-
 /// Configuration for a VM instance.
 #[derive(Debug)]
 pub struct VmConfig {
@@ -211,13 +198,14 @@ impl Vm {
             // this child dies, not a silently held-open socket.
             drop(host_sock);
 
-            // Catch panics (krun_check! panics on FFI errors) to avoid
-            // unwinding into the parent's inherited stack frames.
+            // run_vm reports libkrun errors by returning, but an unexpected
+            // panic must still not unwind into the parent's inherited stack
+            // frames, so it's caught here.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Self::run_vm(config, guest_sock, guest_fd)
             }));
-            // run_vm only returns if krun_start_enter failed pre-boot;
-            // on guest shutdown libkrun _exits this child directly.
+            // run_vm only returns if the VM failed to start. On guest
+            // shutdown libkrun _exits this child directly.
             // _exit, not exit: don't flush stdio buffers inherited from
             // the parent or run its atexit handlers.
             let _ = result;
@@ -280,6 +268,10 @@ impl Vm {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one libkrun call after another, each with its own SAFETY comment and error check"
+    )]
     fn run_vm(config: &VmConfig, guest_sock: UnixStream, guest_fd: i32) -> i32 {
         raise_fd_limit();
         let krun_log_level = match std::env::var("RUST_LOG").as_deref() {
@@ -301,7 +293,9 @@ impl Vm {
                 0,
             )
         };
-        krun_check!(ret >= 0, "krun_init_log failed: {ret}");
+        if !krun_ok("krun_init_log", ret) {
+            return EXIT_VMM_ERROR;
+        }
 
         // SAFETY: krun_create_ctx takes no arguments.
         let ctx_id = unsafe { ffi::krun_create_ctx() };
@@ -317,7 +311,9 @@ impl Vm {
         // SAFETY: `ctx_id` came from krun_create_ctx and krun_start_enter
         // has not been called, so the context is still configurable.
         let ret = unsafe { ffi::krun_disable_implicit_vsock(ctx_id) };
-        krun_check!(ret >= 0, "krun_disable_implicit_vsock failed: {ret}");
+        if !krun_ok("krun_disable_implicit_vsock", ret) {
+            return EXIT_VMM_ERROR;
+        }
 
         let Some(root) = to_cstring("rootfs path", &config.rootfs) else {
             return EXIT_VMM_ERROR;
@@ -327,7 +323,9 @@ impl Vm {
         // has not been called, so the context is still configurable. The
         // other arguments are plain integers.
         let ret = unsafe { ffi::krun_set_vm_config(ctx_id, config.vcpus, config.ram_mib) };
-        krun_check!(ret >= 0, "krun_set_vm_config failed: {ret}");
+        if !krun_ok("krun_set_vm_config", ret) {
+            return EXIT_VMM_ERROR;
+        }
 
         if config.read_only_root {
             // libkrun.h documents KRUN_FS_ROOT_TAG with krun_add_virtiofs3 as
@@ -340,19 +338,25 @@ impl Vm {
             let ret = unsafe {
                 ffi::krun_add_virtiofs3(ctx_id, c"/dev/root".as_ptr(), root.as_ptr(), 1 << 29, true)
             };
-            krun_check!(ret >= 0, "krun_add_virtiofs3(/dev/root) failed: {ret}");
+            if !krun_ok("krun_add_virtiofs3(/dev/root)", ret) {
+                return EXIT_VMM_ERROR;
+            }
         } else {
             // SAFETY: `ctx_id` is as above. `root` is a NUL-terminated C
             // string owned by this frame, so it is valid for the call and
             // stays alive until run_vm returns.
             let ret = unsafe { ffi::krun_set_root(ctx_id, root.as_ptr()) };
-            krun_check!(ret >= 0, "krun_set_root failed: {ret}");
+            if !krun_ok("krun_set_root", ret) {
+                return EXIT_VMM_ERROR;
+            }
         }
 
         // SAFETY: `ctx_id` is as above. The C string literal is
         // NUL-terminated and 'static.
         let ret = unsafe { ffi::krun_set_workdir(ctx_id, c"/".as_ptr()) };
-        krun_check!(ret >= 0, "krun_set_workdir failed: {ret}");
+        if !krun_ok("krun_set_workdir", ret) {
+            return EXIT_VMM_ERROR;
+        }
 
         // virtio-net
         // SAFETY: `ctx_id` is as above. libkrun.h requires exactly one of
@@ -372,7 +376,9 @@ impl Vm {
                 0,
             )
         };
-        krun_check!(ret >= 0, "krun_add_net_unixstream failed: {ret}");
+        if !krun_ok("krun_add_net_unixstream", ret) {
+            return EXIT_VMM_ERROR;
+        }
 
         // virtio-fs mounts
         for (tag, path, read_only) in &config.virtiofs_mounts {
@@ -389,7 +395,9 @@ impl Vm {
             let ret = unsafe {
                 ffi::krun_add_virtiofs3(ctx_id, c_tag.as_ptr(), c_path.as_ptr(), 0, *read_only)
             };
-            krun_check!(ret >= 0, "krun_add_virtiofs3({tag}, {path}) failed: {ret}");
+            if !krun_ok(&format!("krun_add_virtiofs3({tag}, {path})"), ret) {
+                return EXIT_VMM_ERROR;
+            }
         }
 
         // The implicit console uses the host process's stdio.
@@ -425,14 +433,13 @@ impl Vm {
         let argv: Vec<*const c_char> = vec![c"-c".as_ptr(), cmd.as_ptr(), std::ptr::null()];
 
         // Env entries can carry secrets, so only the label is logged.
-        let Some(env_cstrings) = config
-            .env
-            .iter()
-            .map(|e| to_cstring("environment entry", e))
-            .collect::<Option<Vec<CString>>>()
-        else {
-            return EXIT_VMM_ERROR;
-        };
+        let mut env_cstrings = Vec::new();
+        for entry in &config.env {
+            let Some(c_entry) = to_cstring("environment entry", entry) else {
+                return EXIT_VMM_ERROR;
+            };
+            env_cstrings.push(c_entry);
+        }
         let mut envp: Vec<*const c_char> = env_cstrings.iter().map(|e| e.as_ptr()).collect();
         envp.push(std::ptr::null());
 
@@ -443,7 +450,9 @@ impl Vm {
         // null, so libkrun does not fall back to the host environment.
         let ret =
             unsafe { ffi::krun_set_exec(ctx_id, exec_path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
-        krun_check!(ret >= 0, "krun_set_exec failed: {ret}");
+        if !krun_ok("krun_set_exec", ret) {
+            return EXIT_VMM_ERROR;
+        }
 
         // Keep guest_sock alive for the duration of the VM.
         // ManuallyDrop over mem::forget to make intent explicit.
@@ -456,6 +465,16 @@ impl Vm {
         // doc comment). It only returns if the configuration was rejected.
         unsafe { ffi::krun_start_enter(ctx_id) }
     }
+}
+
+/// Whether a libkrun call succeeded. libkrun returns a negative errno on
+/// failure, which is logged with the name of the call.
+fn krun_ok(call: &str, ret: i32) -> bool {
+    if ret < 0 {
+        log::error!("{call} failed: {ret}");
+        return false;
+    }
+    true
 }
 
 /// Raise the process's fd limit to the hard maximum. libkrun needs fds for
@@ -479,9 +498,13 @@ fn raise_fd_limit() {
 /// an error if it contains a NUL byte. Only `what` and the position are
 /// logged, since values can carry secrets.
 fn to_cstring(what: &str, value: &str) -> Option<CString> {
-    CString::new(value)
-        .map_err(|e| log::error!("{what} contains a NUL byte at offset {}", e.nul_position()))
-        .ok()
+    match CString::new(value) {
+        Ok(c_value) => Some(c_value),
+        Err(e) => {
+            log::error!("{what} contains a NUL byte at offset {}", e.nul_position());
+            None
+        }
+    }
 }
 
 /// Build the network setup commands for a guest with static IP config.
