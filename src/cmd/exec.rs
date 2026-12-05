@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -124,11 +125,13 @@ pub(crate) fn run(
     log::info!("session {session_id} started");
 
     // Redirect logs to a file so they don't interleave with guest output.
-    if log_destination == LogDestination::SessionFile {
+    let terminal = if log_destination == LogDestination::SessionFile {
         let log_path = session::session_dir(&session_id, dirs).join("redan.log");
         eprintln!("session: {session_id} (logs: {})", log_path.display());
-        crate::logging::redirect_logs_to_file(&log_path);
-    }
+        crate::logging::redirect_logs_to_file(&log_path)
+    } else {
+        None
+    };
 
     // Use session audit log if no explicit --audit-log
     let session_audit = session::audit_log_path(&session_id, dirs);
@@ -566,18 +569,13 @@ pub(crate) fn run(
     }
 
     if cfg.discover && !discovered.is_empty() {
-        eprintln!("\n--- discovered hosts ---");
-        eprintln!("The agent connected to these hosts:\n");
-        for host in &discovered {
-            eprintln!("  {host}");
+        let report = discover_report(&discovered);
+        match terminal {
+            Some(mut terminal) => {
+                let _ = terminal.write_all(report.as_bytes());
+            }
+            None => eprint!("{report}"),
         }
-        eprintln!("\nSuggested redan.toml:\n");
-        eprintln!("[network]");
-        eprintln!("allow = [");
-        for host in &discovered {
-            eprintln!("    \"{host}\",");
-        }
-        eprintln!("]");
     }
 
     meta.finish(guest_code == 0, dirs);
@@ -585,6 +583,21 @@ pub(crate) fn run(
     Ok(guest_code)
 }
 
+/// What `--discover` reports at the end: the hosts the guest reached, and a
+/// `[network]` block that allows them.
+fn discover_report(hosts: &[String]) -> String {
+    let listed: Vec<String> = hosts.iter().map(|host| format!("  {host}")).collect();
+    let allowed: Vec<String> = hosts
+        .iter()
+        .map(|host| format!("    \"{host}\","))
+        .collect();
+    format!(
+        "\n--- discovered hosts ---\nThe agent connected to these hosts:\n\n{}\n\n\
+         Suggested redan.toml:\n\n[network]\nallow = [\n{}\n]\n",
+        listed.join("\n"),
+        allowed.join("\n")
+    )
+}
 /// Redact a secret spec for error messages. Shows `ENV_VAR=<redacted>:hosts`.
 /// Where the proxy connects upstream. `test-support` builds take fake
 /// servers from the environment, so the end-to-end tests can reach them.
