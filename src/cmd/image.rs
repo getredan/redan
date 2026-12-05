@@ -32,9 +32,13 @@ pub(crate) fn list(dirs: &Dirs) {
                 continue;
             };
             let size = dir_size(&path);
-            let age = redan::image_meta::ImageMeta::load(&path)
-                .and_then(|m| m.age_days())
-                .map_or(String::new(), |d| format!("  ({d}d ago)"));
+            let age = if let Some(meta) = redan::image_meta::ImageMeta::load(&path)
+                && let Some(days) = meta.age_days()
+            {
+                format!("  ({days}d ago)")
+            } else {
+                String::new()
+            };
             println!("{name:20} {}{}", humanize_bytes(size), age);
         }
     }
@@ -64,11 +68,17 @@ pub(crate) fn import(
     force: bool,
     dirs: &Dirs,
 ) -> Result<(), Failure> {
-    let source = from
-        .map(Source::Docker)
-        .or_else(|| dockerfile.map(Source::Dockerfile))
-        .or_else(|| devcontainer.map(Source::Devcontainer))
-        .ok_or("specify --from <image>, --dockerfile <path>, or --devcontainer <path>")?;
+    let source = if let Some(docker_image) = from {
+        Source::Docker(docker_image)
+    } else if let Some(path) = dockerfile {
+        Source::Dockerfile(path)
+    } else if let Some(path) = devcontainer {
+        Source::Devcontainer(path)
+    } else {
+        return Err(Failure::from(
+            "specify --from <image>, --dockerfile <path>, or --devcontainer <path>",
+        ));
+    };
     import_image(name, source, force, dirs)
         .map_err(|e| Failure::from(format!("import failed: {e}")))
 }
@@ -102,11 +112,7 @@ pub(crate) fn update(name: &str, dirs: &Dirs) -> Result<(), Failure> {
 
     // Move old image aside so we can restore it if the rebuild fails.
     // The build functions require the destination not to exist.
-    let backup = {
-        let mut b = path.clone();
-        b.set_extension("bak");
-        b
-    };
+    let backup = path.with_extension("bak");
     if let Err(e) = std::fs::rename(&path, &backup) {
         return Err(Failure::from(format!("cannot back up old image: {e}")));
     }
@@ -273,7 +279,8 @@ fn humanize_bytes(bytes: u64) -> String {
 fn one_decimal(bytes: u64, unit: u64) -> String {
     let scaled = u128::from(bytes) * 10;
     let unit = u128::from(unit);
-    let (mut tenths, rem) = (scaled / unit, scaled % unit);
+    let mut tenths = scaled / unit;
+    let rem = scaled % unit;
     if rem * 2 > unit || (rem * 2 == unit && tenths % 2 == 1) {
         tenths += 1;
     }

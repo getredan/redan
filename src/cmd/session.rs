@@ -34,27 +34,26 @@ pub(crate) fn show(id: &str, dirs: &Dirs) -> Result<(), Failure> {
     }
     let dir = session::session_dir(id, dirs);
     let meta_path = dir.join("meta.json");
-    if let Ok(content) = std::fs::read_to_string(&meta_path) {
-        let meta: session::SessionMeta = serde_json::from_str(&content)
-            .map_err(|e| Failure::from(format!("corrupt session metadata: {e}")))?;
-        println!("session:  {}", meta.id);
-        println!("status:   {}", status_label(&meta));
-        println!("image:    {}", meta.image.as_deref().unwrap_or("-"));
-        println!("command:  {}", meta.command.as_deref().unwrap_or("-"));
-        println!("started:  {}", meta.started_at);
-        if let Some(pid) = meta.pid {
-            println!("pid:      {pid}");
-        }
-        println!("files:");
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let size = entry.metadata().map_or(0, |m| m.len());
-                println!("  {} ({size} bytes)", name.to_string_lossy());
-            }
-        }
-    } else {
+    let Ok(content) = std::fs::read_to_string(&meta_path) else {
         return Err(Failure::from(format!("session {id} not found")));
+    };
+    let meta: session::SessionMeta = serde_json::from_str(&content)
+        .map_err(|e| Failure::from(format!("corrupt session metadata: {e}")))?;
+    println!("session:  {}", meta.id);
+    println!("status:   {}", status_label(&meta));
+    println!("image:    {}", meta.image.as_deref().unwrap_or("-"));
+    println!("command:  {}", meta.command.as_deref().unwrap_or("-"));
+    println!("started:  {}", meta.started_at);
+    if let Some(pid) = meta.pid {
+        println!("pid:      {pid}");
+    }
+    println!("files:");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let size = entry.metadata().map_or(0, |m| m.len());
+            println!("  {} ({size} bytes)", name.to_string_lossy());
+        }
     }
     Ok(())
 }
@@ -66,22 +65,20 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
             return Err(Failure::from(format!("invalid session ID: {id}")));
         }
         let dir = session::session_dir(&id, dirs);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| Failure::from(format!("cannot remove session {id}: {e}")))?;
-            eprintln!("removed session {id}");
-        } else {
+        if !dir.exists() {
             return Err(Failure::from(format!("session {id} not found")));
         }
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| Failure::from(format!("cannot remove session {id}: {e}")))?;
+        eprintln!("removed session {id}");
     } else {
         let sessions = session::list_sessions(dirs);
         let mut removed = 0;
         for s in &sessions {
-            let is_dead = matches!(
-                s.status,
-                session::SessionStatus::Finished | session::SessionStatus::Failed
-            ) || (matches!(s.status, session::SessionStatus::Running)
-                && !s.is_alive());
+            let is_dead = match s.status {
+                session::SessionStatus::Finished | session::SessionStatus::Failed => true,
+                session::SessionStatus::Running => !s.is_alive(),
+            };
             if is_dead {
                 let dir = session::session_dir(&s.id, dirs);
                 if std::fs::remove_dir_all(&dir).is_ok() {
@@ -96,12 +93,13 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
 
 /// The session `id_or_name` names, or the newest one.
 fn find(id_or_name: Option<&str>, dirs: &Dirs) -> Result<session::SessionMeta, Failure> {
-    session::find_session(id_or_name, dirs).ok_or_else(|| {
-        Failure::from(id_or_name.map_or_else(
-            || "no sessions found".to_string(),
-            |q| format!("session '{q}' not found"),
-        ))
-    })
+    if let Some(meta) = session::find_session(id_or_name, dirs) {
+        return Ok(meta);
+    }
+    match id_or_name {
+        Some(q) => Err(Failure::from(format!("session '{q}' not found"))),
+        None => Err(Failure::from("no sessions found")),
+    }
 }
 
 pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
@@ -113,20 +111,22 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failur
 
     // The daemon may not have written the console socket path to meta.json yet.
     // Retry briefly (up to 3s) before giving up.
-    let sock_path_str = 'retry: {
-        for _ in 0..10 {
-            if let Some(ref s) = meta.console_socket {
-                break 'retry s.clone();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            // Reload meta in case the daemon updated it
-            let meta_path = session::session_dir(&meta.id, dirs).join("meta.json");
-            if let Ok(json) = std::fs::read_to_string(&meta_path)
-                && let Ok(fresh) = serde_json::from_str::<session::SessionMeta>(&json)
-            {
-                meta = fresh;
-            }
+    let mut console_socket = None;
+    for _ in 0..10 {
+        if let Some(s) = &meta.console_socket {
+            console_socket = Some(s.clone());
+            break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Reload meta in case the daemon updated it
+        let meta_path = session::session_dir(&meta.id, dirs).join("meta.json");
+        if let Ok(json) = std::fs::read_to_string(&meta_path)
+            && let Ok(fresh) = serde_json::from_str::<session::SessionMeta>(&json)
+        {
+            meta = fresh;
+        }
+    }
+    let Some(sock_path_str) = console_socket else {
         return Err(Failure::from(format!(
             "session {} has no console socket (started without --detach?)",
             meta.id
@@ -151,14 +151,13 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failur
         .map_err(|e| Failure::from(format!("cannot enter raw terminal mode: {e}")))?;
 
     // Relay between stdin/stdout and the console socket
-    let reader = stream
+    let mut reader = stream
         .try_clone()
         .map_err(|e| Failure::from(format!("cannot clone socket: {e}")))?;
 
     // Socket → stdout
     let stdout_thread = std::thread::spawn(move || {
         use std::io::Read;
-        let mut reader = reader;
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
