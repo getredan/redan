@@ -54,11 +54,21 @@ fn secret(placeholder: &str, real: &str, hosts: &[&str]) -> SecretBinding {
 fn http_request(method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
     let mut req = format!("{method} {path} HTTP/1.1\r\n");
     for (k, v) in headers {
-        req.extend([*k, ": ", *v, "\r\n"]);
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
     }
     req.push_str("\r\n");
     req.push_str(body);
     req.into_bytes()
+}
+
+/// Whether `needle` appears anywhere in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn dns_query(hostname: &str, qtype: u16) -> Vec<u8> {
@@ -136,9 +146,7 @@ fn a02_inject_never_modifies_request_body() {
     assert_eq!(count, 0, "must not inject into request body");
     // Verify the body still contains the placeholder literally
     assert!(
-        result
-            .windows(b"redan_ph_token_abc".len())
-            .any(|w| w == b"redan_ph_token_abc"),
+        contains(&result, b"redan_ph_token_abc"),
         "placeholder must survive in body"
     );
 }
@@ -294,15 +302,11 @@ fn b01_scrub_catches_literal_secret_in_body() {
     let (result, count) = scrub(resp, "api.github.com", &secrets);
     assert_eq!(count, 1);
     assert!(
-        !result
-            .windows(b"ghp_SuperSecret123".len())
-            .any(|w| w == b"ghp_SuperSecret123"),
+        !contains(&result, b"ghp_SuperSecret123"),
         "real secret must not appear in scrubbed response"
     );
     assert!(
-        result
-            .windows(b"redan_ph_token_abc".len())
-            .any(|w| w == b"redan_ph_token_abc"),
+        contains(&result, b"redan_ph_token_abc"),
         "placeholder must appear in scrubbed response"
     );
 }
@@ -329,9 +333,7 @@ fn b02_scrub_does_not_catch_base64_encoded_secret() {
     );
     // The encoded value should still be present
     assert!(
-        result
-            .windows(encoded.len())
-            .any(|w| w == encoded.as_bytes()),
+        contains(&result, encoded.as_bytes()),
         "encoded value should pass through unchanged"
     );
 }
@@ -406,9 +408,7 @@ fn b06_scrub_catches_secret_in_response_headers() {
     let (result, count) = scrub(resp, "api.github.com", &secrets);
     assert_eq!(count, 1);
     assert!(
-        !result
-            .windows(b"ghp_SuperSecret123".len())
-            .any(|w| w == b"ghp_SuperSecret123"),
+        !contains(&result, b"ghp_SuperSecret123"),
         "secret in response header must be scrubbed"
     );
 }
@@ -898,11 +898,7 @@ fn h05_scrub_catches_secret_in_reassembled_chunked_response() {
         count, 1,
         "scrub must catch secret in buffered chunked response"
     );
-    assert!(
-        !result
-            .windows(b"ghp_SuperSecret123".len())
-            .any(|w| w == b"ghp_SuperSecret123"),
-    );
+    assert!(!contains(&result, b"ghp_SuperSecret123"));
 }
 
 /// gzip/deflate/brotli compressed secret NOT caught by scrub.

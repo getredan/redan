@@ -2,7 +2,7 @@
 ///
 /// Require KVM (`/dev/kvm`) and a redan image named "test".
 /// Create it with: `redan image create test`
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use redan::ca::MitmCa;
@@ -13,7 +13,7 @@ use redan::vm;
 
 /// Tests share a mutable rootfs (CA cert install), so serialize access
 /// even without `--test-threads=1`.
-static VM_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static VM_LOCK: Mutex<()> = Mutex::new(());
 
 #[expect(
     clippy::expect_used,

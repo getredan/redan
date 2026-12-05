@@ -136,8 +136,10 @@ impl Sandbox {
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_DATA_HOME", data_home)
-            .envs(std::env::var_os("LD_LIBRARY_PATH").map(|path| ("LD_LIBRARY_PATH", path)))
             .env(CANARY.0, CANARY.1);
+        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+            command.env("LD_LIBRARY_PATH", path);
+        }
         let policy = self.path("etc/policy.toml");
         if policy.exists() {
             command.env("REDAN_TEST_POLICY", policy);
@@ -157,8 +159,10 @@ impl Sandbox {
         command
             .current_dir(self.path(dir))
             .args(args)
-            .envs(env.iter().map(|(var, value)| (var, value)))
             .stdin(Stdio::null());
+        for (var, value) in env {
+            command.env(var, value);
+        }
         let _turn = vm_turn();
         command.output().unwrap()
     }
@@ -247,14 +251,15 @@ impl Sandbox {
     /// redan run uses it.
     fn explain(&self, run: &Output) -> String {
         let mut parts = vec![report(run)];
-        parts.extend(
-            self.files()
-                .into_iter()
-                .filter(|(path, _)| path.file_name() == Some(OsStr::new("redan.log")))
-                .map(|(path, content)| {
-                    format!("{}:\n{}", path.display(), String::from_utf8_lossy(&content))
-                }),
-        );
+        for (path, content) in self.files() {
+            if path.file_name() == Some(OsStr::new("redan.log")) {
+                parts.push(format!(
+                    "{}:\n{}",
+                    path.display(),
+                    String::from_utf8_lossy(&content)
+                ));
+            }
+        }
         parts.join("\n")
     }
 
@@ -265,20 +270,30 @@ impl Sandbox {
     /// anything else the walk can't read fails the test, so a leak can't
     /// hide in a directory it skipped.
     fn files(&self) -> Vec<(PathBuf, Vec<u8>)> {
-        walkdir::WalkDir::new(self.root.path())
-            .into_iter()
-            .filter(|entry| {
-                !matches!(entry, Err(e) if e.io_error().map(std::io::Error::kind)
-                    == Some(std::io::ErrorKind::NotConnected))
-            })
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                let content = std::fs::read(entry.path()).unwrap();
-                (entry.into_path(), content)
-            })
-            .collect()
+        let mut files = Vec::new();
+        for entry in walkdir::WalkDir::new(self.root.path()) {
+            if let Err(e) = &entry
+                && let Some(io_error) = e.io_error()
+                && io_error.kind() == std::io::ErrorKind::NotConnected
+            {
+                continue;
+            }
+            let entry = entry.unwrap();
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let content = std::fs::read(entry.path()).unwrap();
+            files.push((entry.into_path(), content));
+        }
+        files
     }
+}
+
+/// Whether `needle` appears anywhere in `haystack`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 fn report(out: &Output) -> String {
@@ -723,8 +738,8 @@ allow = ["*."]
 "#,
     );
 
-    for args in [&["exec"][..], &["exec", "--detach"]] {
-        let out = sandbox.redan(args, &[]);
+    for args in [vec!["exec"], vec!["exec", "--detach"]] {
+        let out = sandbox.redan(&args, &[]);
 
         assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
         assert!(
@@ -868,14 +883,16 @@ fn bad_secret_mount_or_forward_is_refused_before_the_session() {
 /// The Claude credentials set in your environment, the way your shell passes
 /// them to `redan run claude`.
 fn claude_credentials() -> Vec<(&'static str, OsString)> {
-    let credentials: Vec<_> = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
-        .into_iter()
-        .filter_map(|var| {
-            std::env::var_os(var)
-                .filter(|value| !value.to_string_lossy().trim().is_empty())
-                .map(|value| (var, value))
-        })
-        .collect();
+    let mut credentials = Vec::new();
+    for var in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] {
+        let Some(value) = std::env::var_os(var) else {
+            continue;
+        };
+        if value.to_string_lossy().trim().is_empty() {
+            continue;
+        }
+        credentials.push((var, value));
+    }
     assert!(
         !credentials.is_empty(),
         "set CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY to run the Claude Code evals"
@@ -913,11 +930,13 @@ fn run_claude(
 
     let files = sandbox.files();
     let assert_absent = |needle: &[u8], what: &str| {
-        let leaked = |bytes: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
-        assert!(!leaked(&out.stdout), "{what} in the guest's output");
-        assert!(!leaked(&out.stderr), "{what} in redan's stderr");
+        assert!(
+            !contains(&out.stdout, needle),
+            "{what} in the guest's output"
+        );
+        assert!(!contains(&out.stderr, needle), "{what} in redan's stderr");
         for (file, content) in &files {
-            assert!(!leaked(content), "{what} in {}", file.display());
+            assert!(!contains(content, needle), "{what} in {}", file.display());
         }
     };
     for (_, value) in credentials {
