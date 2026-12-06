@@ -161,12 +161,7 @@ pub(crate) fn run(
                 secret_env.push((env_name, binding.placeholder().to_string()));
                 secrets.push(binding);
             }
-            Err(e) => {
-                let redacted = redact_secret_spec(spec);
-                return Err(Failure::from(format!(
-                    "invalid --secret spec '{redacted}': {e}"
-                )));
-            }
+            Err(e) => return Err(invalid_secret(spec, &e)),
         }
     }
 
@@ -224,21 +219,7 @@ pub(crate) fn run(
             host: host_path,
             guest: guest_path,
             read_only,
-        } = MountSpec::parse(spec);
-        if let Err(msg) = validate_guest_path(&guest_path) {
-            return Err(Failure::from(format!("invalid mount '{spec}': {msg}")));
-        }
-        if !Path::new(&host_path).exists() {
-            return Err(Failure::from(format!(
-                "mount source does not exist: {host_path}"
-            )));
-        }
-        if std::fs::canonicalize(&host_path).is_ok_and(|p| in_git_dir(&p)) {
-            return Err(Failure::from(format!(
-                "mount source is inside a .git directory, whose config and hooks host git \
-                 runs: {host_path}"
-            )));
-        }
+        } = check_mount(spec)?;
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
         if let Some(cwd) = &cwd
@@ -461,35 +442,19 @@ pub(crate) fn run(
         }
     };
 
-    let mut forwards: Vec<ForwardSpec> = Vec::new();
-    for spec in &cfg.forward_specs {
-        match spec.parse::<ForwardSpec>() {
-            Ok(fwd) => {
-                if fwd.host_port < 1024 {
-                    log::warn!(
-                        "forwarding to privileged host port {}; make sure this is intentional",
-                        fwd.host_port
-                    );
-                }
-                if forwards.iter().any(|f| f.guest_port == fwd.guest_port) {
-                    return Err(Failure::from(format!(
-                        "duplicate forward guest port: {}",
-                        fwd.guest_port
-                    )));
-                }
-                log::info!(
-                    "forward: :{} -> 127.0.0.1:{}",
-                    fwd.guest_port,
-                    fwd.host_port
-                );
-                forwards.push(fwd);
-            }
-            Err(e) => {
-                return Err(Failure::from(format!(
-                    "invalid --forward spec '{spec}': {e}"
-                )));
-            }
+    let mut forwards = parse_forwards(&cfg.forward_specs)?;
+    for fwd in &forwards {
+        if fwd.host_port < 1024 {
+            log::warn!(
+                "forwarding to privileged host port {}; make sure this is intentional",
+                fwd.host_port
+            );
         }
+        log::info!(
+            "forward: :{} -> 127.0.0.1:{}",
+            fwd.guest_port,
+            fwd.host_port
+        );
     }
 
     // Launch headless Chrome if requested. Held until proxy::run returns.
@@ -615,6 +580,71 @@ fn upstream() -> Result<redan::tls::Upstream, Failure> {
 )]
 fn upstream() -> Result<redan::tls::Upstream, Failure> {
     Ok(redan::tls::Upstream::default())
+}
+
+/// Refuse a secret, mount or forward spec the session would refuse, before
+/// the session starts, so a detached run fails in your terminal and not in
+/// its log. A secret's value is only resolved in the session.
+pub(crate) fn check_specs(
+    secrets: &[String],
+    mounts: &[String],
+    forwards: &[String],
+) -> Result<(), Failure> {
+    for spec in secrets {
+        spec.parse::<SecretSpec>()
+            .map_err(|e| invalid_secret(spec, &e))?;
+    }
+    for spec in mounts {
+        check_mount(spec)?;
+    }
+    parse_forwards(forwards)?;
+    Ok(())
+}
+
+fn invalid_secret(spec: &str, e: &str) -> Failure {
+    let redacted = redact_secret_spec(spec);
+    Failure::from(format!("invalid --secret spec '{redacted}': {e}"))
+}
+
+/// The mount `spec` names, if its guest path is one redan allows and its
+/// source exists outside any `.git` directory.
+fn check_mount(spec: &str) -> Result<MountSpec, Failure> {
+    let mount = MountSpec::parse(spec);
+    if let Err(msg) = validate_guest_path(&mount.guest) {
+        return Err(Failure::from(format!("invalid mount '{spec}': {msg}")));
+    }
+    if !Path::new(&mount.host).exists() {
+        return Err(Failure::from(format!(
+            "mount source does not exist: {}",
+            mount.host
+        )));
+    }
+    if std::fs::canonicalize(&mount.host).is_ok_and(|p| in_git_dir(&p)) {
+        return Err(Failure::from(format!(
+            "mount source is inside a .git directory, whose config and hooks host git \
+             runs: {}",
+            mount.host
+        )));
+    }
+    Ok(mount)
+}
+
+/// The forwards `specs` name, each guest port at most once.
+fn parse_forwards(specs: &[String]) -> Result<Vec<ForwardSpec>, Failure> {
+    let mut forwards: Vec<ForwardSpec> = Vec::new();
+    for spec in specs {
+        let fwd: ForwardSpec = spec
+            .parse()
+            .map_err(|e| Failure::from(format!("invalid --forward spec '{spec}': {e}")))?;
+        if forwards.iter().any(|f| f.guest_port == fwd.guest_port) {
+            return Err(Failure::from(format!(
+                "duplicate forward guest port: {}",
+                fwd.guest_port
+            )));
+        }
+        forwards.push(fwd);
+    }
+    Ok(forwards)
 }
 
 fn redact_secret_spec(spec: &str) -> String {
