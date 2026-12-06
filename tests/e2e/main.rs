@@ -775,7 +775,7 @@ fn bad_allow_host_flag_is_refused_before_anything_else() {
 fn bad_secret_mount_or_forward_is_refused_before_the_session() {
     let sandbox = Sandbox::new("test");
     let base = "image = \"test\"\ncommand = \"true\"\ntimeout = 60\n";
-    let cases: [(&str, &[&str], &str); 4] = [
+    let cases: [(&str, &[&str], &str); 5] = [
         (
             "[secrets.NPM_TOKEN]\nvalue = \"npm-token\"\nhosts = [\"*.npmjs.org\"]\n",
             &[],
@@ -784,7 +784,12 @@ fn bad_secret_mount_or_forward_is_refused_before_the_session() {
         (
             "",
             &["--secret", "GH=tok:https://api.github.com"],
-            "secret hosts are exact hostnames",
+            "invalid --secret spec for GH: secret hosts are exact hostnames",
+        ),
+        (
+            "",
+            &["--secret", "DB=postgres://user:hunter2@db"],
+            "invalid --secret spec for DB: secret hosts are exact hostnames",
         ),
         (
             "",
@@ -816,6 +821,11 @@ fn bad_secret_mount_or_forward_is_refused_before_the_session() {
             );
             assert!(
                 String::from_utf8_lossy(&out.stderr).contains(error),
+                "{args:?}: {}",
+                sandbox.explain(&out)
+            );
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("hunter2"),
                 "{args:?}: {}",
                 sandbox.explain(&out)
             );

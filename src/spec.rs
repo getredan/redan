@@ -48,12 +48,13 @@ impl FromStr for SecretSpec {
         if env.len() > 256 {
             return Err("env name too long (max 256 bytes)".into());
         }
-        if env.starts_with(|c: char| c.is_ascii_digit())
-            || !env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            return Err(format!(
-                "env names are letters, digits and underscores, got {env:?}"
-            ));
+        // The message doesn't repeat the name: in a spec that's missing it,
+        // what comes before the `=` is part of the value.
+        if !is_env_name(env) {
+            return Err(
+                "env names are letters, digits and underscores, and don't start with a digit"
+                    .into(),
+            );
         }
         let hosts: Vec<String> = hosts
             .split(',')
@@ -74,6 +75,24 @@ impl FromStr for SecretSpec {
             hosts,
         })
     }
+}
+
+/// The env var name a `--secret` spec starts with, if it's a valid one.
+/// Error messages name a spec by this alone, since any other part of it
+/// can be the value.
+#[must_use]
+pub fn secret_env_name(spec: &str) -> Option<&str> {
+    let (env, _) = spec.split_once('=')?;
+    is_env_name(env).then_some(env)
+}
+
+/// Whether `env` can name an environment variable: letters, digits and
+/// underscores, not starting with a digit, at most 256 bytes.
+fn is_env_name(env: &str) -> bool {
+    !env.is_empty()
+        && env.len() <= 256
+        && !env.starts_with(|c: char| c.is_ascii_digit())
+        && env.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The value can be the secret itself, so it isn't printed.
@@ -209,6 +228,28 @@ mod tests {
             .unwrap_err();
 
         assert!(!err.contains("pass"), "{err}");
+    }
+
+    #[test]
+    fn a_secret_spec_error_does_not_repeat_a_bad_env_name() {
+        let err = "postgres://user:hunter2=x:api.github.com"
+            .parse::<SecretSpec>()
+            .unwrap_err();
+
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn a_secret_env_name_is_only_given_when_it_is_valid() {
+        for (spec, name) in [
+            ("TOKEN=v:api.github.com", Some("TOKEN")),
+            ("DB=postgres://user:hunter2@db", Some("DB")),
+            ("postgres://user:hunter2=x:api.github.com", None),
+            ("ghp_token:api.github.com", None),
+            ("=v:api.github.com", None),
+        ] {
+            assert_eq!(secret_env_name(spec), name, "{spec}");
+        }
     }
 
     #[test]
