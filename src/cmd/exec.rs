@@ -563,7 +563,6 @@ fn discover_report(hosts: &[String]) -> String {
         allowed.join("\n")
     )
 }
-/// Redact a secret spec for error messages. Shows `ENV_VAR=<redacted>:hosts`.
 /// Where the proxy connects upstream. `test-support` builds take fake
 /// servers from the environment, so the end-to-end tests can reach them.
 #[cfg(feature = "test-support")]
@@ -602,8 +601,10 @@ pub(crate) fn check_specs(
 }
 
 fn invalid_secret(spec: &str, e: &str) -> Failure {
-    let redacted = redact_secret_spec(spec);
-    Failure::from(format!("invalid --secret spec '{redacted}': {e}"))
+    match redan::spec::secret_env_name(spec) {
+        Some(env) => Failure::from(format!("invalid --secret spec for {env}: {e}")),
+        None => Failure::from(format!("invalid --secret spec: {e}")),
+    }
 }
 
 /// The mount `spec` names, if its guest path is one redan allows and its
@@ -645,16 +646,6 @@ fn parse_forwards(specs: &[String]) -> Result<Vec<ForwardSpec>, Failure> {
         forwards.push(fwd);
     }
     Ok(forwards)
-}
-
-fn redact_secret_spec(spec: &str) -> String {
-    let Some((name, rest)) = spec.split_once('=') else {
-        return "<malformed>".into();
-    };
-    rest.rsplit_once(':').map_or_else(
-        || format!("{name}=<redacted>"),
-        |(_, hosts)| format!("{name}=<redacted>:{hosts}"),
-    )
 }
 
 /// Parse secret spec: `ENV_VAR=real_value:host1,host2`
@@ -986,6 +977,27 @@ mod tests {
         assert_eq!(binding.real_value(), "secret123");
         assert_eq!(binding.allowed_hosts(), &["api.github.com"]);
         assert!(binding.placeholder().starts_with("redan_ph_token_"));
+    }
+
+    #[test]
+    fn a_bad_secret_spec_is_named_by_its_env_var_and_nothing_else() {
+        for (spec, expected) in [
+            (
+                "DB=postgres://user:hunter2@db",
+                "invalid --secret spec for DB: secret hosts are exact hostnames",
+            ),
+            (
+                "postgres://user:hunter2=x:api.github.com",
+                "invalid --secret spec: env names are",
+            ),
+        ] {
+            let error = check_specs(&[spec.into()], &[], &[])
+                .unwrap_err()
+                .to_string();
+
+            assert!(error.starts_with(expected), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     #[test]

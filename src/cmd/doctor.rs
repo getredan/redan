@@ -158,7 +158,7 @@ pub(crate) fn run(secret_specs: &[String], check_image: Option<&str>, dirs: &Dir
 
     // Validate secrets (never print values)
     for spec in secret_specs {
-        let env_label = spec.split_once('=').map_or("(invalid)", |(name, _)| name);
+        let env_label = redan::spec::secret_env_name(spec).unwrap_or("(invalid)");
 
         match parse_secret(spec) {
             Ok((env_name, binding)) => {
