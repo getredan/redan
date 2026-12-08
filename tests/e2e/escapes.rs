@@ -241,6 +241,8 @@ fn guest_cannot_send_a_real_secret_to_another_host() {
 /// the host's copy of the project shows nothing planted afterwards.
 #[test]
 fn guest_cannot_plant_files_the_host_runs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let sandbox = Sandbox::new("test");
     sandbox.git(&["init", "-q"]);
     let git_config = std::fs::read(sandbox.path("project/.git/config")).unwrap();
@@ -310,11 +312,10 @@ fn guest_cannot_plant_files_the_host_runs() {
         std::fs::read(project.join(".git/config")).unwrap(),
         git_config
     );
-    let mode = std::os::unix::fs::PermissionsExt::mode(
-        &std::fs::metadata(project.join("suid.txt"))
-            .unwrap()
-            .permissions(),
-    );
+    let mode = std::fs::metadata(project.join("suid.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o6000, 0, "setuid bit on the host: {mode:o}");
     assert!(
         events.iter().any(|e| e.event == "fs_deny"),

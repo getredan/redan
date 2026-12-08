@@ -49,18 +49,18 @@ fn policy_refuses_what_it_turns_off() {
 
     for (flags, what) in [
         (
-            &["--allow-host", "*"][..],
+            vec!["--allow-host", "*"],
             "turning the network allowlist off",
         ),
-        (&["--discover"], "--discover"),
-        (&["--browser"], "--browser"),
+        (vec!["--discover"], "--discover"),
+        (vec!["--browser"], "--browser"),
         (
-            &["--audit-log", "/tmp/elsewhere.jsonl"],
+            vec!["--audit-log", "/tmp/elsewhere.jsonl"],
             "an audit log outside the session dir",
         ),
     ] {
         let mut args = vec!["exec", "--image", "test"];
-        args.extend(flags);
+        args.extend(&flags);
         args.extend(["-c", "true"]);
         let out = sandbox.redan(&args, &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -98,8 +98,6 @@ fn policy_that_others_can_write_stops_redan() {
     );
 }
 
-/// Under a policy, the guest's port 22 is closed even to an allowed host,
-/// and the session says which policy applied.
 /// Under a policy, the guest's port 22 is closed even to an allowed host,
 /// and the session says which policy applied.
 #[test]
@@ -171,9 +169,6 @@ fn policy_refuses_a_typed_host_outside_its_ceiling() {
     );
 }
 
-/// A host from a project's `redan.toml` that the ceiling doesn't cover is
-/// dropped with a warning, so a shared config keeps working under a stricter
-/// policy, and the guest can't reach it.
 /// A host from a project's `redan.toml` that the ceiling doesn't cover is
 /// dropped with a warning, so a shared config keeps working under a stricter
 /// policy, and the guest can't reach it.
