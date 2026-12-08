@@ -96,21 +96,19 @@ impl Upstream {
         let Some(servers) = lookup(Self::TEST_SERVERS_VAR) else {
             return Ok(None);
         };
-        let servers = servers
-            .split(',')
-            .map(|pair| {
-                let (host, addr) = pair.split_once('=').ok_or_else(|| {
-                    format!(
-                        "{}: expected host=addr, got {pair:?}",
-                        Self::TEST_SERVERS_VAR
-                    )
-                })?;
-                let addr = addr
-                    .parse()
-                    .map_err(|e| format!("{}: {addr:?}: {e}", Self::TEST_SERVERS_VAR))?;
-                Ok((host.to_string(), addr))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut pairs = Vec::new();
+        for pair in servers.split(',') {
+            let Some((host, addr)) = pair.split_once('=') else {
+                return Err(format!(
+                    "{}: expected host=addr, got {pair:?}",
+                    Self::TEST_SERVERS_VAR
+                ));
+            };
+            let addr = addr
+                .parse()
+                .map_err(|e| format!("{}: {addr:?}: {e}", Self::TEST_SERVERS_VAR))?;
+            pairs.push((host.to_string(), addr));
+        }
         let ca_path = lookup(Self::TEST_CA_VAR).ok_or_else(|| {
             format!(
                 "{} is set but {} isn't",
@@ -120,7 +118,7 @@ impl Upstream {
         })?;
         let ca = rustls::pki_types::CertificateDer::from_pem_file(&ca_path)
             .map_err(|e| format!("{}: cannot read {ca_path}: {e}", Self::TEST_CA_VAR))?;
-        Self::with_test_servers(&servers, ca).map(Some)
+        Self::with_test_servers(&pairs, ca).map(Some)
     }
 }
 

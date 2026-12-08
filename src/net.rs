@@ -89,7 +89,10 @@ impl VirtioNetDevice {
             self.peer_closed = true;
             return None;
         }
-        result.ok().map(|()| buf)
+        if result.is_err() {
+            return None;
+        }
+        Some(buf)
     }
 }
 

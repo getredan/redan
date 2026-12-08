@@ -130,7 +130,10 @@ fn parse_qname(packet: &[u8], start: usize) -> Option<(String, usize)> {
     // for SSH, your resolver, so a name that isn't a hostname gets no answer.
     // That also keeps it within 253 characters (RFC 1035 s2.3.4).
     let name = labels.join(".");
-    crate::host::is_name(&name).then_some((name, pos))
+    if !crate::host::is_name(&name) {
+        return None;
+    }
+    Some((name, pos))
 }
 
 /// DNS name compression pointer to the question name at byte offset 12.

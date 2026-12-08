@@ -27,17 +27,16 @@ pub fn first_line(data: &[u8]) -> String {
         .iter()
         .position(|&b| b == b'\r' || b == b'\n')
         .unwrap_or(data.len());
-    String::from_utf8_lossy(data.get(..end).unwrap_or(data))
-        .chars()
-        .flat_map(|c| {
-            let escaped: Vec<char> = if c.is_control() {
-                c.escape_default().collect()
-            } else {
-                vec![c]
-            };
-            escaped
-        })
-        .collect()
+    let line = String::from_utf8_lossy(data.get(..end).unwrap_or(data));
+    let mut out = String::new();
+    for c in line.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The credentials of an `Authorization` header value that uses the Basic
@@ -47,7 +46,10 @@ pub fn first_line(data: &[u8]) -> String {
 pub fn basic_token(value: &[u8]) -> Option<&str> {
     let value = std::str::from_utf8(value).ok()?;
     let (scheme, token) = value.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("basic").then_some(token.trim())
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    Some(token.trim())
 }
 
 /// How far a request has arrived.
@@ -134,10 +136,9 @@ impl<'a> RequestHead<'a> {
     /// The first `Content-Length`, if there's one that parses.
     #[must_use]
     pub fn content_length(&self) -> Option<usize> {
-        self.values("content-length")
-            .next()
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .and_then(|value| value.trim().parse().ok())
+        let value = self.values("content-length").next()?;
+        let value = std::str::from_utf8(value).ok()?;
+        value.trim().parse().ok()
     }
 
     /// Whether the method is `CONNECT`. Past TLS termination it makes no
@@ -191,11 +192,16 @@ impl<'a> RequestHead<'a> {
             return Err(Misaddressed::OtherHost);
         }
         let mut hosts = self.values("host");
-        let (Some(host), None) = (hosts.next(), hosts.next()) else {
+        let Some(host) = hosts.next() else {
             return Err(Misaddressed::OtherHost);
         };
-        let names_sni = |name: &[u8]| name.eq_ignore_ascii_case(sni.as_bytes());
-        if !names_sni(host) && !host.strip_suffix(b":443").is_some_and(names_sni) {
+        if hosts.next().is_some() {
+            return Err(Misaddressed::OtherHost);
+        }
+        let host_without_port = host.strip_suffix(b":443").unwrap_or(host);
+        if !host.eq_ignore_ascii_case(sni.as_bytes())
+            && !host_without_port.eq_ignore_ascii_case(sni.as_bytes())
+        {
             return Err(Misaddressed::OtherHost);
         }
         let end = self
