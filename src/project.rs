@@ -29,13 +29,14 @@ const GIT_ENV: &[&str] = &["PATH", "HOME", "XDG_CONFIG_HOME"];
 /// Run host git in `dir` with `args`. `core.fsmonitor` is off, since a
 /// repo's config could otherwise make git run a program.
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
-        .env_clear()
-        .envs(
-            GIT_ENV
-                .iter()
-                .filter_map(|var| Some((var, std::env::var_os(var)?))),
-        )
+    let mut command = Command::new("git");
+    command.env_clear();
+    for var in GIT_ENV {
+        if let Some(value) = std::env::var_os(var) {
+            command.env(var, value);
+        }
+    }
+    let output = command
         .arg("-C")
         .arg(dir)
         .args(["-c", "core.fsmonitor=false"])
@@ -97,18 +98,18 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
 
 /// The remotes of the checkout at `dir`, normalized.
 fn remotes_of(dir: &Path) -> Result<Vec<String>, String> {
-    remote_urls(dir)?
-        .iter()
-        .map(|url| {
+    let mut remotes = Vec::new();
+    for url in remote_urls(dir)? {
+        let Some(remote) = normalize_remote(&url) else {
             // The URL can hold a token, so the message names the checkout.
-            normalize_remote(url).ok_or_else(|| {
-                format!(
-                    "can't read a remote URL of {}, see `git -C {0} remote -v`",
-                    dir.display()
-                )
-            })
-        })
-        .collect()
+            return Err(format!(
+                "can't read a remote URL of {}, see `git -C {0} remote -v`",
+                dir.display()
+            ));
+        };
+        remotes.push(remote);
+    }
+    Ok(remotes)
 }
 
 /// Every URL git would fetch from or push to for `toplevel`.
@@ -138,11 +139,11 @@ pub fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
         &["config", "--local", "--get-regexp", r"^submodule\..*\.url$"],
     )
     .unwrap_or_default();
-    urls.extend(
-        submodules
-            .lines()
-            .filter_map(|line| line.split_once(' ').map(|(_, url)| url.trim().to_string())),
-    );
+    for line in submodules.lines() {
+        if let Some((_, url)) = line.split_once(' ') {
+            urls.push(url.trim().to_string());
+        }
+    }
     urls.sort();
     urls.dedup();
     Ok(urls)
@@ -206,8 +207,9 @@ struct Nested {
 /// Every `.git` below `toplevel` other than its own, sorted by whether
 /// `.gitmodules` lists it.
 fn nested_checkouts(toplevel: &Path) -> Result<Nested, String> {
-    let submodules: Vec<PathBuf> = if toplevel.join(".gitmodules").is_file() {
-        git(
+    let mut submodules = Vec::new();
+    if toplevel.join(".gitmodules").is_file() {
+        let listed = git(
             toplevel,
             &[
                 "config",
@@ -217,16 +219,13 @@ fn nested_checkouts(toplevel: &Path) -> Result<Nested, String> {
                 r"\.path$",
             ],
         )
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            line.split_once(' ')
-                .map(|(_, path)| toplevel.join(path.trim()))
-        })
-        .collect()
-    } else {
-        Vec::new()
-    };
+        .unwrap_or_default();
+        for line in listed.lines() {
+            if let Some((_, path)) = line.split_once(' ') {
+                submodules.push(toplevel.join(path.trim()));
+            }
+        }
+    }
     let mut found = Vec::new();
     let mut walk = walkdir::WalkDir::new(toplevel).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
@@ -260,24 +259,24 @@ fn nested_checkouts(toplevel: &Path) -> Result<Nested, String> {
 /// `http` or `git` URL or the `user@host:path` form, like a local path.
 #[must_use]
 pub fn normalize_remote(url: &str) -> Option<String> {
-    let (host, path) = ["ssh://", "https://", "http://", "git://"]
+    let after_scheme = ["ssh://", "https://", "http://", "git://"]
         .iter()
-        .find_map(|scheme| url.strip_prefix(scheme))
-        .map_or_else(
-            || {
-                // user@host:path, as git reads it: anything with a colon
-                // before the first slash. A local path has no colon there.
-                let (authority, path) = url.split_once(':')?;
-                let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-                (!path.starts_with("//")).then_some((host, path))
-            },
-            |rest| {
-                let (authority, path) = rest.split_once('/')?;
-                let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-                let host = host.split(':').next()?;
-                Some((host, path))
-            },
-        )?;
+        .find_map(|scheme| url.strip_prefix(scheme));
+    let (host, path) = if let Some(rest) = after_scheme {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = host.split(':').next()?;
+        (host, path)
+    } else {
+        // user@host:path, as git reads it: anything with a colon
+        // before the first slash. A local path has no colon there.
+        let (authority, path) = url.split_once(':')?;
+        if path.starts_with("//") {
+            return None;
+        }
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        (host, path)
+    };
     // The allowlist refuses IP addresses, but a remote can name its server by
     // one, and a protected pattern can too.
     if !crate::host::is_name(host) && host.parse::<std::net::Ipv4Addr>().is_err() {

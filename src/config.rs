@@ -74,19 +74,21 @@ impl FilesConfig {
     /// takes access away.
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
-        let union = |mut patterns: Vec<String>, more: Vec<String>| {
-            for pattern in more {
-                if !patterns.contains(&pattern) {
-                    patterns.push(pattern);
-                }
-            }
-            patterns
-        };
         Self {
             hide: union(self.hide, other.hide),
             read_only: union(self.read_only, other.read_only),
         }
     }
+}
+
+/// `first` with each entry of `more` it doesn't have yet added at the end.
+fn union(mut first: Vec<String>, more: Vec<String>) -> Vec<String> {
+    for entry in more {
+        if !first.contains(&entry) {
+            first.push(entry);
+        }
+    }
+    first
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -130,10 +132,10 @@ impl Config {
         self.mount
             .values()
             .map(|m| {
-                let base = m
-                    .target
-                    .as_ref()
-                    .map_or_else(|| m.source.clone(), |t| format!("{}:{t}", m.source));
+                let base = match &m.target {
+                    Some(target) => format!("{}:{target}", m.source),
+                    None => m.source.clone(),
+                };
                 if m.read_only {
                     format!("{base}:ro")
                 } else {
@@ -160,18 +162,8 @@ impl Config {
 ///   collisions.
 #[must_use]
 pub fn overlay(base: Config, top: Config) -> Config {
-    let mut allow = base.network.allow;
-    for host in top.network.allow {
-        if !allow.contains(&host) {
-            allow.push(host);
-        }
-    }
-    let mut forward = base.network.forward;
-    for spec in top.network.forward {
-        if !forward.contains(&spec) {
-            forward.push(spec);
-        }
-    }
+    let allow = union(base.network.allow, top.network.allow);
+    let forward = union(base.network.forward, top.network.forward);
 
     let mut secrets = base.secrets;
     secrets.extend(top.secrets);
@@ -220,9 +212,14 @@ pub struct ClaudeDomains {
 #[must_use]
 pub fn claude_allowed_domains(project: &Path, home: Option<&Path>) -> ClaudeDomains {
     let claude_dir = |dir: &Path| dir.join(".claude").canonicalize().ok();
-    let home = home.filter(|home| claude_dir(home) != claude_dir(project));
+    let mut dirs = vec![project];
+    if let Some(home) = home
+        && claude_dir(home) != claude_dir(project)
+    {
+        dirs.push(home);
+    }
     let mut domains = ClaudeDomains::default();
-    for dir in std::iter::once(project).chain(home) {
+    for dir in dirs {
         for name in ["settings.local.json", "settings.json"] {
             if let Some(found) = read_claude_settings(&dir.join(".claude").join(name)) {
                 domains.hosts.extend(found.hosts);
@@ -567,9 +564,10 @@ target = "/workspace"
     #[test]
     fn read_claude_settings_warns_about_the_first_few_skipped_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let entries: Vec<String> = std::iter::repeat_n(r#""*""#.to_string(), 1000)
-            .chain((0..100).map(|i| format!(r#""host:{i}""#)))
-            .collect();
+        let mut entries = vec![r#""*""#.to_string(); 1000];
+        for i in 0..100 {
+            entries.push(format!(r#""host:{i}""#));
+        }
         write_claude_settings(
             dir.path(),
             "settings.json",

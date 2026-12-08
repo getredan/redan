@@ -267,13 +267,14 @@ pub fn protected_remotes(protected: &ProtectedPolicy) -> Result<globset::GlobSet
 }
 
 fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.split('.').map(str::parse);
-    let parsed = (
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    );
-    parts.next().is_none().then_some(parsed)
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
 }
 
 /// What a session asks for, as far as the policy cares.
@@ -439,18 +440,19 @@ fn check_profile(
     if launch.run_as != profile.run_as {
         return Err(ProfileField::User);
     }
-    let own_secrets: Vec<String> = profile
-        .auth
-        .iter()
-        .filter_map(|method| match method {
-            AuthMethod::EnvSecret { env_var, hosts, .. } => Some((env_var, hosts.join(","))),
-            AuthMethod::StagedFiles { .. } => None,
-        })
-        .flat_map(|(env_var, hosts)| {
-            [SecretRef::Env(env_var), SecretRef::Credential(env_var)]
-                .map(|value| format!("{env_var}={value}:{hosts}"))
-        })
-        .collect();
+    let mut own_secrets = Vec::new();
+    for method in profile.auth {
+        match method {
+            AuthMethod::EnvSecret { env_var, hosts, .. } => {
+                let hosts = hosts.join(",");
+                let from_env = SecretRef::Env(env_var);
+                let from_login = SecretRef::Credential(env_var);
+                own_secrets.push(format!("{env_var}={from_env}:{hosts}"));
+                own_secrets.push(format!("{env_var}={from_login}:{hosts}"));
+            }
+            AuthMethod::StagedFiles { .. } => {}
+        }
+    }
     if let Some(spec) = launch
         .secret_specs
         .iter()
