@@ -51,7 +51,7 @@ pub(crate) fn exec(
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
     let config_file = cmd::trust::load_config(dirs)?;
-    if let Some((ref path, _, _)) = config_file {
+    if let Some((path, _, _)) = &config_file {
         eprintln!("config: {}", path.display());
     }
 
@@ -81,12 +81,11 @@ pub(crate) fn exec(
         }
     } else if !explicit {
         // No config, no explicit flags: try auto-detect
-        if let Some(auto) = redan::auto_detect::detect(dirs) {
+        if let Some(mut auto) = redan::auto_detect::detect(dirs) {
             build_image_if_needed(&auto, dirs)?;
             for msg in &auto.messages {
                 eprintln!("  {msg}");
             }
-            let mut auto = auto;
             let named_hosts = hosts_named_in(&auto.config);
             allow_git_remote_hosts(&mut auto, policy);
             Base {
@@ -150,11 +149,9 @@ impl Base {
 /// bound to.
 fn hosts_named_in(cfg: &config::Config) -> Vec<String> {
     let mut hosts = cfg.network.allow.clone();
-    hosts.extend(
-        cfg.secret_specs()
-            .iter()
-            .flat_map(|spec| cmd::exec::secret_spec_hosts(spec)),
-    );
+    for spec in cfg.secret_specs() {
+        hosts.extend(cmd::exec::secret_spec_hosts(&spec));
+    }
     hosts
 }
 
@@ -311,9 +308,10 @@ fn check_files(files: &config::FilesConfig) -> Result<(), Failure> {
              keeps read-only writable: {pattern:?}"
         )));
     }
-    redan::filter::Rules::new(&files.hide, &files.read_only)
-        .map(drop)
-        .map_err(|e| Failure::from(format!("error: [files] has an {e}")))
+    if let Err(e) = redan::filter::Rules::new(&files.hide, &files.read_only) {
+        return Err(Failure::from(format!("error: [files] has an {e}")));
+    }
+    Ok(())
 }
 
 /// The rootfs a session boots: the image `image_name` names, looked up with
@@ -332,7 +330,9 @@ fn rootfs_for(
                     "image '{name}' not found. Run: redan image create {name} ..."
                 )));
             }
-            if let Some(days) = found.age_days.filter(|days| *days > STALE_IMAGE_DAYS) {
+            if let Some(days) = found.age_days
+                && days > STALE_IMAGE_DAYS
+            {
                 warnings.push(format!(
                     "image '{name}' is {days} days old. Run: redan image update {name}"
                 ));
@@ -366,12 +366,9 @@ fn plan(
         mut named_hosts,
     } = base;
     named_hosts.extend(args.allow_hosts.iter().cloned());
-    named_hosts.extend(
-        facts
-            .cli_secrets
-            .iter()
-            .flat_map(|spec| cmd::exec::secret_spec_hosts(spec)),
-    );
+    for spec in &facts.cli_secrets {
+        named_hosts.extend(cmd::exec::secret_spec_hosts(spec));
+    }
     let mut secrets = facts.cli_secrets;
     secrets.extend(cfg.secret_specs());
 
@@ -389,11 +386,10 @@ fn plan(
     let mut allow_hosts = args.allow_hosts;
     allow_hosts.extend(cfg.network.allow.clone());
     allow_hosts.extend(facts.claude_hosts);
-    if let Some(e) = allow_hosts
-        .iter()
-        .find_map(|host| redan::host::entry_error(host))
-    {
-        return Err(Failure::from(format!("error: {e}")));
+    for host in &allow_hosts {
+        if let Some(e) = redan::host::entry_error(host) {
+            return Err(Failure::from(format!("error: {e}")));
+        }
     }
     check_files(&cfg.files)?;
 
@@ -521,13 +517,12 @@ pub(crate) fn run(
     // if the config needs trust it doesn't have.
     let project_config = cmd::trust::load_config(dirs)?;
 
-    let auto = resolve_run_target(args.agent.as_deref(), dirs)?;
+    let mut auto = resolve_run_target(args.agent.as_deref(), dirs)?;
 
     build_image_if_needed(&auto, dirs)?;
     for msg in &auto.messages {
         eprintln!("  {msg}");
     }
-    let mut auto = auto;
     let mut named_hosts = hosts_named_in(&auto.config);
     allow_git_remote_hosts(&mut auto, policy);
 

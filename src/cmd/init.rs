@@ -45,10 +45,13 @@ pub(crate) fn run(claude: bool) -> Result<(), Failure> {
     }
 
     // Image name from current directory name (same convention as docker-compose)
-    let image_name = std::env::current_dir()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "dev".into());
+    let image_name = if let Ok(dir) = std::env::current_dir()
+        && let Some(name) = dir.file_name()
+    {
+        name.to_string_lossy().into_owned()
+    } else {
+        "dev".into()
+    };
     cfg.image = Some(image_name);
 
     if claude {
@@ -111,10 +114,10 @@ pub(crate) fn run(claude: bool) -> Result<(), Failure> {
             .copied();
 
         if let Some(dc) = devcontainer_path {
-            let dc_dir = Path::new(dc)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map_or_else(|| ".".into(), |p| p.to_string_lossy().into_owned());
+            let dc_dir = match Path::new(dc).parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_string_lossy().into_owned(),
+                _ => ".".into(),
+            };
             eprintln!("  1. Build the image from your devcontainer:");
             eprintln!("     redan image import {img} --devcontainer {dc_dir}");
         } else if let Some(df) = dockerfile {

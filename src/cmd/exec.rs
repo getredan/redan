@@ -91,7 +91,10 @@ pub(crate) fn run(
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
     // Create or reuse session
-    let session_id = existing_session.map_or_else(session::new_id, Into::into);
+    let session_id = match existing_session {
+        Some(id) => id.to_string(),
+        None => session::new_id(),
+    };
     if existing_session.is_some() && !session::valid_session_id(&session_id) {
         return Err(Failure::from(format!("invalid session ID: {session_id}")));
     }
@@ -141,7 +144,6 @@ pub(crate) fn run(
         .unwrap_or_else(|| session_audit.to_string_lossy().into_owned());
     let audit_log = redan::audit::open(Path::new(&audit_log_path))
         .map_err(|e| Failure::from(format!("cannot open audit log {audit_log_path}: {e}")))?;
-    let audit_log_path = Some(audit_log_path.as_str());
 
     let ca = MitmCa::generate()
         .map_err(|e| Failure::from(format!("failed to generate MITM CA: {e}")))?;
@@ -238,7 +240,14 @@ pub(crate) fn run(
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(&session_id, &tag, &host_path, cfg, audit_log_path, dirs)?;
+        let filter = start_filter(
+            &session_id,
+            &tag,
+            &host_path,
+            cfg,
+            Some(&audit_log_path),
+            dirs,
+        )?;
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -567,9 +576,9 @@ fn discover_report(hosts: &[String]) -> String {
 /// servers from the environment, so the end-to-end tests can reach them.
 #[cfg(feature = "test-support")]
 fn upstream() -> Result<redan::tls::Upstream, Failure> {
-    redan::tls::Upstream::from_test_env(|var| std::env::var(var).ok())
-        .map(Option::unwrap_or_default)
-        .map_err(|e| Failure::from(format!("error: {e}")))
+    let upstream = redan::tls::Upstream::from_test_env(|var| std::env::var(var).ok())
+        .map_err(|e| Failure::from(format!("error: {e}")))?;
+    Ok(upstream.unwrap_or_default())
 }
 
 #[cfg(not(feature = "test-support"))]
@@ -837,22 +846,20 @@ fn start_filter(
             mountpoint.display()
         )));
     }
+    let mut read_only = redan::filter::builtin_read_only();
+    read_only.extend(redan::project::git_read_only(Path::new(host_path)));
+    // `launch` refuses `!` in config patterns, since one would make a
+    // built-in read-only path writable. Only the built-in list has them.
+    for pattern in &cfg.read_only {
+        if !pattern.starts_with('!') {
+            read_only.push(pattern.clone());
+        }
+    }
     let config = FilterConfig {
         source: host_path.into(),
         mountpoint,
         hide: cfg.hide.clone(),
-        // `launch` refuses `!` in config patterns, since one would make a
-        // built-in read-only path writable. Only the built-in list has them.
-        read_only: redan::filter::builtin_read_only()
-            .into_iter()
-            .chain(redan::project::git_read_only(Path::new(host_path)))
-            .chain(
-                cfg.read_only
-                    .iter()
-                    .filter(|p| !p.starts_with('!'))
-                    .cloned(),
-            )
-            .collect(),
+        read_only,
         audit_log: audit_log_path.map(PathBuf::from),
     };
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))

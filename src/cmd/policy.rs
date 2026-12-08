@@ -64,22 +64,23 @@ pub(crate) fn check_typed(
     forwards: &[String],
 ) -> Result<(), String> {
     let network = &loaded.policy.network;
-    if let Some(host) = hosts
-        .iter()
-        .find(|host| *host != redan::host::ALL && !network.covers(host))
-    {
-        return Err(format!(
-            "--allow-host {host} is outside the admin policy's [network] allow ({}) in {}",
-            network.allow.join(", "),
-            loaded.path.display()
-        ));
+    for host in hosts {
+        if host != redan::host::ALL && !network.covers(host) {
+            return Err(format!(
+                "--allow-host {host} is outside the admin policy's [network] allow ({}) in {}",
+                network.allow.join(", "),
+                loaded.path.display()
+            ));
+        }
     }
-    if let Some(spec) = forwards.iter().find(|spec| !forward_allowed(loaded, spec)) {
-        return Err(format!(
-            "--forward {spec} uses a host port outside the admin policy's forward_ports ({:?}) in {}",
-            network.forward_ports,
-            loaded.path.display()
-        ));
+    for spec in forwards {
+        if !forward_allowed(loaded, spec) {
+            return Err(format!(
+                "--forward {spec} uses a host port outside the admin policy's forward_ports ({:?}) in {}",
+                network.forward_ports,
+                loaded.path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -144,15 +145,16 @@ pub(crate) fn apply(
     request.host_ceiling = Some(loaded.policy.network.clone());
     request.ssh = false;
     request.deny_git_push = true;
-    let add = |patterns: &mut Vec<String>, from: &[String]| {
-        for pattern in from {
-            if !patterns.contains(pattern) {
-                patterns.push(pattern.clone());
-            }
+    for pattern in &loaded.policy.files.hide {
+        if !request.hide.contains(pattern) {
+            request.hide.push(pattern.clone());
         }
-    };
-    add(&mut request.hide, &loaded.policy.files.hide);
-    add(&mut request.read_only, &loaded.policy.files.read_only);
+    }
+    for pattern in &loaded.policy.files.read_only {
+        if !request.read_only.contains(pattern) {
+            request.read_only.push(pattern.clone());
+        }
+    }
     Ok(())
 }
 
@@ -174,12 +176,10 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
         Err(why) => return refuse(why),
     };
     let protected = redan::policy::protected_remotes(&loaded.policy.protected)?;
-    if let Some(remote) = project
-        .remotes
-        .iter()
-        .find(|remote| protected.is_match(remote))
-    {
-        return refuse(format!("its remote {remote} is protected"));
+    for remote in &project.remotes {
+        if protected.is_match(remote) {
+            return refuse(format!("its remote {remote} is protected"));
+        }
     }
     for path in &loaded.policy.protected.paths {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
@@ -260,14 +260,10 @@ pub(crate) fn doctor(dirs: &Dirs) -> bool {
                 );
             }
             Ok(auto) => {
-                let sources: Vec<&String> = auto.config.secrets.keys().collect();
+                let sources: Vec<&str> = auto.config.secrets.keys().map(String::as_str).collect();
                 println!(
                     "[ok]   agent {agent}: credentials from {}",
-                    sources
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    sources.join(", ")
                 );
             }
             Err(ResolveError::NoAuth(_)) => {
