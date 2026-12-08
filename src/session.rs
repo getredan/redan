@@ -36,12 +36,11 @@ mod hex {
     use std::fmt::Write;
 
     pub fn encode(bytes: &[u8]) -> String {
-        bytes
-            .iter()
-            .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-                let _ = write!(s, "{b:02x}");
-                s
-            })
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(s, "{b:02x}");
+        }
+        s
     }
 }
 
@@ -85,10 +84,12 @@ pub fn audit_log_path(id: &str, dirs: &Dirs) -> PathBuf {
 }
 
 /// Resolved audit log path: custom path from metadata if set, default otherwise.
+#[must_use]
 pub fn resolved_audit_log_path(meta: &SessionMeta, dirs: &Dirs) -> PathBuf {
-    meta.audit_log
-        .as_deref()
-        .map_or_else(|| audit_log_path(&meta.id, dirs), PathBuf::from)
+    match &meta.audit_log {
+        Some(path) => PathBuf::from(path),
+        None => audit_log_path(&meta.id, dirs),
+    }
 }
 
 /// `path` made absolute against `base`, unchanged if it already is.
@@ -205,11 +206,13 @@ pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta
     let sessions = list_sessions(dirs);
     let Some(query) = id_or_name else {
         // No query: return most recent running session, or most recent overall
-        return sessions
+        if let Some(s) = sessions
             .iter()
             .find(|s| matches!(s.status, SessionStatus::Running) && s.is_alive())
-            .or_else(|| sessions.first())
-            .cloned();
+        {
+            return Some(s.clone());
+        }
+        return sessions.first().cloned();
     };
 
     // Try exact ID match
@@ -251,7 +254,14 @@ mod tests {
     use super::*;
 
     fn dirs() -> Dirs {
-        Dirs::from_env(|var| (var == "HOME").then(|| "/home/you".into())).unwrap()
+        Dirs::from_env(|var| {
+            if var == "HOME" {
+                Some("/home/you".into())
+            } else {
+                None
+            }
+        })
+        .unwrap()
     }
 
     #[test]

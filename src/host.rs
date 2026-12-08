@@ -23,12 +23,11 @@ pub fn is_name(name: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     };
-    name.len() <= 253
-        && name.split('.').all(is_label)
-        && !name
-            .rsplit('.')
-            .next()
-            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    if name.len() > 253 || !name.split('.').all(is_label) {
+        return false;
+    }
+    let tld = name.rsplit_once('.').map_or(name, |(_, tld)| tld);
+    !tld.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Whether `entry` is a hostname or a `*.example.com` pattern, the two forms
@@ -53,21 +52,27 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     let Some(dot) = name.len().checked_sub(suffix.len() + 1) else {
         return false;
     };
-    !suffix.is_empty()
-        && dot > 0
-        && name.as_bytes().get(dot) == Some(&b'.')
-        && name
-            .get(dot + 1..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    if suffix.is_empty() || dot == 0 || name.as_bytes().get(dot) != Some(&b'.') {
+        return false;
+    }
+    let Some(tail) = name.get(dot + 1..) else {
+        return false;
+    };
+    tail.eq_ignore_ascii_case(suffix)
 }
 
 /// Whether the allowlist entry `entry` stays inside the pattern `ceiling`:
 /// the same entry, a host `ceiling` matches, or a narrower `*.` pattern.
 #[must_use]
 pub fn covers(ceiling: &str, entry: &str) -> bool {
-    ceiling.eq_ignore_ascii_case(entry)
-        || (ceiling.starts_with("*.")
-            && matches(ceiling, entry.strip_prefix("*.").unwrap_or(entry)))
+    if ceiling.eq_ignore_ascii_case(entry) {
+        return true;
+    }
+    if !ceiling.starts_with("*.") {
+        return false;
+    }
+    let name = entry.strip_prefix("*.").unwrap_or(entry);
+    matches(ceiling, name)
 }
 
 /// Why `entry` can't go on the allowlist, or `None` if it can.
@@ -149,22 +154,16 @@ impl Allowlist {
         let Some(hosts) = hosts else {
             return Self::All;
         };
-        let origin = |pattern: &str| {
-            if named.iter().any(|n| n.eq_ignore_ascii_case(pattern)) {
+        let mut entries = Vec::new();
+        for pattern in hosts {
+            let origin = if named.iter().any(|n| n.eq_ignore_ascii_case(&pattern)) {
                 Origin::Named
             } else {
                 Origin::Project
-            }
-        };
-        Self::Only(
-            hosts
-                .into_iter()
-                .map(|pattern| {
-                    let from = origin(&pattern);
-                    (pattern, from)
-                })
-                .collect(),
-        )
+            };
+            entries.push((pattern, origin));
+        }
+        Self::Only(entries)
     }
 
     /// Whether the guest may connect to `name`.
