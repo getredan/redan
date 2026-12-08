@@ -230,9 +230,11 @@ default-deny egress off:
 - Without a terminal and without prior trust (CI, detached runs), redan does not
   use the config and tells you to run `redan trust`. It is never auto-trusted.
 
-Trust is keyed by a SHA-256 of the file's contents, so editing the file (for
-example, a compromised agent rewriting the mounted `redan.toml`) invalidates
-trust until you review and trust it again. The safe subset is enforced by
+Trust is keyed by the project's own `redan.toml` and a SHA-256 of its
+contents, so editing the file (for example, a compromised agent rewriting the
+mounted `redan.toml`) invalidates trust until you review and trust it again.
+The file itself isn't resolved for the key, so a `redan.toml` that links to
+a config elsewhere needs trust of its own. The safe subset is enforced by
 exhaustively classifying every config field, so a field added in a future
 release cannot silently load without trust.
 

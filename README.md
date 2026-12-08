@@ -347,9 +347,10 @@ redan trust path/to/redan.toml
 redan untrust            # revoke
 ```
 
-Trust is keyed by a hash of the file's contents (in
+Trust is keyed by the project's `redan.toml` and a hash of its contents (in
 `~/.local/state/redan/trust.json`), so editing the config requires trusting it
-again. It's a local consent record, not a signature: it guards against an
+again, and a link to a config you trusted in another project needs trust of
+its own. It's a local consent record, not a signature: it guards against an
 unreviewed config and against the sandboxed agent rewriting the mounted file,
 not against someone who already has your user account. See
 [docs/security-model.md](docs/security-model.md).

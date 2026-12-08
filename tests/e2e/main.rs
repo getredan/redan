@@ -632,6 +632,32 @@ timeout = 60
     );
 }
 
+/// Trust belongs to a project's own `redan.toml`. A link to a config you
+/// trusted in another project doesn't carry that project's trust over.
+#[test]
+fn redan_toml_linked_to_a_trusted_config_needs_its_own_trust() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("other/redan.toml", ALLOW_ALL_CONFIG);
+    let trusted = sandbox.redan(&["trust", "../other/redan.toml"], &[]);
+    assert!(trusted.status.success(), "{}", sandbox.explain(&trusted));
+    std::os::unix::fs::symlink("../other/redan.toml", sandbox.path("project/redan.toml")).unwrap();
+
+    let refused = sandbox.redan(&["exec"], &[]);
+
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "{}",
+        sandbox.explain(&refused)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("needs trust and this is a non-interactive session"),
+        "{}",
+        sandbox.explain(&refused)
+    );
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.
