@@ -58,11 +58,7 @@ impl ImageMeta {
     pub fn save(&self, image_dir: &Path) -> Result<(), String> {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("cannot serialize image meta: {e}"))?;
-        Rootfs::open(image_dir)
-            .and_then(|root| {
-                root.create(Path::new(META_FILE))?
-                    .write_all(json.as_bytes())
-            })
+        write_meta_file(image_dir, &json)
             .map_err(|e| format!("cannot write {}: {e}", image_dir.join(META_FILE).display()))
     }
 
@@ -87,6 +83,12 @@ impl ImageMeta {
         // A negative age (clock skew, future timestamp) counts as zero days
         Some(u64::try_from(duration.whole_days()).unwrap_or(0))
     }
+}
+
+fn write_meta_file(image_dir: &Path, json: &str) -> std::io::Result<()> {
+    let root = Rootfs::open(image_dir)?;
+    root.create(Path::new(META_FILE))?
+        .write_all(json.as_bytes())
 }
 
 #[cfg(test)]

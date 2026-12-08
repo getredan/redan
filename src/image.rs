@@ -353,24 +353,21 @@ fn import_docker_inner(
     {
         Err(e) => Err(format!("could not start docker export: {e}")),
         Ok(mut exporter) => {
-            let tar_result = exporter
-                .stdout
-                .take()
-                .ok_or_else(|| "docker export produced no stdout".to_string())
-                .and_then(|stdout| {
-                    match std::process::Command::new("tar")
-                        .arg("xf")
-                        .arg("-")
-                        .arg("-C")
-                        .arg(&dest)
-                        .stdin(std::process::Stdio::from(stdout))
-                        .status()
-                    {
-                        Err(e) => Err(format!("could not run tar: {e}")),
-                        Ok(s) if s.success() => Ok(()),
-                        Ok(s) => Err(format!("tar extraction failed ({s})")),
-                    }
-                });
+            let tar_result = match exporter.stdout.take() {
+                None => Err("docker export produced no stdout".to_string()),
+                Some(stdout) => match std::process::Command::new("tar")
+                    .arg("xf")
+                    .arg("-")
+                    .arg("-C")
+                    .arg(&dest)
+                    .stdin(std::process::Stdio::from(stdout))
+                    .status()
+                {
+                    Err(e) => Err(format!("could not run tar: {e}")),
+                    Ok(s) if s.success() => Ok(()),
+                    Ok(s) => Err(format!("tar extraction failed ({s})")),
+                },
+            };
             // Reap docker after tar has drained the pipe.
             let docker_result = match exporter.wait() {
                 Err(e) => Err(format!("could not wait on docker export: {e}")),
@@ -379,7 +376,10 @@ fn import_docker_inner(
             };
             // Prefer tar's error: if tar dies, docker fails on the broken pipe
             // too, but tar's failure is the root cause worth surfacing.
-            tar_result.and(docker_result)
+            match tar_result {
+                Err(msg) => Err(msg),
+                Ok(()) => docker_result,
+            }
         }
     };
 
@@ -548,15 +548,12 @@ fn import_devcontainer_inner(name: &str, config_path: &str, dirs: &Dirs) -> io::
 
     // dockerComposeFile: build the target service with docker compose
     if let Some(compose_file) = config.get("dockerComposeFile").and_then(|v| v.as_str()) {
-        let service = config
-            .get("service")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "devcontainer.json has 'dockerComposeFile' but no 'service'",
-                )
-            })?;
+        let Some(service) = config.get("service").and_then(|v| v.as_str()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "devcontainer.json has 'dockerComposeFile' but no 'service'",
+            ));
+        };
         let compose_path = config_dir.join(compose_file);
         let tag = format!("redan-build-{name}");
 
@@ -584,13 +581,12 @@ fn import_devcontainer_inner(name: &str, config_path: &str, dirs: &Dirs) -> io::
                     format!("cannot parse compose config: {e}"),
                 )
             })?;
-        let source_tag = config_json
-            .get("services")
-            .and_then(|services| services.get(service))
-            .and_then(|svc| svc.get("image"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        // Indexing a missing key, or into a value that isn't an object, gives
+        // `Value::Null`, whose `as_str()` is `None`. See
+        // https://docs.rs/serde_json/1.0.157/serde_json/enum.Value.html#impl-Index%3CI%3E-for-Value
+        let source_tag = config_json["services"][service]["image"]
+            .as_str()
+            .unwrap_or("");
 
         if source_tag.is_empty() {
             return Err(io::Error::other(format!(
@@ -602,7 +598,7 @@ fn import_devcontainer_inner(name: &str, config_path: &str, dirs: &Dirs) -> io::
 
         // Tag it so we can export with a known name, then import
         let _ = std::process::Command::new("docker")
-            .args(["tag", &source_tag, &tag])
+            .args(["tag", source_tag, &tag])
             .status();
 
         let result = import_docker_inner(name, &tag, false, dirs);
@@ -699,7 +695,14 @@ mod tests {
 
     #[test]
     fn image_path_rejects_traversal() {
-        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| "/home/you".into())).unwrap();
+        let dirs = Dirs::from_env(|var| {
+            if var == "HOME" {
+                Some("/home/you".into())
+            } else {
+                None
+            }
+        })
+        .unwrap();
         let err = image_path("../../etc/passwd", &dirs).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("invalid image name"));

@@ -107,7 +107,7 @@ impl Browser {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = shutdown.clone();
-        let allowed_hosts: Option<Arc<[String]>> = config.allowed_hosts.map(Into::into);
+        let allowed_hosts: Option<Arc<[String]>> = config.allowed_hosts.map(Arc::from);
 
         listener
             .set_nonblocking(true)
@@ -134,7 +134,7 @@ impl Browser {
         };
 
         if !poll_cdp_ready(10) {
-            let msg = if let Some(status) = child.try_wait().ok().flatten() {
+            let msg = if let Ok(Some(status)) = child.try_wait() {
                 let mut stderr_buf = String::new();
                 if let Some(ref mut pipe) = child.stderr {
                     let _ = pipe.read_to_string(&mut stderr_buf);
@@ -179,7 +179,7 @@ impl Drop for Browser {
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if self.child.try_wait().ok().flatten().is_some() {
+            if let Ok(Some(_)) = self.child.try_wait() {
                 break;
             }
             if std::time::Instant::now() >= deadline {
@@ -456,10 +456,10 @@ fn handle_forward_http(
         .position(|w| w == b"\r\n")
         .unwrap_or(header_data.len());
 
-    let version_str = std::str::from_utf8(&header_data[..line_end])
-        .ok()
-        .and_then(|line| line.rsplit(' ').next())
-        .unwrap_or("HTTP/1.1");
+    let version_str = match std::str::from_utf8(&header_data[..line_end]) {
+        Ok(line) => line.rsplit(' ').next().unwrap_or("HTTP/1.1"),
+        Err(_) => "HTTP/1.1",
+    };
 
     let rewritten_line = format!("{method} {path} {version_str}\r\n");
     if upstream.write_all(rewritten_line.as_bytes()).is_err() {
@@ -578,9 +578,10 @@ fn parse_connect_target(target: &str) -> Option<(&str, u16)> {
 
 fn parse_absolute_uri(uri: &str) -> Option<(String, u16, String)> {
     let rest = uri.strip_prefix("http://")?;
-    let (authority, path) = rest
-        .split_once('/')
-        .map_or_else(|| (rest, "/".to_string()), |(a, p)| (a, format!("/{p}")));
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_string()),
+    };
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, p.parse().ok()?),
         None => (authority, 80),
