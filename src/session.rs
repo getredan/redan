@@ -129,6 +129,10 @@ pub struct SessionMeta {
     pub status: SessionStatus,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// When `pid` started, in clock ticks since boot. The kernel reuses pids,
+    /// so this tells the session's process from a later one with the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start_time: Option<u64>,
     /// Path to the unix socket for console I/O. No session sets it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_socket: Option<String>,
@@ -154,17 +158,25 @@ impl SessionMeta {
         let started_at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
+        let pid = std::process::id();
         Self {
             id: id.into(),
             image: image.map(Into::into),
             command: command.map(Into::into),
             started_at,
             status: SessionStatus::Running,
-            pid: Some(std::process::id()),
+            pid: Some(pid),
+            pid_start_time: process_start_time(pid),
             console_socket: None,
             name: None,
             audit_log: None,
         }
+    }
+
+    /// Record `pid` as the process that runs the session.
+    pub fn set_pid(&mut self, pid: u32) {
+        self.pid = Some(pid);
+        self.pid_start_time = process_start_time(pid);
     }
 
     /// Set a custom audit log path. A relative path is resolved against the
@@ -191,10 +203,15 @@ impl SessionMeta {
     }
 
     /// Check if the session's process is still running.
+    ///
+    /// Without a recorded start time it counts as not running, since the pid
+    /// may belong to another process by now.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.pid
-            .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+        let (Some(pid), Some(started)) = (self.pid, self.pid_start_time) else {
+            return false;
+        };
+        process_start_time(pid) == Some(started)
     }
 
     /// Whether the session is still going. One that crashed keeps the status
@@ -213,6 +230,29 @@ impl SessionMeta {
         };
         let _ = self.save(dirs);
     }
+}
+
+/// When process `pid` started, in clock ticks since boot, or `None` if no
+/// such process is running.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_start_time(&stat)
+}
+
+/// The start time in the content of `/proc/<pid>/stat`, see
+/// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>.
+fn parse_start_time(stat: &str) -> Option<u64> {
+    // The second field is the command name in parentheses, which can hold
+    // spaces and parentheses itself, so start after its closing one.
+    let (_, after_name) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = after_name.split_whitespace().collect();
+    // Field 3 is the state. A zombie has exited, only its parent didn't
+    // notice yet.
+    if fields.first() == Some(&"Z") {
+        return None;
+    }
+    // Field 22 is the start time.
+    fields.get(19)?.parse().ok()
 }
 
 /// Path to the console unix socket for a session.
@@ -274,7 +314,8 @@ pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta
         .cloned()
 }
 
-/// List recent sessions, newest first.
+/// List recent sessions, newest first. A session whose id isn't the name of
+/// its directory is left out, since `remove` would delete another one.
 #[must_use]
 pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
     let dir = sessions_dir(dirs);
@@ -283,7 +324,8 @@ pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
         for entry in entries.flatten() {
             let meta_path = entry.path().join("meta.json");
             if let Ok(content) = std::fs::read_to_string(&meta_path)
-                && let Ok(meta) = serde_json::from_str(&content)
+                && let Ok(meta) = serde_json::from_str::<SessionMeta>(&content)
+                && entry.file_name() == *meta.id
             {
                 sessions.push(meta);
             }
@@ -339,6 +381,61 @@ mod tests {
         let mountpoint = mounts_dir("aa11", &dirs).join("fs0");
         std::fs::create_dir_all(&mountpoint).unwrap();
         (dirs, mountpoint)
+    }
+
+    const RUNNING: &str =
+        "1234 (evil) S 1 2) R 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0";
+
+    #[test]
+    fn start_time_is_found_after_a_command_name_with_parentheses() {
+        assert_eq!(parse_start_time(RUNNING), Some(4242));
+    }
+
+    #[test]
+    fn start_time_is_missing_from_a_truncated_stat() {
+        assert_eq!(parse_start_time("1234 (sh) S 1 1"), None);
+        assert_eq!(parse_start_time("1234"), None);
+    }
+
+    /// A container's init may never reap the processes it inherits.
+    #[test]
+    fn a_zombie_has_no_start_time() {
+        let zombie = RUNNING.replace(") R ", ") Z ");
+        assert_eq!(parse_start_time(&zombie), None);
+    }
+
+    #[test]
+    fn session_of_this_process_is_running() {
+        let meta = SessionMeta::new("aa11", None, None);
+        assert!(meta.is_running());
+    }
+
+    #[test]
+    fn session_is_not_running_when_another_process_got_its_pid() {
+        let mut meta = SessionMeta::new("aa11", None, None);
+        meta.pid_start_time = meta.pid_start_time.map(|started| started + 1);
+        assert!(!meta.is_running());
+    }
+
+    #[test]
+    fn session_without_a_start_time_is_not_running() {
+        let mut meta = SessionMeta::new("aa11", None, None);
+        meta.pid_start_time = None;
+        assert!(!meta.is_running());
+    }
+
+    /// `remove` deletes the directory a listed session names, so one that
+    /// names another directory isn't listed.
+    #[test]
+    fn list_skips_a_session_whose_id_is_not_its_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let meta_path = session_dir("aa11", &dirs).join("meta.json");
+        let meta = std::fs::read_to_string(&meta_path).unwrap();
+        for id in ["", "../homes", "/etc", "bb22"] {
+            std::fs::write(&meta_path, meta.replace("aa11", id)).unwrap();
+            assert!(list_sessions(&dirs).is_empty(), "{id:?}");
+        }
     }
 
     #[test]

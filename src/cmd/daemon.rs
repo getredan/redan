@@ -80,7 +80,7 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
         request.image_name.as_deref(),
         Some(&request.command),
     );
-    meta.pid = Some(daemon_pid);
+    meta.set_pid(daemon_pid);
     meta.name.clone_from(&request.session_name);
     if let Some(p) = &request.audit_log_path {
         meta.set_audit_log(p);
