@@ -265,27 +265,43 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
 /// Delete a session's directory.
 ///
 /// Your project is mounted below it while the session runs, and deleting
-/// through that mount would delete your files. The mountpoints go first, with
-/// `remove_dir`, which fails if something is mounted there and never deletes
-/// what's inside a directory.
+/// through that mount would delete your files. So the mounts directory only
+/// ever goes with `remove_dir`, which fails if something is mounted there and
+/// never deletes what's inside a directory.
 ///
 /// # Errors
 ///
-/// Returns a message if a mount is still up or something can't be deleted.
-pub fn remove(id: &str, dirs: &Dirs) -> Result<(), String> {
+/// Returns the OS error if a mount is still up or something can't be deleted.
+pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
     let mounts = mounts_dir(id, dirs);
     // Missing if the session never got as far as mounting anything.
     if mounts.exists() {
-        let entries = std::fs::read_dir(&mounts)
-            .map_err(|e| format!("cannot read {}: {e}", mounts.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read {}: {e}", mounts.display()))?;
-            let mountpoint = entry.path();
-            std::fs::remove_dir(&mountpoint)
-                .map_err(|e| format!("cannot remove mountpoint {}: {e}", mountpoint.display()))?;
+        for entry in std::fs::read_dir(&mounts)? {
+            let mountpoint = entry?.path();
+            std::fs::remove_dir(&mountpoint).map_err(|e| {
+                let message = format!("cannot remove mountpoint {}: {e}", mountpoint.display());
+                std::io::Error::new(e.kind(), message)
+            })?;
+        }
+        std::fs::remove_dir(&mounts)?;
+    }
+
+    let dir = session_dir(id, dirs);
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == mounts {
+            // The session mounted something just now, so `remove_dir` below
+            // fails.
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
         }
     }
-    std::fs::remove_dir_all(session_dir(id, dirs)).map_err(|e| e.to_string())
+    std::fs::remove_dir(&dir)
 }
 
 /// Find a session by ID prefix or name. Returns the full session metadata.
@@ -375,10 +391,14 @@ mod tests {
         assert_eq!(parsed.image.as_deref(), Some("dev"));
     }
 
-    /// Dirs under a temp directory, with a session `aa11` that mounted `fs0`.
+    /// Dirs under a temp directory, with a session `aa11` that mounted `fs0`
+    /// and has a file in its guest share.
     fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
         SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        let share = session_dir("aa11", &dirs).join("guest");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("ca.pem"), "PEM").unwrap();
         let mountpoint = mounts_dir("aa11", &dirs).join("fs0");
         std::fs::create_dir_all(&mountpoint).unwrap();
         (dirs, mountpoint)
@@ -465,7 +485,7 @@ mod tests {
         let project_file = mountpoint.join("main.py");
         std::fs::write(&project_file, "print('hello')").unwrap();
 
-        let error = remove("aa11", &dirs).unwrap_err();
+        let error = remove("aa11", &dirs).unwrap_err().to_string();
 
         assert!(error.contains("fuse/fs0"), "{error}");
         assert!(project_file.exists());
