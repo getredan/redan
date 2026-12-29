@@ -64,26 +64,29 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
         if !session::valid_session_id(&id) {
             return Err(Failure::from(format!("invalid session ID: {id}")));
         }
-        let dir = session::session_dir(&id, dirs);
-        if !dir.exists() {
+        if !session::session_dir(&id, dirs).exists() {
             return Err(Failure::from(format!("session {id} not found")));
         }
-        std::fs::remove_dir_all(&dir)
+        let running = session::list_sessions(dirs)
+            .iter()
+            .any(|s| s.id == id && s.is_running());
+        if running {
+            return Err(Failure::from(format!(
+                "session {id} is still running. Stop it first: redan stop {id}"
+            )));
+        }
+        session::remove(&id, dirs)
             .map_err(|e| Failure::from(format!("cannot remove session {id}: {e}")))?;
         eprintln!("removed session {id}");
     } else {
-        let sessions = session::list_sessions(dirs);
         let mut removed = 0;
-        for s in &sessions {
-            let is_dead = match s.status {
-                session::SessionStatus::Finished | session::SessionStatus::Failed => true,
-                session::SessionStatus::Running => !s.is_alive(),
-            };
-            if is_dead {
-                let dir = session::session_dir(&s.id, dirs);
-                if std::fs::remove_dir_all(&dir).is_ok() {
-                    removed += 1;
-                }
+        for s in session::list_sessions(dirs) {
+            if s.is_running() {
+                continue;
+            }
+            match session::remove(&s.id, dirs) {
+                Ok(()) => removed += 1,
+                Err(e) => eprintln!("cannot remove session {}: {e}", s.id),
             }
         }
         eprintln!("removed {removed} exited session(s)");

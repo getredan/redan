@@ -19,6 +19,7 @@
 
 mod escapes;
 mod policy;
+mod sessions;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};

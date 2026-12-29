@@ -78,6 +78,13 @@ pub fn session_dir(id: &str, dirs: &Dirs) -> PathBuf {
     sessions_dir(dirs).join(id)
 }
 
+/// Where a session's project filters mount what the guest sees, one directory
+/// per mount.
+#[must_use]
+pub fn mounts_dir(id: &str, dirs: &Dirs) -> PathBuf {
+    session_dir(id, dirs).join("fuse")
+}
+
 /// Where redan's own log and a detached session's output go.
 #[must_use]
 pub fn log_path(id: &str, dirs: &Dirs) -> PathBuf {
@@ -190,6 +197,12 @@ impl SessionMeta {
             .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
     }
 
+    /// Whether the session hasn't ended yet.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(self.status, SessionStatus::Running) && self.is_alive()
+    }
+
     /// Update status and re-save.
     pub fn finish(&mut self, success: bool, dirs: &Dirs) {
         self.status = if success {
@@ -207,16 +220,44 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
     session_dir(id, dirs).join("console.sock")
 }
 
+/// Delete a session's directory.
+///
+/// Your project is mounted below it while the session runs, and deleting
+/// through that mount would delete your files. The mountpoints go first, with
+/// `remove_dir`, which fails if something is mounted there and never deletes
+/// what's inside a directory.
+///
+/// # Errors
+///
+/// Returns a message if a mount is still up or something can't be deleted.
+pub fn remove(id: &str, dirs: &Dirs) -> Result<(), String> {
+    let mounts = mounts_dir(id, dirs);
+    match std::fs::read_dir(&mounts) {
+        Ok(entries) => {
+            for entry in entries {
+                let mountpoint = entry
+                    .map_err(|e| format!("cannot read {}: {e}", mounts.display()))?
+                    .path();
+                std::fs::remove_dir(&mountpoint).map_err(|e| {
+                    format!("cannot remove mountpoint {}: {e}", mountpoint.display())
+                })?;
+            }
+        }
+        // The session never got as far as mounting anything.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot read {}: {e}", mounts.display())),
+    }
+    let dir = session_dir(id, dirs);
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))
+}
+
 /// Find a session by ID prefix or name. Returns the full session metadata.
 #[must_use]
 pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta> {
     let sessions = list_sessions(dirs);
     let Some(query) = id_or_name else {
         // No query: return most recent running session, or most recent overall
-        if let Some(s) = sessions
-            .iter()
-            .find(|s| matches!(s.status, SessionStatus::Running) && s.is_alive())
-        {
+        if let Some(s) = sessions.iter().find(|s| s.is_running()) {
             return Some(s.clone());
         }
         return sessions.first().cloned();

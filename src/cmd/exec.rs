@@ -846,9 +846,7 @@ fn start_filter(
     audit_log_path: Option<&str>,
     dirs: &Dirs,
 ) -> Result<FilterProcess, Failure> {
-    let mountpoint = session::session_dir(session_id, dirs)
-        .join("fuse")
-        .join(tag);
+    let mountpoint = session::mounts_dir(session_id, dirs).join(tag);
     if let Err(e) = std::fs::create_dir_all(&mountpoint) {
         return Err(Failure::from(format!(
             "error: cannot create {}: {e}",
