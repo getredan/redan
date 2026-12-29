@@ -44,11 +44,21 @@ static TEST_AGENT: AgentDef = AgentDef {
     run_as: None,
     guest_env: &[],
     primary_env: "REDAN_TEST_AGENT_TOKEN",
-    auth: &[AuthMethod::EnvSecret {
-        env_var: "REDAN_TEST_AGENT_TOKEN",
-        hosts: &["api.fake.test"],
-        guest_env: &[],
-    }],
+    auth: &[
+        AuthMethod::EnvSecret {
+            env_var: "REDAN_TEST_AGENT_TOKEN",
+            hosts: &["api.fake.test"],
+            guest_env: &[],
+        },
+        AuthMethod::StagedFiles {
+            dir: ".redan-test-agent",
+            probe: "token",
+            files: &["token"],
+            guest_dir: "/root/.redan-test-agent",
+            hosts: &[],
+            guest_env: &[],
+        },
+    ],
 };
 
 static CLAUDE_CODE: AgentDef = AgentDef {

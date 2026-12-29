@@ -1,5 +1,7 @@
 //! `redan sessions`, `redan attach` and `redan stop`.
 
+use std::time::{Duration, Instant};
+
 use redan::dirs::Dirs;
 use redan::session;
 
@@ -124,7 +126,7 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failur
         return Err(Failure::from(reason));
     };
 
-    if !meta.is_alive() {
+    if !meta.is_running() {
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
@@ -220,10 +222,24 @@ fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
-    let meta = find(id_or_name, dirs)?;
+/// Wait until the session isn't running anymore, for three seconds at most.
+/// Returns whether it stopped.
+fn wait_for_exit(meta: &session::SessionMeta) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while meta.is_running() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
 
-    if !meta.is_alive() {
+/// `redan stop`: ask a session to stop, and kill it if it doesn't.
+pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
+    let mut meta = find(id_or_name, dirs)?;
+
+    if !meta.is_running() {
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
@@ -236,40 +252,48 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
 
     eprintln!("stopping session {} (pid {pid})...", meta.id);
 
-    // Send SIGTERM for graceful shutdown
-    if let Err(e) = send_signal(target, libc::SIGTERM) {
-        return Err(Failure::from(format!("failed to send SIGTERM: {e}")));
-    }
-
-    // Wait briefly for exit, then SIGKILL
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if !meta.is_alive() {
-            eprintln!("session {} stopped", meta.id);
-            return Ok(());
-        }
-    }
-
-    eprintln!("session {} did not exit, sending SIGKILL", meta.id);
-    match send_signal(target, libc::SIGKILL) {
-        Ok(()) => eprintln!("session {} killed", meta.id),
-        // The process exited between the SIGTERM wait and now.
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
-            eprintln!("session {} exited", meta.id);
-        }
-        Err(e) => {
+    send_signal(target, libc::SIGTERM)
+        .map_err(|e| Failure::from(format!("failed to send SIGTERM: {e}")))?;
+    if !wait_for_exit(&meta) {
+        eprintln!("session {} did not exit, sending SIGKILL", meta.id);
+        if let Err(e) = send_signal(target, libc::SIGKILL)
+            // The process may have exited since the last check.
+            && e.raw_os_error() != Some(libc::ESRCH)
+        {
             return Err(Failure::from(format!("failed to send SIGKILL: {e}")));
         }
+        if !wait_for_exit(&meta) {
+            return Err(Failure::from(format!(
+                "session {} is still running after SIGKILL",
+                meta.id
+            )));
+        }
     }
+
+    // A session deletes its copies of your credentials when it gets SIGTERM,
+    // but one that was killed can't.
+    let share = session::guest_share_dir(&meta.id, dirs);
+    if let Err(e) = std::fs::remove_dir_all(&share)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(Failure::from(format!(
+            "session {} stopped, but {} can't be removed: {e}",
+            meta.id,
+            share.display()
+        )));
+    }
+    meta.finish(session::SessionStatus::Stopped, dirs);
+    eprintln!("session {} stopped", meta.id);
     Ok(())
 }
 
 fn status_label(s: &session::SessionMeta) -> &'static str {
     match &s.status {
-        session::SessionStatus::Running if s.is_alive() => "running",
+        session::SessionStatus::Running if s.is_running() => "running",
         session::SessionStatus::Running => "exited",
         session::SessionStatus::Finished => "finished",
         session::SessionStatus::Failed => "failed",
+        session::SessionStatus::Stopped => "stopped",
     }
 }
 

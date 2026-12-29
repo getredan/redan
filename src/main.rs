@@ -280,7 +280,10 @@ enum Cli {
 
     /// Serve a session's project filter. A session starts this itself.
     #[command(hide = true)]
-    FuseFilter,
+    FuseFilter {
+        /// The session's process. The filter exits if that isn't its parent.
+        session_pid: u32,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -355,14 +358,14 @@ fn run(cli: Cli) -> Result<i32, Failure> {
     // These two need neither redan's directories nor the policy. `redan
     // init` only writes into the current directory.
     match cli {
-        Cli::FuseFilter => return Ok(cmd::filter::serve()),
+        Cli::FuseFilter { session_pid } => return Ok(cmd::filter::serve(session_pid)),
         Cli::Init { claude } => return cmd::init::run(claude).map(|()| 0),
         _ => {}
     }
     let dirs = Dirs::current().map_err(|e| Failure::from(format!("error: {e}")))?;
     // `redan doctor` reports a broken policy instead of stopping on it.
     let policy = match cli {
-        Cli::Doctor { .. } | Cli::FuseFilter | Cli::Init { .. } => None,
+        Cli::Doctor { .. } | Cli::FuseFilter { .. } | Cli::Init { .. } => None,
         _ => cmd::policy::load()?,
     };
 
@@ -482,7 +485,7 @@ fn run(cli: Cli) -> Result<i32, Failure> {
         Cli::Trust { path } => cmd::trust::trust_cmd(path.as_deref(), &dirs).map(|()| 0),
         Cli::Untrust { path } => cmd::trust::untrust_cmd(path.as_deref(), &dirs).map(|()| 0),
         // Served above, before the directories they don't need.
-        Cli::FuseFilter | Cli::Init { .. } => Ok(0),
+        Cli::FuseFilter { .. } | Cli::Init { .. } => Ok(0),
         Cli::Sessions { action } => match action {
             None => {
                 cmd::session::list(&dirs);

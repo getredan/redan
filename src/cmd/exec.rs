@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use redan::ca::MitmCa;
@@ -7,13 +8,14 @@ use redan::dirs::Dirs;
 use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
-use redan::session;
+use redan::session::{self, SessionStatus};
 use redan::spec::{ForwardSpec, MountSpec, SecretSpec};
 use redan::templates;
 use redan::vm;
 
 use crate::cmd::Failure;
 use crate::cmd::filter::FilterProcess;
+use crate::cmd::signals;
 
 /// Where the host-side `redan` logs go while a session runs.
 #[derive(PartialEq, Eq)]
@@ -217,6 +219,11 @@ pub(crate) fn run(
         Some(hosts)
     };
 
+    // From here on, being stopped goes through the cleanup at the end. The
+    // session mounts your project next, and copies credentials for the guest.
+    let stop = signals::catch_stop_signals()
+        .map_err(|e| Failure::from(format!("cannot catch signals: {e}")))?;
+
     // Parse mounts. Each one goes through a project filter of its own, and
     // libkrun shares the filter's mount instead of the directory.
     let mut filters: Vec<FilterProcess> = Vec::new();
@@ -367,7 +374,7 @@ pub(crate) fn run(
 
     // Everything the guest gets from this session goes through a share of
     // its own, so nothing is written into the image.
-    let share = session::session_dir(&session_id, dirs).join("guest");
+    let share = session::guest_share_dir(&session_id, dirs);
     let share_files = SessionShare {
         ca_pem: ca.ca_cert_pem(),
         policy: &templates::guest_policy(allowed_hosts.as_ref()),
@@ -533,6 +540,7 @@ pub(crate) fn run(
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(cfg.timeout_secs),
+        stop,
         allowlist: redan::host::Allowlist::new(allowed_hosts, &cfg.named_hosts),
         audit_log: Some(audit_log),
         discover: cfg.discover,
@@ -542,8 +550,8 @@ pub(crate) fn run(
         deny_git_push: cfg.deny_git_push,
     });
 
-    // Reap the VM child (kills it first if the proxy hit its timeout
-    // while the guest was still running) and restore the terminal.
+    // Reap the VM child (kills it first if the guest was still running when
+    // the proxy hit its timeout or was asked to stop) and restore the terminal.
     // libkrun restores it on clean guest shutdown, but not when killed.
     let guest_code = vm_handle.shutdown();
     redan::terminal::restore_saved_terminal();
@@ -553,7 +561,14 @@ pub(crate) fn run(
         log::warn!("cannot remove {}: {e}", share.display());
     }
 
-    meta.finish(guest_code == 0, dirs);
+    let status = if stop.load(Ordering::Relaxed) {
+        SessionStatus::Stopped
+    } else if guest_code == 0 {
+        SessionStatus::Finished
+    } else {
+        SessionStatus::Failed
+    };
+    meta.finish(status, dirs);
     log::info!("session {session_id} finished (guest exit code {guest_code})");
 
     // Chrome's proxy logs until it stops, so stop it while stderr still goes to

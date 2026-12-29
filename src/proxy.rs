@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -123,6 +124,8 @@ pub struct ProxyConfig<'a> {
     pub ca: Arc<Mutex<MitmCa>>,
     pub secrets: &'a [SecretBinding],
     pub timeout: Duration,
+    /// Set this to make [`run`] return while the guest is still running.
+    pub stop: &'a AtomicBool,
     /// The hosts the guest may reach. Discover mode replaces it with
     /// [`host::Allowlist::All`].
     pub allowlist: host::Allowlist,
@@ -166,6 +169,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         ca,
         secrets,
         timeout,
+        stop,
         allowlist,
         audit_log,
         discover,
@@ -268,6 +272,10 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
     loop {
         if !timeout.is_zero() && start.elapsed() > timeout {
             log::info!("proxy timeout ({timeout:?}). Use --timeout 0 for no limit.");
+            break;
+        }
+        if stop.load(Ordering::Relaxed) {
+            log::info!("the session was asked to stop");
             break;
         }
         // The guest VM is gone once its virtio-net socket closes. It dies

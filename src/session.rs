@@ -85,6 +85,13 @@ pub fn mounts_dir(id: &str, dirs: &Dirs) -> PathBuf {
     session_dir(id, dirs).join("fuse")
 }
 
+/// The directory a session shares with its guest. It holds copies of staged
+/// credentials, so it's deleted when the session ends.
+#[must_use]
+pub fn guest_share_dir(id: &str, dirs: &Dirs) -> PathBuf {
+    session_dir(id, dirs).join("guest")
+}
+
 /// Where redan's own log and a detached session's output go.
 #[must_use]
 pub fn log_path(id: &str, dirs: &Dirs) -> PathBuf {
@@ -150,6 +157,8 @@ pub enum SessionStatus {
     Running,
     Finished,
     Failed,
+    /// Ended from outside, by `redan stop` or a closed terminal.
+    Stopped,
 }
 
 impl SessionMeta {
@@ -206,8 +215,7 @@ impl SessionMeta {
     ///
     /// Without a recorded start time it counts as not running, since the pid
     /// may belong to another process by now.
-    #[must_use]
-    pub fn is_alive(&self) -> bool {
+    fn is_alive(&self) -> bool {
         let (Some(pid), Some(started)) = (self.pid, self.pid_start_time) else {
             return false;
         };
@@ -222,12 +230,8 @@ impl SessionMeta {
     }
 
     /// Update status and re-save.
-    pub fn finish(&mut self, success: bool, dirs: &Dirs) {
-        self.status = if success {
-            SessionStatus::Finished
-        } else {
-            SessionStatus::Failed
-        };
+    pub fn finish(&mut self, status: SessionStatus, dirs: &Dirs) {
+        self.status = status;
         let _ = self.save(dirs);
     }
 }

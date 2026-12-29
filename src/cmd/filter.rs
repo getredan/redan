@@ -10,18 +10,20 @@ use redan::filter::FilterConfig;
 /// What the filter process prints once its mount is up.
 const READY: &str = "ready";
 
-/// Run as `redan fuse-filter`: read a [`FilterConfig`] as JSON from stdin,
-/// mount the filter and serve it until the session kills this process.
-/// Returns the exit code.
-pub(crate) fn serve() -> i32 {
+/// Run as `redan fuse-filter <session-pid>`: read a [`FilterConfig`] as JSON
+/// from stdin, mount the filter and serve it until the session kills this
+/// process. Returns the exit code.
+pub(crate) fn serve(session_pid: u32) -> i32 {
     // Die with the session process, so a filter never outlives it. The
     // signal comes when the thread that started this process exits, which
     // is the session's main thread.
     // SAFETY: prctl(PR_SET_PDEATHSIG) takes an option and a signal number as
     // integers and touches no memory. SIGKILL is a valid signal.
     let ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    // The session may already be gone, before the death signal was set.
-    if ret != 0 || std::os::unix::process::parent_id() == 1 {
+    // The session may already have died before the death signal was set. This
+    // process then has another parent, which isn't always init: a desktop
+    // session's `systemd --user` takes over orphans too.
+    if ret != 0 || std::os::unix::process::parent_id() != session_pid {
         eprintln!("error: the project filter lost its session");
         return 1;
     }
@@ -64,6 +66,7 @@ impl FilterProcess {
         let exe = std::env::current_exe().map_err(|e| format!("cannot find redan itself: {e}"))?;
         let child = Command::new(exe)
             .arg("fuse-filter")
+            .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
