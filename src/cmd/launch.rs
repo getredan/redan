@@ -37,7 +37,7 @@ pub(crate) struct ExecArgs {
     pub(crate) allow_hosts: Vec<String>,
     pub(crate) mounts: Vec<String>,
     pub(crate) audit_log: Option<String>,
-    pub(crate) log_file: Option<String>,
+    pub(crate) log_file: Option<std::path::PathBuf>,
     pub(crate) forwards: Vec<String>,
     pub(crate) discover: bool,
     pub(crate) mode: LaunchMode,
@@ -379,7 +379,7 @@ fn plan(
     let timeout = args.timeout.or(cfg.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS);
     let interactive = args.interactive || cfg.interactive.unwrap_or(false);
     let log_destination = if let Some(path) = args.log_file {
-        cmd::exec::LogDestination::File(path.into())
+        cmd::exec::LogDestination::File(path)
     } else if interactive || facts.terminal {
         cmd::exec::LogDestination::SessionFile
     } else {

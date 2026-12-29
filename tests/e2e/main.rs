@@ -755,6 +755,29 @@ fn log_file_keeps_the_trust_prompt_on_your_terminal() {
     }
 }
 
+/// In a terminal redan's logs go to a file while the session runs. When the
+/// session can't start, the reason still has to land on your screen.
+#[test]
+fn a_session_that_cannot_start_says_why_in_a_terminal() {
+    let sandbox = Sandbox::new("test");
+    let secret = "TOKEN=env://REDAN_E2E_NOT_SET:example.com";
+    let exec = vec!["exec", "--image", "test", "--secret", secret];
+    let mut with_log_file = exec.clone();
+    with_log_file.extend(["--log-file", "../exec.log"]);
+
+    for args in [exec, with_log_file] {
+        let out = sandbox.redan_in_terminal(&args, "");
+
+        assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .contains("invalid --secret spec for TOKEN: failed to resolve secret"),
+            "{args:?}\n{}",
+            sandbox.explain(&out)
+        );
+    }
+}
+
 /// `allow = ["*."]` isn't `"*"`, so it needs no trust, but as a pattern it
 /// would match every name the guest sends with a trailing dot. redan refuses
 /// to run with an allowlist entry that isn't a hostname or a `*.domain`
