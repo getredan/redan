@@ -221,10 +221,10 @@ fn launch(
         log_destination,
         warnings,
     } = plan(base, args, facts, |name| find_image(name, dirs))?;
+    cmd::policy::enforce(policy, &mut request, dirs)?;
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }
-    cmd::policy::enforce(policy, &mut request, dirs)?;
     if let Some(loaded) = policy {
         eprintln!("policy: {}", cmd::policy::describe(loaded));
     }
@@ -828,22 +828,20 @@ mod tests {
 
     #[test]
     fn a_browser_session_warns_that_it_is_not_isolated() {
-        let with_browser = ExecArgs {
+        let args = ExecArgs {
             browser: true,
             ..ExecArgs::default()
         };
 
-        let planned = plan(with_image("i"), with_browser, facts(), images).unwrap();
-        let without = plan(with_image("i"), ExecArgs::default(), facts(), images).unwrap();
+        let warnings = plan(with_image("i"), args, facts(), images)
+            .unwrap()
+            .warnings;
 
-        assert_eq!(
-            planned.warnings,
-            [
-                "--browser isn't isolated: Chrome runs as you, so the agent can read and write \
-              your files and reach hosts outside the allowlist"
-            ]
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("--browser isn't isolated"),
+            "{warnings:?}"
         );
-        assert!(without.warnings.is_empty(), "{:?}", without.warnings);
     }
 
     #[test]

@@ -105,20 +105,19 @@ fn find(id_or_name: Option<&str>, dirs: &Dirs) -> Result<session::SessionMeta, F
 pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
     let meta = find(id_or_name, dirs)?;
 
-    if !meta.is_alive() {
-        return Err(Failure::from(format!("session {} is not running", meta.id)));
-    }
-
-    // No session sets this yet.
-    // See https://github.com/getredan/redan/issues/3
+    // Sessions don't set `console_socket` yet, so `attach` always stops here
+    // and the relay below never runs.
     let Some(console_socket) = &meta.console_socket else {
-        let log = session::session_dir(&meta.id, dirs).join("redan.log");
         return Err(Failure::from(format!(
             "redan can't attach to a session yet (https://github.com/getredan/redan/issues/3). \
              A background session's output is in {}",
-            log.display()
+            session::log_path(&meta.id, dirs).display()
         )));
     };
+
+    if !meta.is_alive() {
+        return Err(Failure::from(format!("session {} is not running", meta.id)));
+    }
 
     let sock_path = std::path::Path::new(console_socket);
     if !sock_path.exists() {
@@ -267,7 +266,33 @@ fn status_label(s: &session::SessionMeta) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::kill_target;
+    use super::*;
+
+    #[test]
+    fn attach_says_it_does_not_work_yet_and_where_the_output_is() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| match var {
+            "HOME" => Some(home.path().into()),
+            _ => None,
+        })
+        .unwrap();
+        let running = session::SessionMeta::new("aa11", None, None);
+        running.save(&dirs).unwrap();
+        let mut stopped = session::SessionMeta::new("bb22", None, None);
+        stopped.pid = None;
+        stopped.save(&dirs).unwrap();
+
+        for id in ["aa11", "bb22"] {
+            let error = attach(Some(id), &dirs).unwrap_err().to_string();
+
+            assert!(
+                error.contains("redan can't attach to a session yet"),
+                "{error}"
+            );
+            assert!(error.ends_with(&format!("{id}/redan.log")), "{error}");
+        }
+    }
+
     #[test]
     fn kill_target_rejects_pid_that_wraps_to_minus_one() {
         // kill(-1, sig) signals every process the user may signal.

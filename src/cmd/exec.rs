@@ -129,7 +129,7 @@ pub(crate) fn run(
 
     // Redirect logs to a file so they don't interleave with guest output.
     let terminal = if log_destination == LogDestination::SessionFile {
-        let log_path = session::session_dir(&session_id, dirs).join("redan.log");
+        let log_path = session::log_path(&session_id, dirs);
         eprintln!("session: {session_id} (logs: {})", log_path.display());
         crate::logging::redirect_logs_to_file(&log_path)
     } else {
@@ -472,8 +472,8 @@ pub(crate) fn run(
             allowed_hosts: allowed_hosts.clone(),
         }) {
             Ok(b) => {
-                // Chrome's proxy shares the agent's allowlist. Say what it allows,
-                // so a page that doesn't load reads as policy, not breakage.
+                // Chrome's proxy uses the agent's allowlist. Log what it allows,
+                // so you can tell a blocked page from a broken one.
                 match &allowed_hosts {
                     Some(h) if h.is_empty() => log::info!(
                         "browser: Chrome's proxy allows no hosts, pass --allow-host to let pages load"

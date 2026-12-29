@@ -49,7 +49,7 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
 
     let exe = std::env::current_exe().map_err(|e| cleanup("cannot find redan executable", &e))?;
 
-    let log_path = session_dir.join("redan.log");
+    let log_path = session::log_path(&session_id, dirs);
     let log_file =
         std::fs::File::create(&log_path).map_err(|e| cleanup("cannot create log file", &e))?;
     let log_copy = log_file
