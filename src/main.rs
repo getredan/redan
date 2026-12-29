@@ -116,18 +116,19 @@ enum Cli {
         #[arg(long)]
         discover: bool,
 
-        /// Launch headless Chrome on the host with CDP access from the guest.
-        /// Chrome's outbound traffic goes through an allowlist proxy (same
-        /// hosts as `--allow-host`). The guest sees `REDAN_BROWSER=1`,
-        /// `REDAN_BROWSER_HOST`, and `REDAN_BROWSER_CDP_PORT` env vars.
+        /// Let the agent control headless Chrome on the host via CDP. Not isolated:
+        /// Chrome runs as you, so the agent can read and write your files.
+        ///
+        /// The guest sees `REDAN_BROWSER=1`, `REDAN_BROWSER_HOST`, and
+        /// `REDAN_BROWSER_CDP_PORT` env vars.
         #[arg(long)]
         browser: bool,
 
-        /// Run session in the background. Use `redan attach` to reconnect.
+        /// Run session in the background. `redan logs -f` follows its network events.
         #[arg(long, short = 'd')]
         detach: bool,
 
-        /// Name this session for easy reference (e.g., `redan attach my-agent`).
+        /// Name this session for easy reference (e.g., `redan logs my-agent`).
         #[arg(long)]
         name: Option<String>,
     },
@@ -146,7 +147,8 @@ enum Cli {
         #[arg(long = "allow-host", value_name = "HOST", value_parser = redan::host::parse_entry)]
         allow_hosts: Vec<String>,
 
-        /// Launch headless Chrome on the host with CDP access from the guest.
+        /// Let the agent control headless Chrome on the host via CDP. Not isolated:
+        /// Chrome runs as you, so the agent can read and write your files.
         #[arg(long)]
         browser: bool,
 
@@ -178,7 +180,7 @@ enum Cli {
         #[arg(long)]
         discover: bool,
 
-        /// Run session in the background. Use `redan attach` to reconnect.
+        /// Run session in the background. `redan logs -f` follows its network events.
         #[arg(long, short = 'd')]
         detach: bool,
 
@@ -191,7 +193,7 @@ enum Cli {
         extra: Vec<String>,
     },
 
-    /// Attach to a running session
+    /// Attach to a running session (doesn't work yet)
     Attach {
         /// Session ID or name (default: most recent running session)
         session: Option<String>,
