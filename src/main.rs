@@ -106,10 +106,10 @@ enum Cli {
         #[arg(long, value_name = "PATH")]
         audit_log: Option<String>,
 
-        /// Write proxy/VM logs to a file instead of stderr.
-        /// Useful in interactive mode where stderr interleaves with the TUI.
+        /// Write proxy/VM logs to a file. Prompts and errors stay in your
+        /// terminal. With --detach, the session still logs to its redan.log.
         #[arg(long, value_name = "PATH")]
-        log_file: Option<String>,
+        log_file: Option<std::path::PathBuf>,
 
         /// Discover mode: allow all connections, print observed hosts at exit.
         /// Run once to find out what hosts the agent needs, then lock down.
@@ -348,10 +348,10 @@ fn main() -> ExitCode {
 )]
 fn run(cli: Cli) -> Result<i32, Failure> {
     let log_file = match &cli {
-        Cli::Exec { log_file, .. } => log_file.clone(),
+        Cli::Exec { log_file, .. } => log_file.as_deref(),
         _ => None,
     };
-    logging::init(log_file.as_deref())?;
+    logging::init(log_file)?;
     // These two need neither redan's directories nor the policy. `redan
     // init` only writes into the current directory.
     match cli {
@@ -387,7 +387,7 @@ fn run(cli: Cli) -> Result<i32, Failure> {
             forwards,
             mounts,
             audit_log,
-            log_file: _,
+            log_file,
             browser,
             discover,
             detach,
@@ -404,6 +404,7 @@ fn run(cli: Cli) -> Result<i32, Failure> {
                 allow_hosts,
                 mounts,
                 audit_log,
+                log_file,
                 forwards,
                 discover,
                 mode: cmd::launch::LaunchMode::from_detach_flag(detach),

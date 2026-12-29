@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,13 +16,16 @@ use crate::cmd::Failure;
 use crate::cmd::filter::FilterProcess;
 
 /// Where the host-side `redan` logs go while a session runs.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum LogDestination {
     /// Leave logs on stderr.
     Stderr,
     /// Redirect logs to the session's `redan.log`, so they don't interleave
     /// with guest output on the terminal.
     SessionFile,
+    /// Send stderr to the file you passed with `--log-file`. redan's own log
+    /// lines go there from the start, see `logging::init`.
+    File(PathBuf),
 }
 
 /// Everything a session needs, assembled once from config, agent profile and
@@ -127,11 +129,20 @@ pub(crate) fn run(
     };
     log::info!("session {session_id} started");
 
-    // Redirect logs to a file so they don't interleave with guest output.
-    let terminal = if log_destination == LogDestination::SessionFile {
-        let log_path = session::log_path(&session_id, dirs);
+    // Send stderr to a file so it doesn't interleave with guest output.
+    // `redirected_stderr` is dropped when this function returns, so an error it
+    // returns still shows in your terminal.
+    let log_path = match log_destination {
+        LogDestination::Stderr => None,
+        LogDestination::SessionFile => Some(session::log_path(&session_id, dirs)),
+        LogDestination::File(path) => Some(path),
+    };
+    let redirected_stderr = if let Some(log_path) = log_path {
         eprintln!("session: {session_id} (logs: {})", log_path.display());
-        crate::logging::redirect_logs_to_file(&log_path)
+        let redirected = crate::logging::redirect_stderr(&log_path).map_err(|e| {
+            Failure::from(format!("cannot write logs to {}: {e}", log_path.display()))
+        })?;
+        Some(redirected)
     } else {
         None
     };
@@ -466,8 +477,8 @@ pub(crate) fn run(
         );
     }
 
-    // Launch headless Chrome if requested. Held until proxy::run returns.
-    let _browser = if cfg.browser {
+    // Launch headless Chrome if requested.
+    let browser = if cfg.browser {
         match redan::browser::Browser::launch(redan::browser::BrowserConfig {
             allowed_hosts: allowed_hosts.clone(),
         }) {
@@ -542,18 +553,16 @@ pub(crate) fn run(
         log::warn!("cannot remove {}: {e}", share.display());
     }
 
-    if cfg.discover && !discovered.is_empty() {
-        let report = discover_report(&discovered);
-        match terminal {
-            Some(mut terminal) => {
-                let _ = terminal.write_all(report.as_bytes());
-            }
-            None => eprint!("{report}"),
-        }
-    }
-
     meta.finish(guest_code == 0, dirs);
     log::info!("session {session_id} finished (guest exit code {guest_code})");
+
+    // Chrome's proxy logs until it stops, so stop it while stderr still goes to
+    // the log. The report after that is for your terminal.
+    drop(browser);
+    drop(redirected_stderr);
+    if cfg.discover && !discovered.is_empty() {
+        eprint!("{}", discover_report(&discovered));
+    }
     Ok(guest_code)
 }
 
