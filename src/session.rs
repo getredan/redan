@@ -266,33 +266,22 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
 ///
 /// Your project is mounted below it while the session runs, and deleting
 /// through that mount would delete your files. So the mounts directory only
-/// ever goes with `remove_dir`, which fails if something is mounted there and
-/// never deletes what's inside a directory.
+/// ever goes with `remove_mounts`.
 ///
 /// # Errors
 ///
 /// Returns the OS error if a mount is still up or something can't be deleted.
 pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
-    let mounts = mounts_dir(id, dirs);
-    // Missing if the session never got as far as mounting anything.
-    if mounts.exists() {
-        for entry in std::fs::read_dir(&mounts)? {
-            let mountpoint = entry?.path();
-            std::fs::remove_dir(&mountpoint).map_err(|e| {
-                let message = format!("cannot remove mountpoint {}: {e}", mountpoint.display());
-                std::io::Error::new(e.kind(), message)
-            })?;
-        }
-        std::fs::remove_dir(&mounts)?;
-    }
-
     let dir = session_dir(id, dirs);
+    refuse_symlink(&dir)?;
+    let mounts = mounts_dir(id, dirs);
+    remove_mounts(&mounts)?;
+
+    let meta_path = dir.join("meta.json");
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path == mounts {
-            // The session mounted something just now, so `remove_dir` below
-            // fails.
+        if path == mounts || path == meta_path {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -301,7 +290,47 @@ pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
             std::fs::remove_file(&path)?;
         }
     }
+
+    // The session may have mounted something in the meantime.
+    remove_mounts(&mounts)?;
+    // `meta.json` goes last. As long as it's there the session is listed, so
+    // you can try again if something above failed.
+    if let Err(e) = std::fs::remove_file(&meta_path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
     std::fs::remove_dir(&dir)
+}
+
+/// Delete a session's mounts directory and the mountpoints in it.
+///
+/// `remove_dir` fails if something is mounted there and never deletes what's
+/// inside a directory.
+fn remove_mounts(mounts: &Path) -> std::io::Result<()> {
+    refuse_symlink(mounts)?;
+    // Missing if the session never got as far as mounting anything.
+    if !mounts.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(mounts)? {
+        let mountpoint = entry?.path();
+        std::fs::remove_dir(&mountpoint).map_err(|e| {
+            let message = format!("cannot remove mountpoint {}: {e}", mountpoint.display());
+            std::io::Error::new(e.kind(), message)
+        })?;
+    }
+    std::fs::remove_dir(mounts)
+}
+
+/// Fail if `path` is a symlink. `read_dir` follows it, so deleting what that
+/// lists would delete files that don't belong to redan.
+fn refuse_symlink(path: &Path) -> std::io::Result<()> {
+    if path.is_symlink() {
+        let message = format!("{} is a symlink", path.display());
+        return Err(std::io::Error::other(message));
+    }
+    Ok(())
 }
 
 /// Find a session by ID prefix or name. Returns the full session metadata.
@@ -354,6 +383,9 @@ pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn dirs() -> Dirs {
@@ -490,6 +522,77 @@ mod tests {
         assert!(error.contains("fuse/fs0"), "{error}");
         assert!(project_file.exists());
         assert!(session_dir("aa11", &dirs).join("meta.json").exists());
+    }
+
+    #[test]
+    fn remove_refuses_a_symlink_and_keeps_the_files_it_points_to() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("main.py"), "print('hello')").unwrap();
+        std::fs::create_dir(project.join("empty")).unwrap();
+
+        let session_link = session_dir("bb22", &dirs);
+        std::os::unix::fs::symlink(&project, &session_link).unwrap();
+        let mounts_link = mounts_dir("cc33", &dirs);
+        SessionMeta::new("cc33", None, None).save(&dirs).unwrap();
+        std::os::unix::fs::symlink(&project, &mounts_link).unwrap();
+
+        for (id, link) in [("bb22", session_link), ("cc33", mounts_link)] {
+            let error = remove(id, &dirs).unwrap_err().to_string();
+
+            assert!(project.join("main.py").exists(), "{id}: {error}");
+            assert!(project.join("empty").exists(), "{id}: {error}");
+            assert_eq!(error, format!("{} is a symlink", link.display()));
+        }
+    }
+
+    #[test]
+    fn remove_refuses_a_symlink_to_a_missing_directory_and_keeps_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        let mounts = mounts_dir("aa11", &dirs);
+        std::os::unix::fs::symlink(home.path().join("missing"), &mounts).unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err().to_string();
+
+        assert_eq!(error, format!("{} is a symlink", mounts.display()));
+        assert_eq!(list_sessions(&dirs).len(), 1);
+    }
+
+    #[test]
+    fn remove_deletes_a_session_without_readable_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let meta_path = session_dir("aa11", &dirs).join("meta.json");
+        std::fs::remove_file(&meta_path).unwrap();
+        std::os::unix::fs::symlink(home.path().join("missing"), &meta_path).unwrap();
+
+        remove("aa11", &dirs).unwrap();
+
+        assert!(!session_dir("aa11", &dirs).exists());
+    }
+
+    /// Without `meta.json` it wouldn't be listed anymore.
+    #[test]
+    fn remove_keeps_the_metadata_of_a_session_it_cannot_fully_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let share = session_dir("aa11", &dirs).join("guest");
+        std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+        // tmpfs lists the newest entry first, so this makes `meta.json` come
+        // before the share.
+        std::fs::remove_file(session_dir("aa11", &dirs).join("meta.json")).unwrap();
+        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err();
+        // So the temp directory can be deleted.
+        std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(list_sessions(&dirs).len(), 1);
     }
 
     #[test]
