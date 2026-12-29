@@ -233,7 +233,7 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
 /// Returns a message if a mount is still up or something can't be deleted.
 pub fn remove(id: &str, dirs: &Dirs) -> Result<(), String> {
     let mounts = mounts_dir(id, dirs);
-    // A session that never got as far as mounting anything doesn't have it.
+    // Missing if the session never got as far as mounting anything.
     if mounts.exists() {
         let entries = std::fs::read_dir(&mounts)
             .map_err(|e| format!("cannot read {}: {e}", mounts.display()))?;
@@ -330,6 +330,39 @@ mod tests {
         let parsed: SessionMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.id, "test123");
         assert_eq!(parsed.image.as_deref(), Some("dev"));
+    }
+
+    /// Dirs under a temp directory, with a session `aa11` that mounted `fs0`.
+    fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
+        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        let mountpoint = mounts_dir("aa11", &dirs).join("fs0");
+        std::fs::create_dir_all(&mountpoint).unwrap();
+        (dirs, mountpoint)
+    }
+
+    #[test]
+    fn remove_deletes_the_session_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+
+        remove("aa11", &dirs).unwrap();
+
+        assert!(!session_dir("aa11", &dirs).exists());
+    }
+
+    #[test]
+    fn remove_never_deletes_what_is_inside_a_mountpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mountpoint) = session_with_mountpoint(home.path());
+        let project_file = mountpoint.join("main.py");
+        std::fs::write(&project_file, "print('hello')").unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err();
+
+        assert!(error.contains("fuse/fs0"), "{error}");
+        assert!(project_file.exists());
+        assert!(session_dir("aa11", &dirs).join("meta.json").exists());
     }
 
     #[test]

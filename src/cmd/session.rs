@@ -266,7 +266,7 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
 
 fn status_label(s: &session::SessionMeta) -> &'static str {
     match &s.status {
-        session::SessionStatus::Running if s.is_running() => "running",
+        session::SessionStatus::Running if s.is_alive() => "running",
         session::SessionStatus::Running => "exited",
         session::SessionStatus::Finished => "finished",
         session::SessionStatus::Failed => "failed",
