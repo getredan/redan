@@ -455,8 +455,9 @@ redan sessions remove            # clean up exited sessions
 ```
 
 `redan attach` can't reconnect to a background session yet ([#3]). What the
-agent prints ends up in `~/.local/state/redan/sessions/<id>/redan.log`, while
-`redan logs` shows the session's network events.
+agent prints ends up in `redan.log` in the session's directory, by default
+`~/.local/state/redan/sessions/<id>/` (or `$XDG_STATE_HOME/redan/sessions/<id>/`
+if you set that), while `redan logs` shows the session's network events.
 
 ## Audit log
 
