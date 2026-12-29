@@ -129,7 +129,7 @@ pub(crate) fn serve(
         .map_err(|e| Failure::from(format!("cannot read daemon config: {e}")))?;
     let mut request: cmd::exec::LaunchRequest = serde_json::from_str(&config_json)
         .map_err(|e| Failure::from(format!("invalid daemon config: {e}")))?;
-    // The daemon has no terminal; `redan attach` connects one later.
+    // The daemon has no terminal.
     request.interactive = false;
     cmd::policy::enforce(policy, &mut request, dirs)?;
 

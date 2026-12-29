@@ -446,6 +446,42 @@ fn guest_command_can_be_long_and_hold_any_text() {
     );
 }
 
+/// No session exposes its console yet, so `redan attach` can't work. It says
+/// so and names the file that has the session's output.
+#[test]
+fn attach_says_it_does_not_work_yet_and_where_the_output_is() {
+    let sandbox = Sandbox::new("test");
+    let started = sandbox.redan(
+        &[
+            "exec",
+            "--detach",
+            "--name",
+            "background",
+            "--image",
+            "test",
+            "--timeout",
+            "30",
+            "-c",
+            "sleep 30",
+        ],
+        &[],
+    );
+
+    let attached = sandbox.redan(&["attach", "background"], &[]);
+    // Stopped before the asserts, so a failure doesn't leave the VM running.
+    let stopped = sandbox.redan(&["stop", "background"], &[]);
+
+    assert!(started.status.success(), "{}", report(&started));
+    assert!(stopped.status.success(), "{}", report(&stopped));
+    assert_eq!(attached.status.code(), Some(1), "{}", report(&attached));
+    let stderr = String::from_utf8_lossy(&attached.stderr);
+    assert!(
+        stderr.contains("redan can't attach to a session yet"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("/redan.log"), "{stderr}");
+}
+
 /// `image import --force` checks its source before it removes the image it
 /// would replace, so leaving out `--from` keeps the image.
 #[test]
