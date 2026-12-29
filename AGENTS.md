@@ -9,7 +9,7 @@ Secure, local-first AI agent execution environment. Rust + libkrun microVMs + ne
 
 ## Dev Setup
 
-Requires: Rust 1.99 (pinned in `rust-toolchain.toml`), libkrun 1.17+, KVM (`/dev/kvm`), fuse3 (`fusermount3`), Docker, curl, mise.
+Requires: Rust 1.99 (pinned in `rust-toolchain.toml`), libkrun 1.18 or a later 1.x (not 2.x), KVM (`/dev/kvm`), fuse3 (`fusermount3`), Docker, curl, mise.
 
 ```bash
 mise trust

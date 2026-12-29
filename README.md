@@ -30,8 +30,9 @@ project mounted in, walled off from the rest of your machine:
 
 ## Getting started
 
-Redan requires Linux with KVM (`/dev/kvm`), [libkrun] and fuse3
-(`fusermount3`, in every distro's `fuse3` package).
+Redan requires Linux with KVM (`/dev/kvm`), [libkrun] 1.18 or a later 1.x
+release (2.x doesn't work yet) and fuse3 (`fusermount3`, in every distro's
+`fuse3` package).
 
 **Install libkrun:**
 
@@ -44,7 +45,7 @@ dnf install libkrun-devel
 
 # Ubuntu/Debian (not yet in repos, build from source)
 apt install build-essential libkrunfw-dev
-git clone https://github.com/containers/libkrun
+git clone --branch v1.19.8 https://github.com/containers/libkrun
 cd libkrun && make && sudo make install
 ```
 
@@ -241,18 +242,22 @@ Protocol) access from the guest:
 redan exec --browser --allow-host "*.example.com"
 ```
 
-Chrome runs on the host, not in the VM. Its outbound traffic goes
-through an allowlist proxy that enforces the same host restrictions
-as the main proxy, including SSRF protection for private IPs. The
-agent controls Chrome via CDP through port forwarding.
+> [!WARNING]
+> A session with `--browser` isn't isolated from your machine. Chrome runs on
+> the host as your user, and the agent controls it completely. That lets the
+> agent read and write your files, including the tokens `redan login` stored,
+> and get around the allowlist. Only use it with an agent and websites you'd
+> trust with your user account.
+> [#152] is about moving Chrome into the VM.
+
+Pages load through a proxy on the host that applies the session's
+allowlist and blocks private IPs, and Chrome's own sandbox stays enabled.
+Neither protects you from the agent.
 
 The guest gets these env vars:
 - `REDAN_BROWSER=1`
 - `REDAN_BROWSER_HOST` (gateway IP to connect to)
 - `REDAN_BROWSER_CDP_PORT` (CDP port, default 9222)
-
-Chrome's sandbox stays enabled. The VM isolates the agent, Chrome's
-sandbox protects the host.
 
 Requires Chromium or Google Chrome installed on the host.
 `redan doctor` checks for it.
@@ -442,13 +447,16 @@ images older than 30 days.
 redan exec -d --name my-agent    # run in background
 redan logs my-agent              # view audit trail (logfmt)
 redan logs my-agent -f           # follow live
-redan attach my-agent            # reconnect
 redan stop my-agent              # SIGTERM, wait 3s, SIGKILL
 
 redan sessions                   # list all
 redan sessions show <id>         # details
 redan sessions remove            # clean up exited sessions
 ```
+
+`redan attach` can't reconnect to a background session yet ([#3]). What the
+agent prints ends up in `~/.local/state/redan/sessions/<id>/redan.log`, while
+`redan logs` shows the session's network events.
 
 ## Audit log
 
@@ -534,6 +542,8 @@ allowlist.
 base64/URL-encoded secrets), no request body inspection, HTTP/1.1 only.
 Primary defense is the host allowlist, not scrubbing. Scrubbing reduces
 accidental exposure; it's not a hard security boundary.
+A session with `--browser` [isn't isolated](#browser-support) from your
+machine.
 
 See [docs/security-model.md](docs/security-model.md) for the full
 threat model and side-channel analysis.
@@ -578,3 +588,5 @@ If redan is useful to you, consider [buying me a coffee](https://buymeacoffee.co
 [rcgen]: https://github.com/rustls/rcgen
 [Gondolin]: https://github.com/earendil-works/gondolin
 [logfmt]: https://brandur.org/logfmt
+[#3]: https://github.com/getredan/redan/issues/3
+[#152]: https://github.com/getredan/redan/issues/152

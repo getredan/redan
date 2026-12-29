@@ -1,13 +1,13 @@
 //! Headless Chrome lifecycle and CDP allowlist proxy.
 //!
 //! Chrome runs on the host (not in the VM). The agent in the VM connects
-//! to Chrome via CDP port forwarding. To prevent CDP from becoming a
-//! network escape hatch, redan launches Chrome with `--proxy-server`
-//! pointing to a lightweight HTTP CONNECT proxy that enforces the same
-//! host allowlist as the main MITM proxy.
+//! to Chrome via CDP port forwarding. Pages load through a lightweight HTTP
+//! CONNECT proxy (`--proxy-server`) that applies the same host allowlist as
+//! the main MITM proxy, but the agent can make Chrome bypass it. See
+//! "Browser mode" in `docs/security-model.md`.
 //!
-//! SECURITY: Chrome's sandbox MUST stay enabled. The VM isolates the
-//! agent, but Chrome runs on the host.
+//! SECURITY: Chrome's sandbox MUST stay enabled. It protects the host from
+//! the pages Chrome opens, not from the agent.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};

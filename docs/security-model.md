@@ -193,6 +193,20 @@ Redan rejects HTTP Upgrade requests (including WebSocket) with
 HTTP 501. After a `101 Switching Protocols` response, the connection
 switches to an opaque binary protocol that bypasses HTTP scrubbing.
 
+#### Browser mode
+
+`--browser` starts Chrome on the host as your user and gives the guest its
+debugging port (CDP), which means full control over Chrome. The guest can
+then read and write files on your machine that no mount shares with it,
+including stored tokens and paths the project filter protects, and make
+Chrome bypass the proxy that applies the allowlist. Chrome's own sandbox
+only protects you from the pages it opens.
+
+The port has no password, so other users on your machine can connect to it
+too while the session runs. The audit log doesn't record what Chrome loads.
+Treat a session with `--browser` as if the agent ran on your machine. An
+admin policy refuses `--browser`.
+
 #### Domain fronting
 
 The proxy injects secrets based on TLS SNI hostname and connects
