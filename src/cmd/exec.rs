@@ -17,13 +17,15 @@ use crate::cmd::Failure;
 use crate::cmd::filter::FilterProcess;
 
 /// Where the host-side `redan` logs go while a session runs.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum LogDestination {
     /// Leave logs on stderr.
     Stderr,
     /// Redirect logs to the session's `redan.log`, so they don't interleave
     /// with guest output on the terminal.
     SessionFile,
+    /// Redirect logs to the file you passed with `--log-file`.
+    File(PathBuf),
 }
 
 /// Everything a session needs, assembled once from config, agent profile and
@@ -128,8 +130,12 @@ pub(crate) fn run(
     log::info!("session {session_id} started");
 
     // Redirect logs to a file so they don't interleave with guest output.
-    let terminal = if log_destination == LogDestination::SessionFile {
-        let log_path = session::log_path(&session_id, dirs);
+    let log_path = match log_destination {
+        LogDestination::Stderr => None,
+        LogDestination::SessionFile => Some(session::log_path(&session_id, dirs)),
+        LogDestination::File(path) => Some(path),
+    };
+    let terminal = if let Some(log_path) = log_path {
         eprintln!("session: {session_id} (logs: {})", log_path.display());
         crate::logging::redirect_logs_to_file(&log_path)
     } else {

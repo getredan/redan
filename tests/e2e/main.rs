@@ -718,6 +718,43 @@ fn redan_toml_allow_all_asks_in_a_terminal() {
     assert!(again.status.success(), "{}", sandbox.explain(&again));
 }
 
+/// `--log-file` takes redan's logs and leaves everything meant for you on your
+/// terminal: the refusal without a terminal, and the trust prompt in one.
+#[test]
+fn log_file_keeps_the_trust_prompt_on_your_terminal() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("project/redan.toml", ALLOW_ALL_CONFIG);
+    let args = ["exec", "--log-file", "../exec.log"];
+
+    let refused = sandbox.redan(&args, &[]);
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "{}",
+        sandbox.explain(&refused)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("needs trust and this is a non-interactive session"),
+        "{}",
+        sandbox.explain(&refused)
+    );
+
+    let accepted = sandbox.redan_in_terminal(&args, "y\n");
+    let output = String::from_utf8_lossy(&accepted.stdout);
+    let logs = std::fs::read_to_string(sandbox.path("exec.log")).unwrap();
+    assert!(accepted.status.success(), "{}", sandbox.explain(&accepted));
+    assert!(
+        output.contains("Trust this config and continue? [y/N]"),
+        "{}",
+        sandbox.explain(&accepted)
+    );
+    for line in ["MITM CA generated", "finished (guest exit code 0)"] {
+        assert!(logs.contains(line), "no {line:?} in:\n{logs}");
+        assert!(!output.contains(line), "{}", sandbox.explain(&accepted));
+    }
+}
+
 /// `allow = ["*."]` isn't `"*"`, so it needs no trust, but as a pattern it
 /// would match every name the guest sends with a trailing dot. redan refuses
 /// to run with an allowlist entry that isn't a hostname or a `*.domain`

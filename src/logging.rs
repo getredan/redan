@@ -22,6 +22,8 @@ fn redirect_stderr_to(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
+/// Send log lines to `log_file`, or to stderr without one. stderr itself stays
+/// on your terminal until a session starts, so you see prompts and errors.
 pub(crate) fn init(log_file: Option<&str>) -> Result<(), Failure> {
     let env = Env::default().default_filter_or("info");
     let mut builder = env_logger::Builder::from_env(env);
@@ -31,9 +33,6 @@ pub(crate) fn init(log_file: Option<&str>) -> Result<(), Failure> {
             .append(true)
             .open(path)
             .map_err(|e| Failure::from(format!("cannot open log file {path}: {e}")))?;
-        if let Err(e) = redirect_stderr_to(&file) {
-            eprintln!("cannot redirect stderr to log file {path}: {e}");
-        }
         builder.target(env_logger::Target::Pipe(Box::new(file)));
     }
     // try_init: no-op if logger already initialized (interactive re-init)

@@ -37,6 +37,7 @@ pub(crate) struct ExecArgs {
     pub(crate) allow_hosts: Vec<String>,
     pub(crate) mounts: Vec<String>,
     pub(crate) audit_log: Option<String>,
+    pub(crate) log_file: Option<String>,
     pub(crate) forwards: Vec<String>,
     pub(crate) discover: bool,
     pub(crate) mode: LaunchMode,
@@ -377,7 +378,9 @@ fn plan(
     let command = args.command.or_else(|| cfg.command.clone());
     let timeout = args.timeout.or(cfg.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS);
     let interactive = args.interactive || cfg.interactive.unwrap_or(false);
-    let log_destination = if interactive || facts.terminal {
+    let log_destination = if let Some(path) = args.log_file {
+        cmd::exec::LogDestination::File(path.into())
+    } else if interactive || facts.terminal {
         cmd::exec::LogDestination::SessionFile
     } else {
         cmd::exec::LogDestination::Stderr
@@ -582,6 +585,7 @@ pub(crate) fn run(
             allow_hosts: args.allow_hosts,
             mounts: args.mounts,
             audit_log: args.audit_log,
+            log_file: None, // only `redan exec` has the flag
             forwards: args.forwards,
             discover: args.discover,
             mode: LaunchMode::from_detach_flag(args.detach),
@@ -711,6 +715,22 @@ mod tests {
         assert!(planned.request.interactive);
         assert_eq!(planned.request.command, "/bin/sh");
         assert!(planned.log_destination == cmd::exec::LogDestination::SessionFile);
+    }
+
+    #[test]
+    fn a_log_file_takes_the_session_logs_in_a_terminal_too() {
+        let args = ExecArgs {
+            log_file: Some("exec.log".into()),
+            ..ExecArgs::default()
+        };
+        let facts = Facts {
+            terminal: true,
+            ..facts()
+        };
+
+        let planned = plan(with_image("i"), args, facts, images).unwrap();
+
+        assert!(planned.log_destination == cmd::exec::LogDestination::File("exec.log".into()));
     }
 
     #[test]

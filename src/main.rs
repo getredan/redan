@@ -106,8 +106,8 @@ enum Cli {
         #[arg(long, value_name = "PATH")]
         audit_log: Option<String>,
 
-        /// Write proxy/VM logs to a file instead of stderr.
-        /// Useful in interactive mode where stderr interleaves with the TUI.
+        /// Write proxy/VM logs to a file. Prompts and errors stay in your
+        /// terminal. With --detach, the session still logs to its redan.log.
         #[arg(long, value_name = "PATH")]
         log_file: Option<String>,
 
@@ -387,7 +387,7 @@ fn run(cli: Cli) -> Result<i32, Failure> {
             forwards,
             mounts,
             audit_log,
-            log_file: _,
+            log_file,
             browser,
             discover,
             detach,
@@ -404,6 +404,7 @@ fn run(cli: Cli) -> Result<i32, Failure> {
                 allow_hosts,
                 mounts,
                 audit_log,
+                log_file,
                 forwards,
                 discover,
                 mode: cmd::launch::LaunchMode::from_detach_flag(detach),
