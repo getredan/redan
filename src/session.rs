@@ -235,13 +235,14 @@ impl SessionMeta {
 /// When process `pid` started, in clock ticks since boot, or `None` if no
 /// such process is running.
 fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_start_time(&stat)
 }
 
 /// The start time in the content of `/proc/<pid>/stat`, see
 /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>.
-fn parse_start_time(stat: &str) -> Option<u64> {
+fn parse_start_time(stat: &[u8]) -> Option<u64> {
+    let stat = String::from_utf8_lossy(stat);
     // The second field is the command name in parentheses, which can hold
     // spaces and parentheses itself, so start after its closing one.
     let (_, after_name) = stat.rsplit_once(')')?;
@@ -386,22 +387,31 @@ mod tests {
     const RUNNING: &str =
         "1234 (evil) S 1 2) R 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0";
 
+    /// Linux keeps the first 15 bytes of a command name, which can end in the
+    /// middle of a character.
+    #[test]
+    fn start_time_is_found_after_a_command_name_cut_inside_a_character() {
+        let mut stat = b"1234 (redan-\xc3".to_vec();
+        stat.extend(RUNNING.trim_start_matches("1234 (evil").as_bytes());
+        assert_eq!(parse_start_time(&stat), Some(4242));
+    }
+
     #[test]
     fn start_time_is_found_after_a_command_name_with_parentheses() {
-        assert_eq!(parse_start_time(RUNNING), Some(4242));
+        assert_eq!(parse_start_time(RUNNING.as_bytes()), Some(4242));
     }
 
     #[test]
     fn start_time_is_missing_from_a_truncated_stat() {
-        assert_eq!(parse_start_time("1234 (sh) S 1 1"), None);
-        assert_eq!(parse_start_time("1234"), None);
+        assert_eq!(parse_start_time(b"1234 (sh) S 1 1"), None);
+        assert_eq!(parse_start_time(b"1234"), None);
     }
 
     /// A container's init may never reap the processes it inherits.
     #[test]
     fn a_zombie_has_no_start_time() {
         let zombie = RUNNING.replace(") R ", ") Z ");
-        assert_eq!(parse_start_time(&zombie), None);
+        assert_eq!(parse_start_time(zombie.as_bytes()), None);
     }
 
     #[test]
