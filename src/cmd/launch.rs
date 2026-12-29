@@ -400,6 +400,13 @@ fn plan(
     cmd::exec::check_specs(&secrets, &mounts, &forwards)?;
 
     let mut warnings = Vec::new();
+    if args.browser {
+        warnings.push(
+            "--browser isn't isolated: Chrome runs as you, so the agent can read and write \
+             your files and reach hosts outside the allowlist"
+                .to_string(),
+        );
+    }
     let rootfs = rootfs_for(image_name.as_deref(), rootfs, image, &mut warnings)?;
     let command = command.unwrap_or_else(|| {
         if interactive {
@@ -817,6 +824,26 @@ mod tests {
             planned.warnings,
             ["image 'old' is 31 days old. Run: redan image update old"]
         );
+    }
+
+    #[test]
+    fn a_browser_session_warns_that_it_is_not_isolated() {
+        let with_browser = ExecArgs {
+            browser: true,
+            ..ExecArgs::default()
+        };
+
+        let planned = plan(with_image("i"), with_browser, facts(), images).unwrap();
+        let without = plan(with_image("i"), ExecArgs::default(), facts(), images).unwrap();
+
+        assert_eq!(
+            planned.warnings,
+            [
+                "--browser isn't isolated: Chrome runs as you, so the agent can read and write \
+              your files and reach hosts outside the allowlist"
+            ]
+        );
+        assert!(without.warnings.is_empty(), "{:?}", without.warnings);
     }
 
     #[test]
