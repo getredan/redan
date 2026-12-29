@@ -479,7 +479,7 @@ pub(crate) fn run(
                         "browser: Chrome's proxy allows no hosts, pass --allow-host to let pages load"
                     ),
                     Some(h) => log::info!("browser: Chrome's proxy allows {}", h.join(", ")),
-                    None => log::info!("browser: Chrome's proxy allows every host"),
+                    None => log::info!("browser: Chrome's proxy allows every public host"),
                 }
 
                 // Add CDP forward so the guest can reach Chrome

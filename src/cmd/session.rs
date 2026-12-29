@@ -108,11 +108,17 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failur
     // Sessions don't set `console_socket` yet, so `attach` always stops here
     // and the relay below never runs.
     let Some(console_socket) = &meta.console_socket else {
-        return Err(Failure::from(format!(
-            "redan can't attach to a session yet (https://github.com/getredan/redan/issues/3). \
-             A background session's output is in {}",
-            session::log_path(&meta.id, dirs).display()
-        )));
+        let reason = "redan can't attach to a session yet \
+                      (https://github.com/getredan/redan/issues/3)";
+        // A session that logs to stderr has no log file.
+        let log_path = session::log_path(&meta.id, dirs);
+        if log_path.exists() {
+            return Err(Failure::from(format!(
+                "{reason}. This session's log is {}",
+                log_path.display()
+            )));
+        }
+        return Err(Failure::from(reason));
     };
 
     if !meta.is_alive() {
@@ -269,7 +275,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attach_says_it_does_not_work_yet_and_where_the_output_is() {
+    fn attach_says_it_does_not_work_yet_and_where_the_log_is() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| match var {
             "HOME" => Some(home.path().into()),
@@ -278,19 +284,22 @@ mod tests {
         .unwrap();
         let running = session::SessionMeta::new("aa11", None, None);
         running.save(&dirs).unwrap();
-        let mut stopped = session::SessionMeta::new("bb22", None, None);
-        stopped.pid = None;
-        stopped.save(&dirs).unwrap();
+        let log_path = session::log_path("aa11", &dirs);
+        std::fs::write(&log_path, "").unwrap();
+        let mut stopped_without_log = session::SessionMeta::new("bb22", None, None);
+        stopped_without_log.pid = None;
+        stopped_without_log.save(&dirs).unwrap();
 
-        for id in ["aa11", "bb22"] {
-            let error = attach(Some(id), &dirs).unwrap_err().to_string();
+        let with_log = attach(Some("aa11"), &dirs).unwrap_err().to_string();
+        let without_log = attach(Some("bb22"), &dirs).unwrap_err().to_string();
 
-            assert!(
-                error.contains("redan can't attach to a session yet"),
-                "{error}"
-            );
-            assert!(error.ends_with(&format!("{id}/redan.log")), "{error}");
-        }
+        let reason = "redan can't attach to a session yet \
+                      (https://github.com/getredan/redan/issues/3)";
+        assert_eq!(
+            with_log,
+            format!("{reason}. This session's log is {}", log_path.display())
+        );
+        assert_eq!(without_log, reason);
     }
 
     #[test]
