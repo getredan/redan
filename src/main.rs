@@ -194,6 +194,7 @@ enum Cli {
     },
 
     /// Attach to a running session (doesn't work yet)
+    #[command(hide = true)]
     Attach {
         /// Session ID or name (default: most recent running session)
         session: Option<String>,

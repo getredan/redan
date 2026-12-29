@@ -4,6 +4,7 @@
 //! Each session directory contains:
 //! - `meta.json`: session metadata (image, command, start time, status)
 //! - `audit.jsonl`: structured event log (if no --audit-log override)
+//! - `redan.log`: redan's own log, and a detached session's output
 
 use std::path::{Path, PathBuf};
 
@@ -77,6 +78,12 @@ pub fn session_dir(id: &str, dirs: &Dirs) -> PathBuf {
     sessions_dir(dirs).join(id)
 }
 
+/// Where redan's own log and a detached session's output go.
+#[must_use]
+pub fn log_path(id: &str, dirs: &Dirs) -> PathBuf {
+    session_dir(id, dirs).join("redan.log")
+}
+
 /// Default audit log path for a session.
 #[must_use]
 pub fn audit_log_path(id: &str, dirs: &Dirs) -> PathBuf {
@@ -115,7 +122,7 @@ pub struct SessionMeta {
     pub status: SessionStatus,
     #[serde(default)]
     pub pid: Option<u32>,
-    /// Path to the unix socket for console I/O (detached sessions).
+    /// Path to the unix socket for console I/O. No session sets it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_socket: Option<String>,
     /// Optional human-friendly name for the session.

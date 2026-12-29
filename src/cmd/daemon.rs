@@ -49,7 +49,7 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
 
     let exe = std::env::current_exe().map_err(|e| cleanup("cannot find redan executable", &e))?;
 
-    let log_path = session_dir.join("redan.log");
+    let log_path = session::log_path(&session_id, dirs);
     let log_file =
         std::fs::File::create(&log_path).map_err(|e| cleanup("cannot create log file", &e))?;
     let log_copy = log_file
@@ -129,7 +129,7 @@ pub(crate) fn serve(
         .map_err(|e| Failure::from(format!("cannot read daemon config: {e}")))?;
     let mut request: cmd::exec::LaunchRequest = serde_json::from_str(&config_json)
         .map_err(|e| Failure::from(format!("invalid daemon config: {e}")))?;
-    // The daemon has no terminal; `redan attach` connects one later.
+    // The daemon has no terminal.
     request.interactive = false;
     cmd::policy::enforce(policy, &mut request, dirs)?;
 

@@ -103,37 +103,29 @@ fn find(id_or_name: Option<&str>, dirs: &Dirs) -> Result<session::SessionMeta, F
 }
 
 pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
-    let mut meta = find(id_or_name, dirs)?;
+    let meta = find(id_or_name, dirs)?;
+
+    // Sessions don't set `console_socket` yet, so `attach` always stops here
+    // and the relay below never runs.
+    let Some(console_socket) = &meta.console_socket else {
+        let reason = "redan can't attach to a session yet \
+                      (https://github.com/getredan/redan/issues/3)";
+        // A session that logs to stderr has no log file.
+        let log_path = session::log_path(&meta.id, dirs);
+        if log_path.exists() {
+            return Err(Failure::from(format!(
+                "{reason}. This session's log is {}",
+                log_path.display()
+            )));
+        }
+        return Err(Failure::from(reason));
+    };
 
     if !meta.is_alive() {
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
-    // The daemon may not have written the console socket path to meta.json yet.
-    // Retry briefly (up to 3s) before giving up.
-    let mut console_socket = None;
-    for _ in 0..10 {
-        if let Some(s) = &meta.console_socket {
-            console_socket = Some(s.clone());
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // Reload meta in case the daemon updated it
-        let meta_path = session::session_dir(&meta.id, dirs).join("meta.json");
-        if let Ok(json) = std::fs::read_to_string(&meta_path)
-            && let Ok(fresh) = serde_json::from_str::<session::SessionMeta>(&json)
-        {
-            meta = fresh;
-        }
-    }
-    let Some(sock_path_str) = console_socket else {
-        return Err(Failure::from(format!(
-            "session {} has no console socket (started without --detach?)",
-            meta.id
-        )));
-    };
-
-    let sock_path = std::path::Path::new(&sock_path_str);
+    let sock_path = std::path::Path::new(console_socket);
     if !sock_path.exists() {
         return Err(Failure::from(format!(
             "console socket not found: {}",
@@ -280,7 +272,36 @@ fn status_label(s: &session::SessionMeta) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::kill_target;
+    use super::*;
+
+    #[test]
+    fn attach_says_it_does_not_work_yet_and_where_the_log_is() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| match var {
+            "HOME" => Some(home.path().into()),
+            _ => None,
+        })
+        .unwrap();
+        let running = session::SessionMeta::new("aa11", None, None);
+        running.save(&dirs).unwrap();
+        let log_path = session::log_path("aa11", &dirs);
+        std::fs::write(&log_path, "").unwrap();
+        let mut stopped_without_log = session::SessionMeta::new("bb22", None, None);
+        stopped_without_log.pid = None;
+        stopped_without_log.save(&dirs).unwrap();
+
+        let with_log = attach(Some("aa11"), &dirs).unwrap_err().to_string();
+        let without_log = attach(Some("bb22"), &dirs).unwrap_err().to_string();
+
+        let reason = "redan can't attach to a session yet \
+                      (https://github.com/getredan/redan/issues/3)";
+        assert_eq!(
+            with_log,
+            format!("{reason}. This session's log is {}", log_path.display())
+        );
+        assert_eq!(without_log, reason);
+    }
+
     #[test]
     fn kill_target_rejects_pid_that_wraps_to_minus_one() {
         // kill(-1, sig) signals every process the user may signal.
