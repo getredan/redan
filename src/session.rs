@@ -197,7 +197,8 @@ impl SessionMeta {
             .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
     }
 
-    /// Whether the session hasn't ended yet.
+    /// Whether the session is still going. One that crashed keeps the status
+    /// `Running`, so this checks its process too.
     #[must_use]
     pub fn is_running(&self) -> bool {
         matches!(self.status, SessionStatus::Running) && self.is_alive()
@@ -232,23 +233,18 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
 /// Returns a message if a mount is still up or something can't be deleted.
 pub fn remove(id: &str, dirs: &Dirs) -> Result<(), String> {
     let mounts = mounts_dir(id, dirs);
-    match std::fs::read_dir(&mounts) {
-        Ok(entries) => {
-            for entry in entries {
-                let mountpoint = entry
-                    .map_err(|e| format!("cannot read {}: {e}", mounts.display()))?
-                    .path();
-                std::fs::remove_dir(&mountpoint).map_err(|e| {
-                    format!("cannot remove mountpoint {}: {e}", mountpoint.display())
-                })?;
-            }
+    // A session that never got as far as mounting anything doesn't have it.
+    if mounts.exists() {
+        let entries = std::fs::read_dir(&mounts)
+            .map_err(|e| format!("cannot read {}: {e}", mounts.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", mounts.display()))?;
+            let mountpoint = entry.path();
+            std::fs::remove_dir(&mountpoint)
+                .map_err(|e| format!("cannot remove mountpoint {}: {e}", mountpoint.display()))?;
         }
-        // The session never got as far as mounting anything.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot read {}: {e}", mounts.display())),
     }
-    let dir = session_dir(id, dirs);
-    std::fs::remove_dir_all(&dir).map_err(|e| format!("cannot remove {}: {e}", dir.display()))
+    std::fs::remove_dir_all(session_dir(id, dirs)).map_err(|e| e.to_string())
 }
 
 /// Find a session by ID prefix or name. Returns the full session metadata.

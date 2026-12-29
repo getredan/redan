@@ -459,6 +459,10 @@ agent prints ends up in `redan.log` in the session's directory, by default
 `~/.local/state/redan/sessions/<id>/` (or `$XDG_STATE_HOME/redan/sessions/<id>/`
 if you set that), while `redan logs` shows the session's network events.
 
+Don't delete that directory by hand while the session runs. Your project is
+mounted below it, so `rm -rf` would delete your files too. Use
+`redan sessions remove`, which checks for that first.
+
 ## Audit log
 
 Every session records an audit trail automatically. View it with

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use super::Sandbox;
+use super::{Sandbox, run_test_agent};
 
 /// The guest says it's up by writing `ready` into the project, then waits to
 /// be stopped. `--timeout` ends the session if a test fails before that.
@@ -18,19 +18,7 @@ impl Sandbox {
     /// Start a detached session and wait until its guest runs. Returns the
     /// session's directory.
     fn start_detached(&self) -> PathBuf {
-        let out = self.redan(
-            &[
-                "run",
-                "test",
-                "--detach",
-                "--timeout",
-                "60",
-                "--",
-                "-c",
-                WAIT_IN_GUEST,
-            ],
-            &[("REDAN_TEST_AGENT_TOKEN", "made-up".into())],
-        );
+        let out = run_test_agent(self, &["--detach"], WAIT_IN_GUEST);
         assert!(out.status.success(), "{}", self.explain(&out));
 
         let ready = self.path("project/ready");
@@ -80,6 +68,7 @@ fn removing_exited_sessions_never_deletes_through_a_live_mount() {
 
     let remove = sandbox.redan(&["sessions", "remove"], &[]);
     let kept = sandbox.path("project/src/main.py").exists();
+    // Back to how it was, for `stop` to end the session.
     std::fs::write(&meta_path, meta).unwrap();
     let stop = sandbox.redan(&["stop"], &[]);
 
