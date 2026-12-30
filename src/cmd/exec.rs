@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use redan::ca::MitmCa;
@@ -7,13 +8,14 @@ use redan::dirs::Dirs;
 use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
-use redan::session;
+use redan::session::{self, SessionStatus};
 use redan::spec::{ForwardSpec, MountSpec, SecretSpec};
 use redan::templates;
 use redan::vm;
 
 use crate::cmd::Failure;
 use crate::cmd::filter::FilterProcess;
+use crate::cmd::signals;
 
 /// Where the host-side `redan` logs go while a session runs.
 #[derive(PartialEq, Eq)]
@@ -82,10 +84,6 @@ pub(crate) struct LaunchRequest {
 /// daemon passes the session it was given as `existing_session`, and logs go to
 /// `log_destination`. Returns the guest exit code, which the caller should
 /// propagate.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one session lifecycle (setup, boot, wait, teardown) sharing session, proxy and VM state"
-)]
 pub(crate) fn run(
     cfg: &LaunchRequest,
     existing_session: Option<&str>,
@@ -147,8 +145,52 @@ pub(crate) fn run(
         None
     };
 
+    let ended = run_guest(cfg, &session_id, dirs);
+
+    // The share holds copies of staged credentials, so it goes even if the
+    // guest never started.
+    let share_removed = session::remove_guest_share(&session_id, dirs);
+    let status = if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
+        SessionStatus::Stopped
+    } else if ended.as_ref().is_ok_and(|guest| guest.exit_code == 0) {
+        SessionStatus::Finished
+    } else {
+        SessionStatus::Failed
+    };
+    let status_saved = meta.finish(status, dirs);
+
+    // The rest is for your terminal, not for the log.
+    drop(redirected_stderr);
+    if let Err(e) = share_removed {
+        let share = session::guest_share_dir(&session_id, dirs);
+        eprintln!("warning: cannot remove {}: {e}", share.display());
+    }
+    if let Err(e) = status_saved {
+        eprintln!("warning: cannot save the session's status: {e}");
+    }
+    let guest = ended?;
+    if cfg.discover && !guest.discovered.is_empty() {
+        eprint!("{}", discover_report(&guest.discovered));
+    }
+    Ok(guest.exit_code)
+}
+
+/// How a session's guest ended.
+struct GuestResult {
+    exit_code: i32,
+    /// The hosts it reached, for `--discover`.
+    discovered: Vec<String>,
+}
+
+/// Prepare the guest of session `session_id`, boot it, and serve its network
+/// until it exits, times out or something asks the session to stop.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one guest lifecycle (setup, boot, wait) sharing secrets, proxy and VM state"
+)]
+fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<GuestResult, Failure> {
     // Use session audit log if no explicit --audit-log
-    let session_audit = session::audit_log_path(&session_id, dirs);
+    let session_audit = session::audit_log_path(session_id, dirs);
     let audit_log_path = cfg
         .audit_log_path
         .clone()
@@ -217,6 +259,12 @@ pub(crate) fn run(
         Some(hosts)
     };
 
+    // Your project gets mounted next, so from here on `redan stop` and a closed
+    // terminal end the session through the cleanup in `run`. Before this line
+    // they end redan right away, which matters while it waits for Vault.
+    signals::catch_stop_signals()
+        .map_err(|e| Failure::from(format!("cannot catch signals: {e}")))?;
+
     // Parse mounts. Each one goes through a project filter of its own, and
     // libkrun shares the filter's mount instead of the directory.
     let mut filters: Vec<FilterProcess> = Vec::new();
@@ -252,7 +300,7 @@ pub(crate) fn run(
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
         let filter = start_filter(
-            &session_id,
+            session_id,
             &tag,
             &host_path,
             cfg,
@@ -367,7 +415,7 @@ pub(crate) fn run(
 
     // Everything the guest gets from this session goes through a share of
     // its own, so nothing is written into the image.
-    let share = session::session_dir(&session_id, dirs).join("guest");
+    let share = session::guest_share_dir(session_id, dirs);
     let share_files = SessionShare {
         ca_pem: ca.ca_cert_pem(),
         policy: &templates::guest_policy(allowed_hosts.as_ref()),
@@ -434,23 +482,9 @@ pub(crate) fn run(
     let vm_handle =
         vm::Vm::boot(&vm_config).map_err(|e| Failure::from(format!("failed to boot VM: {e}")))?;
 
-    // Ignore SIGINT in the parent. Ctrl-C must reach the guest, not kill
-    // redan: the terminal delivers SIGINT to the whole foreground process
-    // group, and the VM child (libkrun) forwards it to the guest console.
-    // The guest agent handles it (or its shell exits), the VM child dies,
-    // and the parent cleans up through the normal reap path.
-    // SAFETY: `signal(signum, handler)` needs a valid signal number and a
-    // valid handler value. SIGINT is a valid, catchable signal, and SIG_IGN
-    // is a disposition constant rather than a function pointer, so no handler
-    // code can run and no handler state can be invalidated.
-    let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-    if previous == libc::SIG_ERR {
-        // Not fatal: the VM child is already running, so exiting here would
-        // orphan it. Ctrl-C would then also terminate redan itself.
-        eprintln!(
-            "warning: could not ignore SIGINT: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Err(e) = signals::leave_ctrl_c_to_the_guest() {
+        // Not fatal, Ctrl-C would then also end redan itself.
+        eprintln!("warning: could not ignore SIGINT: {e}");
     }
 
     let net_sock = match vm_handle.net_sock.try_clone() {
@@ -533,6 +567,7 @@ pub(crate) fn run(
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(cfg.timeout_secs),
+        stop: &signals::STOP_REQUESTED,
         allowlist: redan::host::Allowlist::new(allowed_hosts, &cfg.named_hosts),
         audit_log: Some(audit_log),
         discover: cfg.discover,
@@ -542,28 +577,19 @@ pub(crate) fn run(
         deny_git_push: cfg.deny_git_push,
     });
 
-    // Reap the VM child (kills it first if the proxy hit its timeout
-    // while the guest was still running) and restore the terminal.
+    // Reap the VM child (kills it first if the guest was still running when
+    // the proxy hit its timeout or was asked to stop) and restore the terminal.
     // libkrun restores it on clean guest shutdown, but not when killed.
-    let guest_code = vm_handle.shutdown();
+    let exit_code = vm_handle.shutdown();
     redan::terminal::restore_saved_terminal();
+    // The guest is gone, and nothing else uses these.
     drop(filters);
-    // The share holds copies of staged credentials.
-    if let Err(e) = std::fs::remove_dir_all(&share) {
-        log::warn!("cannot remove {}: {e}", share.display());
-    }
-
-    meta.finish(guest_code == 0, dirs);
-    log::info!("session {session_id} finished (guest exit code {guest_code})");
-
-    // Chrome's proxy logs until it stops, so stop it while stderr still goes to
-    // the log. The report after that is for your terminal.
     drop(browser);
-    drop(redirected_stderr);
-    if cfg.discover && !discovered.is_empty() {
-        eprint!("{}", discover_report(&discovered));
-    }
-    Ok(guest_code)
+    log::info!("session {session_id} finished (guest exit code {exit_code})");
+    Ok(GuestResult {
+        exit_code,
+        discovered,
+    })
 }
 
 /// What `--discover` reports at the end: the hosts the guest reached, and a

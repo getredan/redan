@@ -301,6 +301,11 @@ directory per project under `~/.local/state/redan/homes/` (the directory mode
 their own credential files. The network-injected path (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
 keeps the secret host-side and is preferred.
 
+`redan stop` and closing the terminal end the session properly, so the share
+gets deleted then too. If redan crashes or gets a SIGKILL from something other
+than `redan stop`, the share stays in `~/.local/state/redan/sessions/<id>/guest/`
+until you run `redan sessions remove`.
+
 #### Literal secrets on disk in detached mode
 
 A detached session (`--detach`) serializes its resolved config to

@@ -447,7 +447,7 @@ images older than 30 days.
 redan exec -d --name my-agent    # run in background
 redan logs my-agent              # view audit trail (logfmt)
 redan logs my-agent -f           # follow live
-redan stop my-agent              # SIGTERM, wait 3s, SIGKILL
+redan stop my-agent              # stop it and clean up after it
 
 redan sessions                   # list all
 redan sessions show <id>         # details

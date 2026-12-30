@@ -3,6 +3,7 @@
 /// Require KVM (`/dev/kvm`) and a redan image named "test".
 /// Create it with: `redan image create test`
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use redan::ca::MitmCa;
@@ -87,6 +88,7 @@ fn end_to_end_secret_injection() {
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(45),
+        stop: &AtomicBool::new(false),
         allowlist: redan::host::Allowlist::new(
             Some(vec!["api.fake.test".into(), "other.fake.test".into()]),
             &["api.fake.test".into(), "other.fake.test".into()],
@@ -176,6 +178,7 @@ fn synthetic_dns_resolution() {
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &[],
         timeout: Duration::from_secs(20),
+        stop: &AtomicBool::new(false),
         allowlist: redan::host::Allowlist::new(
             Some(vec!["api.fake.test".into()]),
             &["api.fake.test".into()],

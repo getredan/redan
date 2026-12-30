@@ -6,7 +6,7 @@ use std::process::Output;
 
 use redan::fake_upstream::FakeUpstream;
 
-use super::{Sandbox, run_test_agent};
+use super::Sandbox;
 
 /// A policy that lets the `test-support` build's `test` agent run.
 const AGENT_POLICY: &str = "version = 1\n[agents]\nallow = [\"test\"]\n";
@@ -17,6 +17,17 @@ fn agent_sandbox(policy: &str) -> Sandbox {
     let sandbox = Sandbox::new("test").with_policy(policy);
     sandbox.git(&["init", "-q"]);
     sandbox
+}
+
+/// Run `script` in a `redan run test` session, with `flags` before `--`.
+fn run_test_agent(sandbox: &Sandbox, flags: &[&str], script: &str) -> Output {
+    let mut args = vec!["run", "test", "--timeout", "60"];
+    args.extend(flags);
+    args.extend(["--", "-c", script]);
+    sandbox.redan(
+        &args,
+        &[("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into())],
+    )
 }
 
 /// Assert that `out` ran its script to `marker` and printed no `ESCAPED`.

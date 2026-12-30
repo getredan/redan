@@ -4,6 +4,7 @@
 //! Base images (Alpine minirootfs) are cached at `$XDG_CACHE_HOME/redan/`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use std::{fs, io};
 
@@ -252,8 +253,9 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
     let _ = proxy::run(proxy::ProxyConfig {
         host_sock: vm_handle.net_sock.try_clone()?,
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
-        secrets: &[],                           // no secrets during build
-        timeout: Duration::from_secs(600),      // 10 min for builds
+        secrets: &[],                      // no secrets during build
+        timeout: Duration::from_secs(600), // 10 min for builds
+        stop: &AtomicBool::new(false),
         allowlist: crate::host::Allowlist::All, // unrestricted during build
         audit_log: None,
         discover: false,

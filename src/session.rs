@@ -6,6 +6,7 @@
 //! - `audit.jsonl`: structured event log (if no --audit-log override)
 //! - `redan.log`: redan's own log, and a detached session's output
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,13 @@ pub fn mounts_dir(id: &str, dirs: &Dirs) -> PathBuf {
     session_dir(id, dirs).join("fuse")
 }
 
+/// The directory a session shares with its guest. It holds copies of staged
+/// credentials, so it's deleted when the session ends.
+#[must_use]
+pub fn guest_share_dir(id: &str, dirs: &Dirs) -> PathBuf {
+    session_dir(id, dirs).join("guest")
+}
+
 /// Where redan's own log and a detached session's output go.
 #[must_use]
 pub fn log_path(id: &str, dirs: &Dirs) -> PathBuf {
@@ -150,6 +158,8 @@ pub enum SessionStatus {
     Running,
     Finished,
     Failed,
+    /// Ended from outside, by `redan stop` or a closed terminal.
+    Stopped,
 }
 
 impl SessionMeta {
@@ -197,17 +207,20 @@ impl SessionMeta {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create session dir {}: {e}", dir.display()))?;
         let path = dir.join("meta.json");
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("cannot serialize session meta: {e}"))?;
-        std::fs::write(&path, json).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        std::fs::write(&path, self.to_json()?)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("cannot serialize session meta: {e}"))
     }
 
     /// Check if the session's process is still running.
     ///
     /// Without a recorded start time it counts as not running, since the pid
     /// may belong to another process by now.
-    #[must_use]
-    pub fn is_alive(&self) -> bool {
+    fn is_alive(&self) -> bool {
         let (Some(pid), Some(started)) = (self.pid, self.pid_start_time) else {
             return false;
         };
@@ -221,14 +234,25 @@ impl SessionMeta {
         matches!(self.status, SessionStatus::Running) && self.is_alive()
     }
 
-    /// Update status and re-save.
-    pub fn finish(&mut self, success: bool, dirs: &Dirs) {
-        self.status = if success {
-            SessionStatus::Finished
-        } else {
-            SessionStatus::Failed
-        };
-        let _ = self.save(dirs);
+    /// Update the status in `meta.json`.
+    ///
+    /// `redan sessions remove` may be deleting the session at the same time,
+    /// so this never creates the file or its directory again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the session is gone or `meta.json` can't be
+    /// written.
+    pub fn finish(&mut self, status: SessionStatus, dirs: &Dirs) -> Result<(), String> {
+        self.status = status;
+        let path = session_dir(&self.id, dirs).join("meta.json");
+        let json = self.to_json()?;
+        std::fs::File::options()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(json.as_bytes()))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
@@ -262,6 +286,21 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
     session_dir(id, dirs).join("console.sock")
 }
 
+/// Delete what a session shares with its guest, including the copies of staged
+/// credentials. Does nothing if it's already gone.
+///
+/// # Errors
+///
+/// Returns the OS error if something can't be deleted.
+pub fn remove_guest_share(id: &str, dirs: &Dirs) -> std::io::Result<()> {
+    if let Err(e) = std::fs::remove_dir_all(guest_share_dir(id, dirs))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Delete a session's directory.
 ///
 /// Your project is mounted below it while the session runs, and deleting
@@ -274,6 +313,8 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
 pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
     let dir = session_dir(id, dirs);
     refuse_symlink(&dir)?;
+    // First, so your credentials are gone even if a mount can't be removed.
+    remove_guest_share(id, dirs)?;
     let mounts = mounts_dir(id, dirs);
     remove_mounts(&mounts)?;
 
@@ -414,6 +455,24 @@ mod tests {
         );
     }
 
+    /// `redan sessions remove` may be deleting a session while `redan stop`
+    /// saves its status. It deletes `meta.json` first and then the directory.
+    #[test]
+    fn finish_does_not_bring_back_a_removed_session() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        let mut meta = SessionMeta::new("aa11", None, None);
+        meta.save(&dirs).unwrap();
+        let dir = session_dir("aa11", &dirs);
+
+        std::fs::remove_file(dir.join("meta.json")).unwrap();
+        meta.finish(SessionStatus::Stopped, &dirs).unwrap_err();
+        std::fs::remove_dir(&dir).unwrap();
+
+        meta.finish(SessionStatus::Stopped, &dirs).unwrap_err();
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn session_meta_roundtrip() {
         let meta = SessionMeta::new("test123", Some("dev"), Some("bash"));
@@ -428,7 +487,7 @@ mod tests {
     fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
         SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
-        let share = session_dir("aa11", &dirs).join("guest");
+        let share = guest_share_dir("aa11", &dirs);
         std::fs::create_dir(&share).unwrap();
         std::fs::write(share.join("ca.pem"), "PEM").unwrap();
         let mountpoint = mounts_dir("aa11", &dirs).join("fs0");
@@ -522,6 +581,8 @@ mod tests {
         assert!(error.contains("fuse/fs0"), "{error}");
         assert!(project_file.exists());
         assert!(session_dir("aa11", &dirs).join("meta.json").exists());
+        // The copies of your credentials go even if the rest has to stay.
+        assert!(!guest_share_dir("aa11", &dirs).exists());
     }
 
     #[test]
@@ -580,16 +641,18 @@ mod tests {
     fn remove_keeps_the_metadata_of_a_session_it_cannot_fully_delete() {
         let home = tempfile::tempdir().unwrap();
         let (dirs, _) = session_with_mountpoint(home.path());
-        let share = session_dir("aa11", &dirs).join("guest");
-        std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+        let locked = session_dir("aa11", &dirs).join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("file"), "").unwrap();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o500)).unwrap();
         // tmpfs lists the newest entry first, so this makes `meta.json` come
-        // before the share.
+        // before the locked directory.
         std::fs::remove_file(session_dir("aa11", &dirs).join("meta.json")).unwrap();
         SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
 
         let error = remove("aa11", &dirs).unwrap_err();
         // So the temp directory can be deleted.
-        std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(list_sessions(&dirs).len(), 1);

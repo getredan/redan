@@ -44,11 +44,21 @@ static TEST_AGENT: AgentDef = AgentDef {
     run_as: None,
     guest_env: &[],
     primary_env: "REDAN_TEST_AGENT_TOKEN",
-    auth: &[AuthMethod::EnvSecret {
-        env_var: "REDAN_TEST_AGENT_TOKEN",
-        hosts: &["api.fake.test"],
-        guest_env: &[],
-    }],
+    auth: &[
+        AuthMethod::EnvSecret {
+            env_var: "REDAN_TEST_AGENT_TOKEN",
+            hosts: &["api.fake.test"],
+            guest_env: &[],
+        },
+        AuthMethod::StagedFiles {
+            dir: ".redan-test-agent",
+            probe: "token",
+            files: &["token"],
+            guest_dir: "/root/.redan-test-agent",
+            hosts: &[],
+            guest_env: &[],
+        },
+    ],
 };
 
 static CLAUDE_CODE: AgentDef = AgentDef {
@@ -365,7 +375,7 @@ fn resolve_auth(
             }
             AuthMethod::StagedFiles { dir, probe, .. } => {
                 let dir = home.join(dir);
-                if dir.join(probe).exists() {
+                if dir.join(probe).is_file() {
                     return Some(ResolvedAuth {
                         method,
                         host_dir: Some(dir),
@@ -462,7 +472,7 @@ fn apply_auth(
             };
             for filename in to_stage {
                 let host_path = host_dir.join(filename);
-                if host_path.exists() {
+                if host_path.is_file() {
                     messages.push(format!(
                         "Staging {} → {guest_dir}/{filename}",
                         host_path.display()
@@ -692,6 +702,27 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("ANTHROPIC_API_KEY"))
         );
+    }
+
+    /// Copying a named pipe would wait forever for something to write to it.
+    #[test]
+    fn named_pipes_are_never_staged() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude");
+        let pi = home.path().join(".pi/agent");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::write(pi.join("auth.json"), "{}").unwrap();
+        for pipe in [claude.join(".credentials.json"), pi.join("models.json")] {
+            let made = std::process::Command::new("mkfifo").arg(pipe).status();
+            assert!(made.unwrap().success());
+        }
+
+        assert!(detect(&CLAUDE_CODE, |_| None, Some(home.path()), true).is_none());
+        let detected = detect(&PI, |_| None, Some(home.path()), true).unwrap();
+        let staged = build_config(&detected).stage_files;
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        assert_eq!(staged[0].0, pi.join("auth.json"));
     }
 
     #[test]

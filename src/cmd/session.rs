@@ -1,5 +1,7 @@
 //! `redan sessions`, `redan attach` and `redan stop`.
 
+use std::time::{Duration, Instant};
+
 use redan::dirs::Dirs;
 use redan::session;
 
@@ -124,7 +126,7 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failur
         return Err(Failure::from(reason));
     };
 
-    if !meta.is_alive() {
+    if !meta.is_running() {
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
@@ -220,10 +222,24 @@ fn send_signal(pid: libc::pid_t, signal: libc::c_int) -> std::io::Result<()> {
     }
 }
 
-pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
-    let meta = find(id_or_name, dirs)?;
+/// Wait until the session isn't running anymore, for three seconds at most.
+/// Returns whether it stopped.
+fn wait_for_exit(meta: &session::SessionMeta) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while meta.is_running() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
 
-    if !meta.is_alive() {
+/// `redan stop`: ask a session to stop, and kill it if it doesn't.
+pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
+    let mut meta = find(id_or_name, dirs)?;
+
+    if !meta.is_running() {
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
@@ -236,45 +252,57 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
 
     eprintln!("stopping session {} (pid {pid})...", meta.id);
 
-    // Send SIGTERM for graceful shutdown
-    if let Err(e) = send_signal(target, libc::SIGTERM) {
-        return Err(Failure::from(format!("failed to send SIGTERM: {e}")));
-    }
-
-    // Wait briefly for exit, then SIGKILL
-    for _ in 0..30 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if !meta.is_alive() {
-            eprintln!("session {} stopped", meta.id);
-            return Ok(());
+    send_signal(target, libc::SIGTERM)
+        .map_err(|e| Failure::from(format!("failed to send SIGTERM: {e}")))?;
+    if !wait_for_exit(&meta) {
+        eprintln!("session {} did not exit, sending SIGKILL", meta.id);
+        // This fails if the process has exited since the last check, and the
+        // wait below notices that.
+        let _ = send_signal(target, libc::SIGKILL);
+        if !wait_for_exit(&meta) {
+            return Err(Failure::from(format!(
+                "session {} is still running after SIGKILL",
+                meta.id
+            )));
         }
     }
 
-    eprintln!("session {} did not exit, sending SIGKILL", meta.id);
-    match send_signal(target, libc::SIGKILL) {
-        Ok(()) => eprintln!("session {} killed", meta.id),
-        // The process exited between the SIGTERM wait and now.
-        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
-            eprintln!("session {} exited", meta.id);
-        }
-        Err(e) => {
-            return Err(Failure::from(format!("failed to send SIGKILL: {e}")));
-        }
-    }
+    // A session deletes its copies of your credentials when it gets SIGTERM,
+    // but one that was killed can't.
+    let share_removed = session::remove_guest_share(&meta.id, dirs);
+    let status_saved = meta.finish(session::SessionStatus::Stopped, dirs);
+    share_removed.map_err(|e| {
+        Failure::from(format!(
+            "session {} stopped, but {} can't be removed: {e}",
+            meta.id,
+            session::guest_share_dir(&meta.id, dirs).display()
+        ))
+    })?;
+    status_saved.map_err(|e| {
+        Failure::from(format!(
+            "session {} stopped, but its status can't be saved: {e}",
+            meta.id
+        ))
+    })?;
+    eprintln!("session {} stopped", meta.id);
     Ok(())
 }
 
 fn status_label(s: &session::SessionMeta) -> &'static str {
     match &s.status {
-        session::SessionStatus::Running if s.is_alive() => "running",
+        session::SessionStatus::Running if s.is_running() => "running",
         session::SessionStatus::Running => "exited",
         session::SessionStatus::Finished => "finished",
         session::SessionStatus::Failed => "failed",
+        session::SessionStatus::Stopped => "stopped",
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -303,6 +331,60 @@ mod tests {
             format!("{reason}. This session's log is {}", log_path.display())
         );
         assert_eq!(without_log, reason);
+    }
+
+    /// Dirs under `home` with a running session `aa11`, and its process.
+    fn running_session(home: &std::path::Path) -> (Dirs, std::process::Child) {
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
+        let process = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut meta = session::SessionMeta::new("aa11", None, None);
+        meta.set_pid(process.id());
+        meta.save(&dirs).unwrap();
+        (dirs, process)
+    }
+
+    /// The share holds copies of your credentials, so you have to know.
+    #[test]
+    fn stop_says_when_it_cannot_delete_the_guest_share() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mut process) = running_session(home.path());
+        let share = session::guest_share_dir("aa11", &dirs);
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("ca.pem"), "PEM").unwrap();
+        std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+
+        let error = stop(Some("aa11"), &dirs).unwrap_err().to_string();
+        process.wait().unwrap();
+        // So the temp directory can be deleted.
+        std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+
+        let expected = format!(
+            "session aa11 stopped, but {} can't be removed: ",
+            share.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
+        let sessions = session::list_sessions(&dirs);
+        assert_eq!(status_label(&sessions[0]), "stopped");
+    }
+
+    #[test]
+    fn stop_says_when_it_cannot_save_the_status() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mut process) = running_session(home.path());
+        let meta_path = session::session_dir("aa11", &dirs).join("meta.json");
+        std::fs::set_permissions(&meta_path, Permissions::from_mode(0o400)).unwrap();
+
+        let error = stop(Some("aa11"), &dirs).unwrap_err().to_string();
+        process.wait().unwrap();
+
+        let expected = format!(
+            "session aa11 stopped, but its status can't be saved: cannot write {}: ",
+            meta_path.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
     }
 
     #[test]

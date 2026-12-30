@@ -45,7 +45,7 @@ mise run check            # format + lint + all tests
 ```bash
 SOCKET="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/redan-tmux.sock"
 tmux -S "$SOCKET" send-keys -t session:0.0 "cargo run -- exec ..." Enter
-pkill -9 redan  # SIGKILL required: krun_start_enter ignores SIGTERM
+pkill redan  # SIGTERM ends every session and cleans up. SIGKILL leaves credential copies behind
 ```
 
 ## Testing

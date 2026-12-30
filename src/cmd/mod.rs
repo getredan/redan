@@ -9,6 +9,7 @@ pub(crate) mod login;
 pub(crate) mod logs;
 pub(crate) mod policy;
 pub(crate) mod session;
+pub(crate) mod signals;
 pub(crate) mod trust;
 
 /// Why a subcommand failed, as the line you see. `main` prints it to stderr
