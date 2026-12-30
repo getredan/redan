@@ -39,7 +39,7 @@ fn session_sandbox() -> Sandbox {
 
 /// Poll `condition` for up to 20 seconds, and fail the test with `what` if it
 /// never holds.
-fn wait_until(what: &str, condition: impl Fn() -> bool) {
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !condition() {
         assert!(Instant::now() < deadline, "{what} didn't happen in time");
@@ -250,7 +250,12 @@ fn a_closed_terminal_ends_a_session_that_waits_for_vault() {
         .spawn()
         .unwrap();
     // Accepts the request and never answers it.
-    let _request = vault.accept().unwrap();
+    vault.set_nonblocking(true).unwrap();
+    let mut request = None;
+    wait_until("redan asking Vault", || {
+        request = vault.accept().ok();
+        request.is_some()
+    });
 
     let pid = session.id().to_string();
     let sent = Command::new("kill").args(["-HUP", &pid]).status().unwrap();

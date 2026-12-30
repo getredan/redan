@@ -269,20 +269,21 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
 
     // A session deletes its copies of your credentials when it gets SIGTERM,
     // but one that was killed can't.
-    session::remove_guest_share(&meta.id, dirs).map_err(|e| {
+    let share_removed = session::remove_guest_share(&meta.id, dirs);
+    let status_saved = meta.finish(session::SessionStatus::Stopped, dirs);
+    share_removed.map_err(|e| {
         Failure::from(format!(
             "session {} stopped, but {} can't be removed: {e}",
             meta.id,
             session::guest_share_dir(&meta.id, dirs).display()
         ))
     })?;
-    meta.finish(session::SessionStatus::Stopped, dirs)
-        .map_err(|e| {
-            Failure::from(format!(
-                "session {} stopped, but its status can't be saved: {e}",
-                meta.id
-            ))
-        })?;
+    status_saved.map_err(|e| {
+        Failure::from(format!(
+            "session {} stopped, but its status can't be saved: {e}",
+            meta.id
+        ))
+    })?;
     eprintln!("session {} stopped", meta.id);
     Ok(())
 }
@@ -365,6 +366,8 @@ mod tests {
             share.display()
         );
         assert!(error.starts_with(&expected), "{error}");
+        let sessions = session::list_sessions(&dirs);
+        assert_eq!(status_label(&sessions[0]), "stopped");
     }
 
     #[test]
