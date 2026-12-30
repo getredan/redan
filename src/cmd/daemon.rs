@@ -43,7 +43,7 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
     // Spawn daemon process. If anything fails before the child starts,
     // clean up the session dir (it contains daemon_config.json with secret specs).
     let cleanup = |msg: &str, err: &dyn std::fmt::Display| -> Failure {
-        let _ = std::fs::remove_dir_all(&session_dir);
+        let _ = session::remove(&session_id, dirs);
         Failure::from(format!("{msg}: {err}"))
     };
 
@@ -80,7 +80,7 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
         request.image_name.as_deref(),
         Some(&request.command),
     );
-    meta.pid = Some(daemon_pid);
+    meta.set_pid(daemon_pid);
     meta.name.clone_from(&request.session_name);
     if let Some(p) = &request.audit_log_path {
         meta.set_audit_log(p);

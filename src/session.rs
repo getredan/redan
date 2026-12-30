@@ -78,6 +78,13 @@ pub fn session_dir(id: &str, dirs: &Dirs) -> PathBuf {
     sessions_dir(dirs).join(id)
 }
 
+/// Where a session's project filters mount what the guest sees, one directory
+/// per mount.
+#[must_use]
+pub fn mounts_dir(id: &str, dirs: &Dirs) -> PathBuf {
+    session_dir(id, dirs).join("fuse")
+}
+
 /// Where redan's own log and a detached session's output go.
 #[must_use]
 pub fn log_path(id: &str, dirs: &Dirs) -> PathBuf {
@@ -122,6 +129,10 @@ pub struct SessionMeta {
     pub status: SessionStatus,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// When `pid` started, in clock ticks since boot. The kernel reuses pids,
+    /// so this tells the session's process from a later one with the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start_time: Option<u64>,
     /// Path to the unix socket for console I/O. No session sets it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console_socket: Option<String>,
@@ -147,17 +158,25 @@ impl SessionMeta {
         let started_at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
+        let pid = std::process::id();
         Self {
             id: id.into(),
             image: image.map(Into::into),
             command: command.map(Into::into),
             started_at,
             status: SessionStatus::Running,
-            pid: Some(std::process::id()),
+            pid: Some(pid),
+            pid_start_time: process_start_time(pid),
             console_socket: None,
             name: None,
             audit_log: None,
         }
+    }
+
+    /// Record `pid` as the process that runs the session.
+    pub fn set_pid(&mut self, pid: u32) {
+        self.pid = Some(pid);
+        self.pid_start_time = process_start_time(pid);
     }
 
     /// Set a custom audit log path. A relative path is resolved against the
@@ -184,10 +203,22 @@ impl SessionMeta {
     }
 
     /// Check if the session's process is still running.
+    ///
+    /// Without a recorded start time it counts as not running, since the pid
+    /// may belong to another process by now.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.pid
-            .is_some_and(|pid| Path::new(&format!("/proc/{pid}")).exists())
+        let (Some(pid), Some(started)) = (self.pid, self.pid_start_time) else {
+            return false;
+        };
+        process_start_time(pid) == Some(started)
+    }
+
+    /// Whether the session is still going. One that crashed keeps the status
+    /// `Running`, so this checks its process too.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(self.status, SessionStatus::Running) && self.is_alive()
     }
 
     /// Update status and re-save.
@@ -201,10 +232,105 @@ impl SessionMeta {
     }
 }
 
+/// When process `pid` started, in clock ticks since boot, or `None` if no
+/// such process is running.
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_start_time(&stat)
+}
+
+/// The start time in the content of `/proc/<pid>/stat`, see
+/// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>.
+fn parse_start_time(stat: &[u8]) -> Option<u64> {
+    let stat = String::from_utf8_lossy(stat);
+    // The second field is the command name in parentheses, which can hold
+    // spaces and parentheses itself, so start after its closing one.
+    let (_, after_name) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = after_name.split_whitespace().collect();
+    // Field 3 is the state. A zombie has exited, only its parent didn't
+    // notice yet.
+    if fields.first() == Some(&"Z") {
+        return None;
+    }
+    // Field 22 is the start time.
+    fields.get(19)?.parse().ok()
+}
+
 /// Path to the console unix socket for a session.
 #[must_use]
 pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
     session_dir(id, dirs).join("console.sock")
+}
+
+/// Delete a session's directory.
+///
+/// Your project is mounted below it while the session runs, and deleting
+/// through that mount would delete your files. So the mounts directory only
+/// ever goes with `remove_mounts`.
+///
+/// # Errors
+///
+/// Returns the OS error if a mount is still up or something can't be deleted.
+pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
+    let dir = session_dir(id, dirs);
+    refuse_symlink(&dir)?;
+    let mounts = mounts_dir(id, dirs);
+    remove_mounts(&mounts)?;
+
+    let meta_path = dir.join("meta.json");
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == mounts || path == meta_path {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+
+    // The session may have mounted something in the meantime.
+    remove_mounts(&mounts)?;
+    // `meta.json` goes last. As long as it's there the session is listed, so
+    // you can try again if something above failed.
+    if let Err(e) = std::fs::remove_file(&meta_path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    std::fs::remove_dir(&dir)
+}
+
+/// Delete a session's mounts directory and the mountpoints in it.
+///
+/// `remove_dir` fails if something is mounted there and never deletes what's
+/// inside a directory.
+fn remove_mounts(mounts: &Path) -> std::io::Result<()> {
+    refuse_symlink(mounts)?;
+    // Missing if the session never got as far as mounting anything.
+    if !mounts.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(mounts)? {
+        let mountpoint = entry?.path();
+        std::fs::remove_dir(&mountpoint).map_err(|e| {
+            let message = format!("cannot remove mountpoint {}: {e}", mountpoint.display());
+            std::io::Error::new(e.kind(), message)
+        })?;
+    }
+    std::fs::remove_dir(mounts)
+}
+
+/// Fail if `path` is a symlink. `read_dir` follows it, so deleting what that
+/// lists would delete files that don't belong to redan.
+fn refuse_symlink(path: &Path) -> std::io::Result<()> {
+    if path.is_symlink() {
+        let message = format!("{} is a symlink", path.display());
+        return Err(std::io::Error::other(message));
+    }
+    Ok(())
 }
 
 /// Find a session by ID prefix or name. Returns the full session metadata.
@@ -213,10 +339,7 @@ pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta
     let sessions = list_sessions(dirs);
     let Some(query) = id_or_name else {
         // No query: return most recent running session, or most recent overall
-        if let Some(s) = sessions
-            .iter()
-            .find(|s| matches!(s.status, SessionStatus::Running) && s.is_alive())
-        {
+        if let Some(s) = sessions.iter().find(|s| s.is_running()) {
             return Some(s.clone());
         }
         return sessions.first().cloned();
@@ -237,7 +360,8 @@ pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta
         .cloned()
 }
 
-/// List recent sessions, newest first.
+/// List recent sessions, newest first. A session whose id isn't the name of
+/// its directory is left out, since `remove` would delete another one.
 #[must_use]
 pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
     let dir = sessions_dir(dirs);
@@ -246,7 +370,8 @@ pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
         for entry in entries.flatten() {
             let meta_path = entry.path().join("meta.json");
             if let Ok(content) = std::fs::read_to_string(&meta_path)
-                && let Ok(meta) = serde_json::from_str(&content)
+                && let Ok(meta) = serde_json::from_str::<SessionMeta>(&content)
+                && entry.file_name() == *meta.id
             {
                 sessions.push(meta);
             }
@@ -258,6 +383,9 @@ pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn dirs() -> Dirs {
@@ -293,6 +421,178 @@ mod tests {
         let parsed: SessionMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.id, "test123");
         assert_eq!(parsed.image.as_deref(), Some("dev"));
+    }
+
+    /// Dirs under a temp directory, with a session `aa11` that mounted `fs0`
+    /// and has a file in its guest share.
+    fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
+        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        let share = session_dir("aa11", &dirs).join("guest");
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("ca.pem"), "PEM").unwrap();
+        let mountpoint = mounts_dir("aa11", &dirs).join("fs0");
+        std::fs::create_dir_all(&mountpoint).unwrap();
+        (dirs, mountpoint)
+    }
+
+    const RUNNING: &str =
+        "1234 (evil) S 1 2) R 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0";
+
+    /// Linux keeps the first 15 bytes of a command name, which can end in the
+    /// middle of a character.
+    #[test]
+    fn start_time_is_found_after_a_command_name_cut_inside_a_character() {
+        let mut stat = b"1234 (redan-\xc3".to_vec();
+        stat.extend(RUNNING.trim_start_matches("1234 (evil").as_bytes());
+        assert_eq!(parse_start_time(&stat), Some(4242));
+    }
+
+    #[test]
+    fn start_time_is_found_after_a_command_name_with_parentheses() {
+        assert_eq!(parse_start_time(RUNNING.as_bytes()), Some(4242));
+    }
+
+    #[test]
+    fn start_time_is_missing_from_a_truncated_stat() {
+        assert_eq!(parse_start_time(b"1234 (sh) S 1 1"), None);
+        assert_eq!(parse_start_time(b"1234"), None);
+    }
+
+    /// A container's init may never reap the processes it inherits.
+    #[test]
+    fn a_zombie_has_no_start_time() {
+        let zombie = RUNNING.replace(") R ", ") Z ");
+        assert_eq!(parse_start_time(zombie.as_bytes()), None);
+    }
+
+    #[test]
+    fn session_of_this_process_is_running() {
+        let meta = SessionMeta::new("aa11", None, None);
+        assert!(meta.is_running());
+    }
+
+    #[test]
+    fn session_is_not_running_when_another_process_got_its_pid() {
+        let mut meta = SessionMeta::new("aa11", None, None);
+        meta.pid_start_time = meta.pid_start_time.map(|started| started + 1);
+        assert!(!meta.is_running());
+    }
+
+    #[test]
+    fn session_without_a_start_time_is_not_running() {
+        let mut meta = SessionMeta::new("aa11", None, None);
+        meta.pid_start_time = None;
+        assert!(!meta.is_running());
+    }
+
+    /// `remove` deletes the directory a listed session names, so one that
+    /// names another directory isn't listed.
+    #[test]
+    fn list_skips_a_session_whose_id_is_not_its_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let meta_path = session_dir("aa11", &dirs).join("meta.json");
+        let meta = std::fs::read_to_string(&meta_path).unwrap();
+        for id in ["", "../homes", "/etc", "bb22"] {
+            std::fs::write(&meta_path, meta.replace("aa11", id)).unwrap();
+            assert!(list_sessions(&dirs).is_empty(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn remove_deletes_the_session_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+
+        remove("aa11", &dirs).unwrap();
+
+        assert!(!session_dir("aa11", &dirs).exists());
+    }
+
+    #[test]
+    fn remove_never_deletes_what_is_inside_a_mountpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mountpoint) = session_with_mountpoint(home.path());
+        let project_file = mountpoint.join("main.py");
+        std::fs::write(&project_file, "print('hello')").unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err().to_string();
+
+        assert!(error.contains("fuse/fs0"), "{error}");
+        assert!(project_file.exists());
+        assert!(session_dir("aa11", &dirs).join("meta.json").exists());
+    }
+
+    #[test]
+    fn remove_refuses_a_symlink_and_keeps_the_files_it_points_to() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("main.py"), "print('hello')").unwrap();
+        std::fs::create_dir(project.join("empty")).unwrap();
+
+        let session_link = session_dir("bb22", &dirs);
+        std::os::unix::fs::symlink(&project, &session_link).unwrap();
+        let mounts_link = mounts_dir("cc33", &dirs);
+        SessionMeta::new("cc33", None, None).save(&dirs).unwrap();
+        std::os::unix::fs::symlink(&project, &mounts_link).unwrap();
+
+        for (id, link) in [("bb22", session_link), ("cc33", mounts_link)] {
+            let error = remove(id, &dirs).unwrap_err().to_string();
+
+            assert!(project.join("main.py").exists(), "{id}: {error}");
+            assert!(project.join("empty").exists(), "{id}: {error}");
+            assert_eq!(error, format!("{} is a symlink", link.display()));
+        }
+    }
+
+    #[test]
+    fn remove_refuses_a_symlink_to_a_missing_directory_and_keeps_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        let mounts = mounts_dir("aa11", &dirs);
+        std::os::unix::fs::symlink(home.path().join("missing"), &mounts).unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err().to_string();
+
+        assert_eq!(error, format!("{} is a symlink", mounts.display()));
+        assert_eq!(list_sessions(&dirs).len(), 1);
+    }
+
+    #[test]
+    fn remove_deletes_a_session_without_readable_metadata() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let meta_path = session_dir("aa11", &dirs).join("meta.json");
+        std::fs::remove_file(&meta_path).unwrap();
+        std::os::unix::fs::symlink(home.path().join("missing"), &meta_path).unwrap();
+
+        remove("aa11", &dirs).unwrap();
+
+        assert!(!session_dir("aa11", &dirs).exists());
+    }
+
+    /// Without `meta.json` it wouldn't be listed anymore.
+    #[test]
+    fn remove_keeps_the_metadata_of_a_session_it_cannot_fully_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let share = session_dir("aa11", &dirs).join("guest");
+        std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+        // tmpfs lists the newest entry first, so this makes `meta.json` come
+        // before the share.
+        std::fs::remove_file(session_dir("aa11", &dirs).join("meta.json")).unwrap();
+        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err();
+        // So the temp directory can be deleted.
+        std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(list_sessions(&dirs).len(), 1);
     }
 
     #[test]

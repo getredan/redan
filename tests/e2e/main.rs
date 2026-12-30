@@ -19,6 +19,7 @@
 
 mod escapes;
 mod policy;
+mod sessions;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
@@ -287,6 +288,17 @@ impl Sandbox {
         }
         files
     }
+}
+
+/// Run `script` in a `redan run test` session, with `flags` before `--`.
+fn run_test_agent(sandbox: &Sandbox, flags: &[&str], script: &str) -> Output {
+    let mut args = vec!["run", "test", "--timeout", "60"];
+    args.extend(flags);
+    args.extend(["--", "-c", script]);
+    sandbox.redan(
+        &args,
+        &[("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into())],
+    )
 }
 
 /// Whether `needle` appears anywhere in `haystack`.
