@@ -309,6 +309,12 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             share = vm::SESSION_SHARE
         ),
         vm::ca_install_commands(&format!("{}/ca.pem", vm::SESSION_SHARE)),
+        // The share is private to your user ID, which the agent's user may not
+        // have, so it gets a copy.
+        format!(
+            "cp {share}/command.sh {GUEST_COMMAND} && chmod 644 {GUEST_COMMAND}",
+            share = vm::SESSION_SHARE
+        ),
     ];
     if let Some(user) = cfg.run_as.as_deref() {
         session_script.push(ensure_user_command(user));
@@ -324,8 +330,13 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // `cd` runs after the boot script mounted the shares, so the cwd resolves
     // to the mounted directory (not the empty pre-mount inode); `runuser`
     // then inherits it.
+    //
+    // `exec` replaces the shell that runs this script. If it waited for the
+    // command, a Ctrl-C that the command handles would still end the shell, and
+    // you'd get its exit status.
+    let run_command = wrap_run_as(&format!("/bin/sh {GUEST_COMMAND}"), cfg.run_as.as_deref());
     session_script.push(with_workdir(
-        wrap_run_as(&cfg.command, cfg.run_as.as_deref()),
+        format!("exec {run_command}"),
         workdir.as_ref().map(|(_, dir)| dir.as_str()),
     ));
 
@@ -396,6 +407,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             home.as_ref().map(|(guest_home, _)| guest_home.as_str()),
         ),
         session_script: &session_script.join("\n"),
+        command: &cfg.command,
     };
     if let Err(e) = share_files.write(&share) {
         return Err(Failure::from(format!(
@@ -811,8 +823,9 @@ fn ensure_user_command(user: &str) -> String {
 
 /// Wrap a command with `runuser -u {user} -- {command}` when `run_as` is set.
 /// Network, CA, and mount setup run as root; only the user command drops privileges.
-/// Uses `--` to separate runuser flags from the command; no extra sh -c layer
-/// so the guest TTY passes through for interactive agents.
+/// Uses `--` to separate runuser flags from the command. `runuser -c` would
+/// start a new terminal session, and interactive agents need the guest's TTY.
+/// `command` must be a single command: in `a; b`, only `a` would run as the user.
 fn wrap_run_as(command: &str, run_as: Option<&str>) -> String {
     let Some(user) = run_as else {
         return command.to_string();
@@ -869,6 +882,11 @@ fn start_filter(
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))
 }
 
+/// The user's command in the guest, as a script. It can be several commands,
+/// like `a; b` or `a & b`, and in a file of its own all of them run as the same
+/// user and in the same directory.
+const GUEST_COMMAND: &str = "/run/redan/command.sh";
+
 /// What a session hands its guest through the per-session share (see
 /// [`vm::SESSION_SHARE`]).
 struct SessionShare<'a> {
@@ -878,6 +896,8 @@ struct SessionShare<'a> {
     stage_files: &'a [(PathBuf, String, String)],
     boot_script: &'a str,
     session_script: &'a str,
+    /// The guest's [`GUEST_COMMAND`].
+    command: &'a str,
 }
 
 impl SessionShare<'_> {
@@ -892,6 +912,7 @@ impl SessionShare<'_> {
         std::fs::write(dir.join("policy"), self.policy)?;
         std::fs::write(dir.join("boot.sh"), self.boot_script)?;
         std::fs::write(dir.join("session.sh"), self.session_script)?;
+        std::fs::write(dir.join("command.sh"), self.command)?;
         if !self.stage_files.is_empty() {
             private_dir(&dir.join("staged"))?;
         }
@@ -928,6 +949,7 @@ mod tests {
             stage_files,
             boot_script: "boot",
             session_script: "session",
+            command: "command",
         }
     }
 

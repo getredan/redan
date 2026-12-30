@@ -454,6 +454,58 @@ fn guest_command_can_be_long_and_hold_any_text() {
     );
 }
 
+/// Every part of the command starts in the mounted project, also when the
+/// first one goes to the background.
+#[test]
+fn every_part_of_the_command_starts_in_the_project() {
+    let sandbox = Sandbox::new("test");
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--mount",
+            ".:/workspace",
+            "--timeout",
+            "60",
+            "-c",
+            "true & echo second=$(pwd)",
+        ],
+        &[],
+    );
+
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("second=/workspace"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// Ctrl-C reaches the guest's command, and when the command handles it, redan
+/// exits with the command's own status.
+#[test]
+fn a_command_that_handles_ctrl_c_keeps_its_exit_status() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        r#"command = "trap 'echo cleaned up; exit 5' INT; echo ready; while :; do sleep 0.1; done""#,
+    );
+
+    let out = sandbox.redan_in_terminal_at_prompt(
+        &["exec", "--image", "test", "--timeout", "40"],
+        "ready",
+        "\x03",
+    );
+
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("cleaned up"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    assert_eq!(out.status.code(), Some(5), "{}", sandbox.explain(&out));
+}
+
 /// `image import --force` checks its source before it removes the image it
 /// would replace, so leaving out `--from` keeps the image.
 #[test]
@@ -1049,6 +1101,51 @@ fn claude_guest_env_has_placeholders_instead_of_your_credentials() {
         stdout.contains("CLAUDE_CODE_OAUTH_TOKEN=redan_ph_"),
         "{}",
         sandbox.explain(&out)
+    );
+}
+
+/// Every part of the command runs as the agent's user, not only the first,
+/// and redan exits with the command's status.
+#[test]
+#[ignore = "needs the claude-code image: mise run e2e"]
+fn every_part_of_the_command_runs_as_the_agent_user() {
+    let sandbox = Sandbox::new("claude-code");
+    sandbox.write(
+        "project/redan.toml",
+        r#"command = "echo first=$(id -un); echo second=$(id -un); exit 3""#,
+    );
+
+    let (out, _) = run_claude(&sandbox, &fake_claude_credentials(), &[]);
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("first=dev") && stdout.contains("second=dev"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", sandbox.explain(&out));
+}
+
+/// Linux takes at most 128 KiB in one argument of a program. The agent's
+/// arguments can be longer than that together, like two long prompts.
+#[test]
+#[ignore = "needs the claude-code image: mise run e2e"]
+fn agent_arguments_can_be_long() {
+    let sandbox = Sandbox::new("claude-code");
+    sandbox.write("project/redan.toml", r#"command = "printf '%s|'""#);
+    let first = "x".repeat(70_000);
+    let second = "it's ".repeat(14_000);
+
+    let (out, _) = run_claude(
+        &sandbox,
+        &fake_claude_credentials(),
+        &[first.as_str(), second.as_str()],
+    );
+
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!("{first}|{second}|")),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
