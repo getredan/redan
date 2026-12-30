@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use redan::session::SessionMeta;
@@ -35,6 +35,16 @@ fn session_sandbox() -> Sandbox {
     sandbox.write("project/src/main.py", "print('hello')");
     sandbox.write("home/.redan-test-agent/token", CREDENTIAL);
     sandbox
+}
+
+/// Ends the process with the test, even if the test fails while it runs.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Poll `condition` for up to 20 seconds, and fail the test with `what` if it
@@ -239,7 +249,7 @@ fn a_closed_terminal_ends_a_session_that_waits_for_vault() {
     let vault = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", vault.local_addr().unwrap());
     let secret = "TOKEN=vault://ci#token:api.fake.test";
-    let mut session = sandbox
+    let session = sandbox
         .command(env!("CARGO_BIN_EXE_redan"))
         .args(["run", "test", "--secret", secret, "--", "-c", "true"])
         .env("VAULT_ADDR", address)
@@ -249,6 +259,7 @@ fn a_closed_terminal_ends_a_session_that_waits_for_vault() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let mut session = KillOnDrop(session);
     // Accepts the request and never answers it.
     vault.set_nonblocking(true).unwrap();
     let mut request = None;
@@ -257,18 +268,11 @@ fn a_closed_terminal_ends_a_session_that_waits_for_vault() {
         request.is_some()
     });
 
-    let pid = session.id().to_string();
+    let pid = session.0.id().to_string();
     let sent = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
     assert!(sent.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while session.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let ended = session.try_wait().unwrap().is_some();
-    let _ = session.kill();
-    session.wait().unwrap();
 
-    assert!(ended, "redan still waits for Vault");
+    wait_until("redan ending", || session.0.try_wait().unwrap().is_some());
 }
 
 /// Chrome starts after your credentials were copied for the guest, and here
