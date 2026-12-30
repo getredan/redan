@@ -61,11 +61,6 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
         if !session::session_dir(&id, dirs).exists() {
             return Err(Failure::from(format!("session {id} not found")));
         }
-        if session::load(&id, dirs).is_ok_and(|s| s.is_running()) {
-            return Err(Failure::from(format!(
-                "session {id} is still running. Stop it first: redan stop {id}"
-            )));
-        }
         session::remove(&id, dirs)
             .map_err(|e| Failure::from(format!("cannot remove session {id}: {e}")))?;
         eprintln!("removed session {id}");

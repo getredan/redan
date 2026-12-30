@@ -152,7 +152,7 @@ fn removing_a_running_session_is_refused_and_keeps_your_project() {
     assert_eq!(remove.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&remove.stderr),
-        format!("session {id} is still running. Stop it first: redan stop {id}\n")
+        format!("cannot remove session {id}: it's still running. Stop it first: redan stop {id}\n")
     );
     assert!(stop.status.success(), "{}", sandbox.explain(&stop));
 }

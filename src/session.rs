@@ -212,7 +212,10 @@ impl SessionMeta {
     pub fn save(&self, dirs: &Dirs) -> Result<(), String> {
         create_dir(&self.id, dirs)?;
         let path = session_dir(&self.id, dirs).join("meta.json");
-        std::fs::write(&path, self.to_json()?)
+        // Renamed once it's complete, so nobody reads half of it.
+        let unfinished = path.with_extension("json.tmp");
+        std::fs::write(&unfinished, self.to_json()?)
+            .and_then(|()| std::fs::rename(&unfinished, &path))
             .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
@@ -310,16 +313,24 @@ pub fn remove_guest_share(id: &str, dirs: &Dirs) -> std::io::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns the OS error if a mount is still up or something can't be deleted.
+/// Returns an error if the session is still running, or the OS error if a mount
+/// is still up or something can't be deleted.
 pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
     let dir = session_dir(id, dirs);
     refuse_symlink(&dir)?;
+    // A session that's still starting has no `meta.json` yet. If one shows up
+    // from here on, the session runs, and it has to stay listed.
+    let meta_path = dir.join("meta.json");
+    let has_metadata = meta_path.symlink_metadata().is_ok();
+    if load(id, dirs).is_ok_and(|meta| meta.is_running()) {
+        let message = format!("it's still running. Stop it first: redan stop {id}");
+        return Err(std::io::Error::other(message));
+    }
+
     // First, so your credentials are gone even if a mount can't be removed.
     remove_guest_share(id, dirs)?;
     let mounts = mounts_dir(id, dirs);
     remove_mounts(&mounts)?;
-
-    let meta_path = dir.join("meta.json");
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -333,14 +344,10 @@ pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
         }
     }
 
-    // A session that was still starting may have mounted your project by now.
-    remove_mounts(&mounts)?;
     // `meta.json` goes last. As long as it's there the session is listed, so
     // you can try again if something above failed.
-    if let Err(e) = std::fs::remove_file(&meta_path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e);
+    if has_metadata {
+        std::fs::remove_file(&meta_path)?;
     }
     std::fs::remove_dir(&dir)
 }
@@ -456,9 +463,10 @@ mod tests {
         .unwrap()
     }
 
-    /// Save session `id`, run by this process.
+    /// Save session `id`, which has ended.
     fn save_session(id: &str, dirs: &Dirs) {
-        let meta = SessionMeta::new(id, None, "bash").unwrap();
+        let mut meta = SessionMeta::new(id, None, "bash").unwrap();
+        meta.status = SessionStatus::Finished;
         meta.save(dirs).unwrap();
     }
 
@@ -594,6 +602,20 @@ mod tests {
         remove("aa11", &dirs).unwrap();
 
         assert!(!session_dir("aa11", &dirs).exists());
+    }
+
+    #[test]
+    fn remove_refuses_a_running_session() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, _) = session_with_mountpoint(home.path());
+        let running = SessionMeta::new("aa11", None, "bash").unwrap();
+        running.save(&dirs).unwrap();
+
+        let error = remove("aa11", &dirs).unwrap_err().to_string();
+
+        assert_eq!(error, "it's still running. Stop it first: redan stop aa11");
+        assert!(guest_share_dir("aa11", &dirs).exists());
+        assert_eq!(list_sessions(&dirs).len(), 1);
     }
 
     #[test]
