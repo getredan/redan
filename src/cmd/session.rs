@@ -34,21 +34,15 @@ pub(crate) fn show(id: &str, dirs: &Dirs) -> Result<(), Failure> {
     if !session::valid_session_id(id) {
         return Err(Failure::from(format!("invalid session ID: {id}")));
     }
-    let dir = session::session_dir(id, dirs);
-    let meta_path = dir.join("meta.json");
-    let Ok(content) = std::fs::read_to_string(&meta_path) else {
-        return Err(Failure::from(format!("session {id} not found")));
-    };
-    let meta: session::SessionMeta = serde_json::from_str(&content)
-        .map_err(|e| Failure::from(format!("corrupt session metadata: {e}")))?;
+    let meta = session::load(id, dirs)?;
     println!("session:  {}", meta.id);
     println!("status:   {}", status_label(&meta));
     println!("image:    {}", meta.image.as_deref().unwrap_or("-"));
-    println!("command:  {}", meta.command.as_deref().unwrap_or("-"));
+    println!("command:  {}", meta.command);
     println!("started:  {}", meta.started_at);
     println!("pid:      {}", meta.process.pid);
     println!("files:");
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(session::session_dir(id, dirs)) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let size = entry.metadata().map_or(0, |m| m.len());
@@ -67,10 +61,7 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
         if !session::session_dir(&id, dirs).exists() {
             return Err(Failure::from(format!("session {id} not found")));
         }
-        let running = session::list_sessions(dirs)
-            .iter()
-            .any(|s| s.id == id && s.is_running());
-        if running {
+        if session::load(&id, dirs).is_ok_and(|s| s.is_running()) {
             return Err(Failure::from(format!(
                 "session {id} is still running. Stop it first: redan stop {id}"
             )));
@@ -240,11 +231,11 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let with_log = session::SessionMeta::new("aa11", None, None).unwrap();
+        let with_log = session::SessionMeta::new("aa11", None, "bash").unwrap();
         with_log.save(&dirs).unwrap();
         let log_path = session::log_path("aa11", &dirs);
         std::fs::write(&log_path, "").unwrap();
-        let without_log = session::SessionMeta::new("bb22", None, None).unwrap();
+        let without_log = session::SessionMeta::new("bb22", None, "bash").unwrap();
         without_log.save(&dirs).unwrap();
 
         let with_log = attach(Some("aa11"), &dirs).unwrap_err().to_string();
@@ -266,7 +257,7 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
-        let mut meta = session::SessionMeta::new("aa11", None, None).unwrap();
+        let mut meta = session::SessionMeta::new("aa11", None, "bash").unwrap();
         meta.process = session::Process::find(process.id()).unwrap();
         meta.save(&dirs).unwrap();
         (dirs, process)

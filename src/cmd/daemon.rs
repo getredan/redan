@@ -30,7 +30,7 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
 }
 
 /// Start `redan daemon` for session `session_id`, hand it `request`, and wait
-/// until it runs the session.
+/// until the session is listed. Its guest boots after that.
 fn start(request: &cmd::exec::LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<(), Failure> {
     session::create_dir(session_id, dirs)?;
     let log_path = session::log_path(session_id, dirs);
@@ -50,8 +50,9 @@ fn start(request: &cmd::exec::LaunchRequest, session_id: &str, dirs: &Dirs) -> R
         .spawn()
         .map_err(|e| Failure::from(format!("cannot start the session: {e}")))?;
     if let Some(stdin) = daemon.stdin.take() {
-        serde_json::to_writer(stdin, request)
-            .map_err(|e| Failure::from(format!("cannot hand over the session: {e}")))?;
+        // If this fails, the daemon has exited or can't read the request. Its
+        // log says why, and `wait_until_listed` reports that.
+        let _ = serde_json::to_writer(stdin, request);
     }
     wait_until_listed(&mut daemon, session_id, dirs)
 }
@@ -60,13 +61,12 @@ fn start(request: &cmd::exec::LaunchRequest, session_id: &str, dirs: &Dirs) -> R
 /// sessions` lists the session, and `redan stop` ends it.
 fn wait_until_listed(daemon: &mut Child, session_id: &str, dirs: &Dirs) -> Result<(), Failure> {
     loop {
-        // Before looking at the list, because the daemon may save the metadata
-        // and exit in between.
+        // Check this first, because the daemon may save the metadata and exit
+        // in between.
         let exited = daemon
             .try_wait()
             .map_err(|e| Failure::from(format!("cannot wait for the session: {e}")))?;
-        let sessions = session::list_sessions(dirs);
-        if sessions.iter().any(|meta| meta.id == session_id) {
+        if session::load(session_id, dirs).is_ok() {
             return Ok(());
         }
         if exited.is_some() {
@@ -127,12 +127,12 @@ mod tests {
         );
     }
 
-    /// `redan sessions` then says that it failed.
+    /// `redan sessions` lists it, so that's where you see how it ended.
     #[test]
     fn a_session_that_ended_at_once_did_start() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        let meta = session::SessionMeta::new("aa11", None, None).unwrap();
+        let meta = session::SessionMeta::new("aa11", None, "bash").unwrap();
         meta.save(&dirs).unwrap();
         let mut daemon = Command::new("false").spawn().unwrap();
         daemon.wait().unwrap();

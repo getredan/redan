@@ -88,13 +88,13 @@ pub(crate) fn run(
     log_destination: LogDestination,
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
-    let mut meta = SessionMeta::new(session_id, cfg.image_name.as_deref(), Some(&cfg.command))?;
+    let mut meta = SessionMeta::new(session_id, cfg.image_name.as_deref(), &cfg.command)?;
     meta.name.clone_from(&cfg.session_name);
     if let Some(path) = &cfg.audit_log_path {
         meta.set_audit_log(path);
     }
     // From here on `redan sessions` lists the session, and `redan stop` ends
-    // it.
+    // it. `cmd::daemon` waits for that, so don't go on if it fails.
     meta.save(dirs)?;
     log::info!("session {session_id} started");
 

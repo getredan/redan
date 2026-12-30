@@ -149,7 +149,7 @@ fn absolute_from(path: &str, base: &Path) -> String {
 pub struct SessionMeta {
     pub id: String,
     pub image: Option<String>,
-    pub command: Option<String>,
+    pub command: String,
     pub started_at: String,
     pub status: SessionStatus,
     /// The process that runs the session.
@@ -178,7 +178,7 @@ impl SessionMeta {
     /// # Errors
     ///
     /// Returns a message if this process isn't in `/proc`.
-    pub fn new(id: &str, image: Option<&str>, command: Option<&str>) -> Result<Self, String> {
+    pub fn new(id: &str, image: Option<&str>, command: &str) -> Result<Self, String> {
         let started_at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
@@ -187,7 +187,7 @@ impl SessionMeta {
         Ok(Self {
             id: id.into(),
             image: image.map(Into::into),
-            command: command.map(Into::into),
+            command: command.into(),
             started_at,
             status: SessionStatus::Running,
             process,
@@ -400,18 +400,33 @@ pub fn find_session(id_or_name: Option<&str>, dirs: &Dirs) -> Option<SessionMeta
         .cloned()
 }
 
-/// List recent sessions, newest first. A session whose id isn't the name of
-/// its directory is left out, since `remove` would delete another one.
+/// Read the metadata of session `id`.
+///
+/// # Errors
+///
+/// Returns a message if there is no such session or its metadata is damaged.
+/// That includes metadata with another session's id, since `remove` would
+/// delete that one.
+pub fn load(id: &str, dirs: &Dirs) -> Result<SessionMeta, String> {
+    let Ok(json) = std::fs::read_to_string(session_dir(id, dirs).join("meta.json")) else {
+        return Err(format!("session {id} not found"));
+    };
+    let meta: SessionMeta =
+        serde_json::from_str(&json).map_err(|e| format!("corrupt session metadata: {e}"))?;
+    if meta.id != id {
+        return Err(format!("corrupt session metadata: its id is {:?}", meta.id));
+    }
+    Ok(meta)
+}
+
+/// List recent sessions, newest first. Leaves out what [`load`] can't read.
 #[must_use]
 pub fn list_sessions(dirs: &Dirs) -> Vec<SessionMeta> {
-    let dir = sessions_dir(dirs);
     let mut sessions: Vec<SessionMeta> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(sessions_dir(dirs)) {
         for entry in entries.flatten() {
-            let meta_path = entry.path().join("meta.json");
-            if let Ok(content) = std::fs::read_to_string(&meta_path)
-                && let Ok(meta) = serde_json::from_str::<SessionMeta>(&content)
-                && entry.file_name() == *meta.id
+            if let Some(id) = entry.file_name().to_str()
+                && let Ok(meta) = load(id, dirs)
             {
                 sessions.push(meta);
             }
@@ -439,6 +454,12 @@ mod tests {
         .unwrap()
     }
 
+    /// Save session `id`, run by this process.
+    fn save_session(id: &str, dirs: &Dirs) {
+        let meta = SessionMeta::new(id, None, "bash").unwrap();
+        meta.save(dirs).unwrap();
+    }
+
     #[test]
     fn new_id_is_8_hex_chars() {
         let id = new_id();
@@ -460,7 +481,7 @@ mod tests {
     fn finish_does_not_bring_back_a_removed_session() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        let mut meta = SessionMeta::new("aa11", None, None).unwrap();
+        let mut meta = SessionMeta::new("aa11", None, "bash").unwrap();
         meta.save(&dirs).unwrap();
         let dir = session_dir("aa11", &dirs);
 
@@ -477,10 +498,7 @@ mod tests {
     fn only_you_can_open_a_session_directory() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        SessionMeta::new("aa11", None, None)
-            .unwrap()
-            .save(&dirs)
-            .unwrap();
+        save_session("aa11", &dirs);
 
         let dir = session_dir("aa11", &dirs);
         let mode = std::fs::metadata(dir).unwrap().permissions().mode();
@@ -489,7 +507,7 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrip() {
-        let meta = SessionMeta::new("test123", Some("dev"), Some("bash")).unwrap();
+        let meta = SessionMeta::new("test123", Some("dev"), "bash").unwrap();
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: SessionMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.id, "test123");
@@ -500,10 +518,7 @@ mod tests {
     /// and has a file in its guest share.
     fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
-        SessionMeta::new("aa11", None, None)
-            .unwrap()
-            .save(&dirs)
-            .unwrap();
+        save_session("aa11", &dirs);
         let share = guest_share_dir("aa11", &dirs);
         std::fs::create_dir(&share).unwrap();
         std::fs::write(share.join("ca.pem"), "PEM").unwrap();
@@ -544,13 +559,13 @@ mod tests {
 
     #[test]
     fn session_of_this_process_is_running() {
-        let meta = SessionMeta::new("aa11", None, None).unwrap();
+        let meta = SessionMeta::new("aa11", None, "bash").unwrap();
         assert!(meta.is_running());
     }
 
     #[test]
     fn session_is_not_running_when_another_process_got_its_pid() {
-        let mut meta = SessionMeta::new("aa11", None, None).unwrap();
+        let mut meta = SessionMeta::new("aa11", None, "bash").unwrap();
         meta.process.start_time += 1;
         assert!(!meta.is_running());
     }
@@ -607,10 +622,7 @@ mod tests {
         let session_link = session_dir("bb22", &dirs);
         std::os::unix::fs::symlink(&project, &session_link).unwrap();
         let mounts_link = mounts_dir("cc33", &dirs);
-        SessionMeta::new("cc33", None, None)
-            .unwrap()
-            .save(&dirs)
-            .unwrap();
+        save_session("cc33", &dirs);
         std::os::unix::fs::symlink(&project, &mounts_link).unwrap();
 
         for (id, link) in [("bb22", session_link), ("cc33", mounts_link)] {
@@ -626,10 +638,7 @@ mod tests {
     fn remove_refuses_a_symlink_to_a_missing_directory_and_keeps_the_session() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        SessionMeta::new("aa11", None, None)
-            .unwrap()
-            .save(&dirs)
-            .unwrap();
+        save_session("aa11", &dirs);
         let mounts = mounts_dir("aa11", &dirs);
         std::os::unix::fs::symlink(home.path().join("missing"), &mounts).unwrap();
 
@@ -664,10 +673,7 @@ mod tests {
         // tmpfs lists the newest entry first, so this makes `meta.json` come
         // before the locked directory.
         std::fs::remove_file(session_dir("aa11", &dirs).join("meta.json")).unwrap();
-        SessionMeta::new("aa11", None, None)
-            .unwrap()
-            .save(&dirs)
-            .unwrap();
+        save_session("aa11", &dirs);
 
         let error = remove("aa11", &dirs).unwrap_err();
         // So the temp directory can be deleted.
@@ -714,7 +720,7 @@ mod tests {
 
     #[test]
     fn resolved_audit_log_uses_default_when_no_override() {
-        let meta = SessionMeta::new("aabb0011", Some("test"), Some("bash")).unwrap();
+        let meta = SessionMeta::new("aabb0011", Some("test"), "bash").unwrap();
         let path = resolved_audit_log_path(&meta, &dirs());
         assert_eq!(
             path,
@@ -724,7 +730,7 @@ mod tests {
 
     #[test]
     fn resolved_audit_log_uses_custom_path_when_set() {
-        let mut meta = SessionMeta::new("aabb0011", Some("test"), Some("bash")).unwrap();
+        let mut meta = SessionMeta::new("aabb0011", Some("test"), "bash").unwrap();
         meta.audit_log = Some("/tmp/custom-events.jsonl".into());
         let path = resolved_audit_log_path(&meta, &dirs());
         assert_eq!(path, PathBuf::from("/tmp/custom-events.jsonl"));
@@ -732,7 +738,7 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrip_with_audit_log() {
-        let mut meta = SessionMeta::new("test456", Some("dev"), Some("bash")).unwrap();
+        let mut meta = SessionMeta::new("test456", Some("dev"), "bash").unwrap();
         meta.audit_log = Some("/var/log/redan.jsonl".into());
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: SessionMeta = serde_json::from_str(&json).unwrap();
@@ -741,7 +747,7 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrip_without_audit_log() {
-        let meta = SessionMeta::new("test789", Some("dev"), Some("bash")).unwrap();
+        let meta = SessionMeta::new("test789", Some("dev"), "bash").unwrap();
         let json = serde_json::to_string(&meta).unwrap();
         assert!(
             !json.contains("audit_log"),
@@ -753,7 +759,7 @@ mod tests {
 
     #[test]
     fn set_audit_log_resolves_relative_path_to_absolute() {
-        let mut meta = SessionMeta::new("cc001122", Some("test"), Some("bash")).unwrap();
+        let mut meta = SessionMeta::new("cc001122", Some("test"), "bash").unwrap();
         meta.set_audit_log("events.jsonl");
         let stored = meta.audit_log.as_deref().unwrap();
         assert!(
@@ -765,7 +771,7 @@ mod tests {
 
     #[test]
     fn set_audit_log_preserves_absolute_path() {
-        let mut meta = SessionMeta::new("dd112233", Some("test"), Some("bash")).unwrap();
+        let mut meta = SessionMeta::new("dd112233", Some("test"), "bash").unwrap();
         meta.set_audit_log("/var/log/redan-audit.jsonl");
         assert_eq!(
             meta.audit_log.as_deref(),
