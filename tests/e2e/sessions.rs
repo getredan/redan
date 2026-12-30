@@ -152,7 +152,7 @@ fn removing_a_running_session_is_refused_and_keeps_your_project() {
     assert_eq!(remove.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&remove.stderr),
-        format!("session {id} is still running. Stop it first: redan stop {id}\n")
+        format!("cannot remove session {id}: it's still running. Stop it first: redan stop {id}\n")
     );
     assert!(stop.status.success(), "{}", sandbox.explain(&stop));
 }
@@ -196,13 +196,50 @@ fn stop_deletes_the_sessions_copy_of_your_credentials() {
     sandbox.assert_cleaned_up("stopped");
 }
 
+/// Ctrl-C goes to everything the script in your terminal started, unless it
+/// has its own process group.
+#[test]
+fn a_detached_session_survives_ctrl_c_in_the_script_that_started_it() {
+    let sandbox = session_sandbox();
+    let start = format!(
+        "'{}' run test --detach --timeout 60 -- -c '{WAIT_FOR_SIGNAL}'; sleep 60",
+        env!("CARGO_BIN_EXE_redan")
+    );
+    // Programs that a shell runs in the background ignore Ctrl-C, and that may
+    // include this test.
+    let script = sandbox
+        .command("env")
+        .args(["--default-signal=INT", "sh", "-c", &start])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut script = KillOnDrop(script);
+    sandbox.wait_for_guest();
+
+    let group = format!("-{}", script.0.id());
+    let sent = Command::new("kill")
+        .args(["-INT", "--", &group])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    script.0.wait().unwrap();
+    sandbox.write("project/signalled", "");
+
+    let session = sandbox.session_meta();
+    wait_until("the session ending", || !session.is_running());
+    sandbox.assert_cleaned_up("finished");
+}
+
 /// A session that doesn't react to SIGTERM gets killed and can't clean up
 /// after itself, so `redan stop` does it.
 #[test]
 fn stop_cleans_up_after_a_session_it_had_to_kill() {
     let sandbox = session_sandbox();
     sandbox.start_detached();
-    let pid = sandbox.session_meta().pid.unwrap().to_string();
+    let pid = sandbox.session_meta().process.pid.to_string();
     let frozen = Command::new("kill").args(["-STOP", &pid]).status().unwrap();
     assert!(frozen.success());
 

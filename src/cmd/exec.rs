@@ -8,7 +8,7 @@ use redan::dirs::Dirs;
 use redan::filter::FilterConfig;
 use redan::proxy;
 use redan::secret::SecretBinding;
-use redan::session::{self, SessionStatus};
+use redan::session::{self, SessionMeta, SessionStatus};
 use redan::spec::{ForwardSpec, MountSpec, SecretSpec};
 use redan::templates;
 use redan::vm;
@@ -49,7 +49,6 @@ pub(crate) struct LaunchRequest {
     /// The allowlist entries you or an agent profile named, on the command
     /// line, in your own config or in the profile. Only these may reach a
     /// private address, the rest came from the project.
-    #[serde(default)]
     pub named_hosts: Vec<String>,
     pub forward_specs: Vec<String>,
     pub mount_specs: Vec<String>,
@@ -80,51 +79,23 @@ pub(crate) struct LaunchRequest {
     pub host_ceiling: Option<redan::policy::NetworkPolicy>,
 }
 
-/// Run a sandboxed VM session for `cfg` to completion. A detached session's
-/// daemon passes the session it was given as `existing_session`, and logs go to
-/// `log_destination`. Returns the guest exit code, which the caller should
-/// propagate.
+/// Run `cfg` as session `session_id` until its guest exits, with redan's logs
+/// going to `log_destination`. Returns the guest exit code, which the caller
+/// should propagate.
 pub(crate) fn run(
     cfg: &LaunchRequest,
-    existing_session: Option<&str>,
+    session_id: &str,
     log_destination: LogDestination,
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
-    // Create or reuse session
-    let session_id = match existing_session {
-        Some(id) => id.to_string(),
-        None => session::new_id(),
-    };
-    if existing_session.is_some() && !session::valid_session_id(&session_id) {
-        return Err(Failure::from(format!("invalid session ID: {session_id}")));
+    let mut meta = SessionMeta::new(session_id, cfg.image_name.as_deref(), &cfg.command)?;
+    meta.name.clone_from(&cfg.session_name);
+    if let Some(path) = &cfg.audit_log_path {
+        meta.set_audit_log(path);
     }
-    let mut meta = if existing_session.is_some() {
-        // Daemon mode: reload existing metadata (written by `cmd::daemon::spawn`)
-        let meta_path = session::session_dir(&session_id, dirs).join("meta.json");
-        let json = std::fs::read_to_string(&meta_path).map_err(|e| {
-            Failure::from(format!(
-                "cannot read session metadata {}: {e}",
-                meta_path.display()
-            ))
-        })?;
-        serde_json::from_str(&json).map_err(|e| {
-            Failure::from(format!(
-                "invalid session metadata {}: {e}",
-                meta_path.display()
-            ))
-        })?
-    } else {
-        let mut m =
-            session::SessionMeta::new(&session_id, cfg.image_name.as_deref(), Some(&cfg.command));
-        m.name.clone_from(&cfg.session_name);
-        if let Some(p) = &cfg.audit_log_path {
-            m.set_audit_log(p);
-        }
-        if let Err(e) = m.save(dirs) {
-            log::warn!("cannot save session metadata: {e}");
-        }
-        m
-    };
+    // From here on `redan sessions` lists the session, and `redan stop` ends
+    // it. `cmd::daemon` waits for that, so don't go on if it fails.
+    meta.save(dirs)?;
     log::info!("session {session_id} started");
 
     // Send stderr to a file so it doesn't interleave with guest output.
@@ -132,7 +103,7 @@ pub(crate) fn run(
     // returns still shows in your terminal.
     let log_path = match log_destination {
         LogDestination::Stderr => None,
-        LogDestination::SessionFile => Some(session::log_path(&session_id, dirs)),
+        LogDestination::SessionFile => Some(session::log_path(session_id, dirs)),
         LogDestination::File(path) => Some(path),
     };
     let redirected_stderr = if let Some(log_path) = log_path {
@@ -145,11 +116,11 @@ pub(crate) fn run(
         None
     };
 
-    let ended = run_guest(cfg, &session_id, dirs);
+    let ended = run_guest(cfg, session_id, dirs);
 
     // The share holds copies of staged credentials, so it goes even if the
     // guest never started.
-    let share_removed = session::remove_guest_share(&session_id, dirs);
+    let share_removed = session::remove_guest_share(session_id, dirs);
     let status = if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
         SessionStatus::Stopped
     } else if ended.as_ref().is_ok_and(|guest| guest.exit_code == 0) {
@@ -162,7 +133,7 @@ pub(crate) fn run(
     // The rest is for your terminal, not for the log.
     drop(redirected_stderr);
     if let Err(e) = share_removed {
-        let share = session::guest_share_dir(&session_id, dirs);
+        let share = session::guest_share_dir(session_id, dirs);
         eprintln!("warning: cannot remove {}: {e}", share.display());
     }
     if let Err(e) = status_saved {

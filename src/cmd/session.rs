@@ -34,23 +34,15 @@ pub(crate) fn show(id: &str, dirs: &Dirs) -> Result<(), Failure> {
     if !session::valid_session_id(id) {
         return Err(Failure::from(format!("invalid session ID: {id}")));
     }
-    let dir = session::session_dir(id, dirs);
-    let meta_path = dir.join("meta.json");
-    let Ok(content) = std::fs::read_to_string(&meta_path) else {
-        return Err(Failure::from(format!("session {id} not found")));
-    };
-    let meta: session::SessionMeta = serde_json::from_str(&content)
-        .map_err(|e| Failure::from(format!("corrupt session metadata: {e}")))?;
+    let meta = session::load(id, dirs)?;
     println!("session:  {}", meta.id);
     println!("status:   {}", status_label(&meta));
     println!("image:    {}", meta.image.as_deref().unwrap_or("-"));
-    println!("command:  {}", meta.command.as_deref().unwrap_or("-"));
+    println!("command:  {}", meta.command);
     println!("started:  {}", meta.started_at);
-    if let Some(pid) = meta.pid {
-        println!("pid:      {pid}");
-    }
+    println!("pid:      {}", meta.process.pid);
     println!("files:");
-    if let Ok(entries) = std::fs::read_dir(&dir) {
+    if let Ok(entries) = std::fs::read_dir(session::session_dir(id, dirs)) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let size = entry.metadata().map_or(0, |m| m.len());
@@ -68,14 +60,6 @@ pub(crate) fn remove(id: Option<String>, dirs: &Dirs) -> Result<(), Failure> {
         }
         if !session::session_dir(&id, dirs).exists() {
             return Err(Failure::from(format!("session {id} not found")));
-        }
-        let running = session::list_sessions(dirs)
-            .iter()
-            .any(|s| s.id == id && s.is_running());
-        if running {
-            return Err(Failure::from(format!(
-                "session {id} is still running. Stop it first: redan stop {id}"
-            )));
         }
         session::remove(&id, dirs)
             .map_err(|e| Failure::from(format!("cannot remove session {id}: {e}")))?;
@@ -107,88 +91,20 @@ fn find(id_or_name: Option<&str>, dirs: &Dirs) -> Result<session::SessionMeta, F
     }
 }
 
+/// `redan attach`: say that it doesn't work yet, and where the log is.
 pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure> {
     let meta = find(id_or_name, dirs)?;
-
-    // Sessions don't set `console_socket` yet, so `attach` always stops here
-    // and the relay below never runs.
-    let Some(console_socket) = &meta.console_socket else {
-        let reason = "redan can't attach to a session yet \
-                      (https://github.com/getredan/redan/issues/3)";
-        // A session that logs to stderr has no log file.
-        let log_path = session::log_path(&meta.id, dirs);
-        if log_path.exists() {
-            return Err(Failure::from(format!(
-                "{reason}. This session's log is {}",
-                log_path.display()
-            )));
-        }
-        return Err(Failure::from(reason));
-    };
-
-    if !meta.is_running() {
-        return Err(Failure::from(format!("session {} is not running", meta.id)));
-    }
-
-    let sock_path = std::path::Path::new(console_socket);
-    if !sock_path.exists() {
+    let reason = "redan can't attach to a session yet \
+                  (https://github.com/getredan/redan/issues/3)";
+    // A session that logs to stderr has no log file.
+    let log_path = session::log_path(&meta.id, dirs);
+    if log_path.exists() {
         return Err(Failure::from(format!(
-            "console socket not found: {}",
-            sock_path.display()
+            "{reason}. This session's log is {}",
+            log_path.display()
         )));
     }
-
-    eprintln!("attaching to session {} ...", meta.id);
-
-    let stream = std::os::unix::net::UnixStream::connect(sock_path)
-        .map_err(|e| Failure::from(format!("cannot connect to console: {e}")))?;
-
-    // Raw terminal mode for interactive I/O
-    let _raw_guard = redan::terminal::RawTerminalGuard::enter()
-        .map_err(|e| Failure::from(format!("cannot enter raw terminal mode: {e}")))?;
-
-    // Relay between stdin/stdout and the console socket
-    let mut reader = stream
-        .try_clone()
-        .map_err(|e| Failure::from(format!("cannot clone socket: {e}")))?;
-
-    // Socket → stdout
-    let stdout_thread = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = [0u8; 4096];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    use std::io::Write;
-                    let _ = std::io::stdout().write_all(&buf[..n]);
-                    let _ = std::io::stdout().flush();
-                }
-            }
-        }
-    });
-
-    // stdin → socket
-    {
-        use std::io::Read;
-        let mut writer = stream;
-        let mut buf = [0u8; 4096];
-        loop {
-            match std::io::stdin().read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    use std::io::Write;
-                    if writer.write_all(&buf[..n]).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let _ = stdout_thread.join();
-    eprintln!("\ndetached from session {}", meta.id);
-    Ok(())
+    Err(Failure::from(reason))
 }
 
 /// Convert a pid read from session metadata into a value that is safe to pass
@@ -243,10 +159,7 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
-    let pid = meta
-        .pid
-        .ok_or_else(|| Failure::from(format!("session {} has no pid recorded", meta.id)))?;
-
+    let pid = meta.process.pid;
     let target =
         kill_target(pid).map_err(|e| Failure::from(format!("session {}: {e}", meta.id)))?;
 
@@ -313,13 +226,12 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let running = session::SessionMeta::new("aa11", None, None);
-        running.save(&dirs).unwrap();
+        let with_log = session::SessionMeta::new("aa11", None, "bash").unwrap();
+        with_log.save(&dirs).unwrap();
         let log_path = session::log_path("aa11", &dirs);
         std::fs::write(&log_path, "").unwrap();
-        let mut stopped_without_log = session::SessionMeta::new("bb22", None, None);
-        stopped_without_log.pid = None;
-        stopped_without_log.save(&dirs).unwrap();
+        let without_log = session::SessionMeta::new("bb22", None, "bash").unwrap();
+        without_log.save(&dirs).unwrap();
 
         let with_log = attach(Some("aa11"), &dirs).unwrap_err().to_string();
         let without_log = attach(Some("bb22"), &dirs).unwrap_err().to_string();
@@ -340,8 +252,8 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
-        let mut meta = session::SessionMeta::new("aa11", None, None);
-        meta.set_pid(process.id());
+        let mut meta = session::SessionMeta::new("aa11", None, "bash").unwrap();
+        meta.process = session::Process::find(process.id()).unwrap();
         meta.save(&dirs).unwrap();
         (dirs, process)
     }

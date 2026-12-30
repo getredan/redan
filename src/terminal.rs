@@ -92,49 +92,6 @@ pub fn restore_saved_terminal() {
     }
 }
 
-/// RAII guard: raw terminal mode on creation, restore on drop.
-/// Used by `redan attach` for direct socket-to-terminal relay.
-/// NOT used by `redan exec`; libkrun handles raw mode for the VM console.
-pub struct RawTerminalGuard {
-    original: libc::termios,
-}
-
-impl RawTerminalGuard {
-    /// Switch stdin to raw mode.
-    ///
-    /// # Errors
-    ///
-    /// Returns `ErrorKind::InvalidInput` ("stdin is not a TTY") if stdin is
-    /// not a terminal, or the OS error if reading or setting the termios
-    /// attributes fails.
-    pub fn enter() -> io::Result<Self> {
-        if !stdin_is_tty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "stdin is not a TTY",
-            ));
-        }
-        let original = get_termios()?;
-
-        let mut raw = original;
-        // SAFETY: `cfmakeraw` modifies one `termios` in place. The pointer
-        // comes from an exclusive reference to the initialized local `raw`,
-        // so it is non-null, aligned, and not aliased during the call.
-        unsafe { libc::cfmakeraw(std::ptr::from_mut(&mut raw)) };
-        set_termios(&raw)?;
-        Ok(Self { original })
-    }
-}
-
-impl Drop for RawTerminalGuard {
-    fn drop(&mut self) {
-        // A destructor can't return an error, so a failed restore is
-        // ignored. The terminal then stays in raw mode, which the user can
-        // fix with `reset`.
-        let _ = set_termios(&self.original);
-    }
-}
-
 /// Save the current terminal state for [`restore_saved_terminal`],
 /// without modifying the terminal mode. No-op if stdin is not a TTY
 /// or a state was already saved.
