@@ -333,6 +333,8 @@ pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
         }
     }
 
+    // A session that was still starting may have mounted your project by now.
+    remove_mounts(&mounts)?;
     // `meta.json` goes last. As long as it's there the session is listed, so
     // you can try again if something above failed.
     if let Err(e) = std::fs::remove_file(&meta_path)

@@ -13,17 +13,19 @@ use crate::cmd::{self, Failure};
 /// Start `request` as a detached session and say how to follow and stop it.
 pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(), Failure> {
     let session_id = session::new_id();
+    let name_display = request
+        .session_name
+        .as_deref()
+        .map_or(String::new(), |n| format!(" ({n})"));
+    // Ctrl-C doesn't reach the daemon, so say which session it is before it
+    // runs.
+    eprintln!("starting session {session_id}{name_display} (detached)");
     if let Err(e) = start(request, &session_id, dirs) {
         // `redan sessions` doesn't list it, so nothing else would delete it.
         let _ = session::remove(&session_id, dirs);
         return Err(e);
     }
 
-    let name_display = request
-        .session_name
-        .as_deref()
-        .map_or(String::new(), |n| format!(" ({n})"));
-    eprintln!("session {session_id}{name_display} started (detached)");
     eprintln!("  redan logs {session_id} -f  tail logs");
     eprintln!("  redan stop {session_id}     stop session");
     Ok(())
