@@ -293,6 +293,8 @@ pub fn remove_guest_share(id: &str, dirs: &Dirs) -> std::io::Result<()> {
 pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
     let dir = session_dir(id, dirs);
     refuse_symlink(&dir)?;
+    // First, so your credentials are gone even if a mount can't be removed.
+    remove_guest_share(id, dirs)?;
     let mounts = mounts_dir(id, dirs);
     remove_mounts(&mounts)?;
 
@@ -541,6 +543,8 @@ mod tests {
         assert!(error.contains("fuse/fs0"), "{error}");
         assert!(project_file.exists());
         assert!(session_dir("aa11", &dirs).join("meta.json").exists());
+        // The copies of your credentials go even if the rest has to stay.
+        assert!(!guest_share_dir("aa11", &dirs).exists());
     }
 
     #[test]
@@ -599,16 +603,18 @@ mod tests {
     fn remove_keeps_the_metadata_of_a_session_it_cannot_fully_delete() {
         let home = tempfile::tempdir().unwrap();
         let (dirs, _) = session_with_mountpoint(home.path());
-        let share = guest_share_dir("aa11", &dirs);
-        std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+        let locked = session_dir("aa11", &dirs).join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::write(locked.join("file"), "").unwrap();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o500)).unwrap();
         // tmpfs lists the newest entry first, so this makes `meta.json` come
-        // before the share.
+        // before the locked directory.
         std::fs::remove_file(session_dir("aa11", &dirs).join("meta.json")).unwrap();
         SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
 
         let error = remove("aa11", &dirs).unwrap_err();
         // So the temp directory can be deleted.
-        std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(list_sessions(&dirs).len(), 1);

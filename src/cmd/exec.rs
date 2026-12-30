@@ -219,8 +219,9 @@ pub(crate) fn run(
         Some(hosts)
     };
 
-    // From here on, being stopped goes through the cleanup at the end. The
-    // session mounts your project next, and copies credentials for the guest.
+    // From here on, `redan stop` and a closed terminal go through the cleanup
+    // at the end. The session mounts your project next, and copies credentials
+    // for the guest.
     let stop = signals::catch_stop_signals()
         .map_err(|e| Failure::from(format!("cannot catch signals: {e}")))?;
 
