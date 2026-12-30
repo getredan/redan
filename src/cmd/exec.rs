@@ -332,8 +332,8 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // then inherits it.
     //
     // `exec` replaces the shell that runs this script. If it waited for the
-    // command, a Ctrl-C that the command handles would still end the shell, and
-    // you'd get its exit status.
+    // command, Ctrl-C would end it with status 130, even when the command has a
+    // `trap` for Ctrl-C and exits with a status of its own.
     let run_command = wrap_run_as(&format!("/bin/sh {GUEST_COMMAND}"), cfg.run_as.as_deref());
     session_script.push(with_workdir(
         format!("exec {run_command}"),

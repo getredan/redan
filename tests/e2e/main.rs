@@ -482,10 +482,10 @@ fn every_part_of_the_command_starts_in_the_project() {
     );
 }
 
-/// Ctrl-C reaches the guest's command, and when the command handles it, redan
-/// exits with the command's own status.
+/// Ctrl-C reaches the guest's command, and when the command has a `trap` for
+/// it, redan exits with the command's own status.
 #[test]
-fn a_command_that_handles_ctrl_c_keeps_its_exit_status() {
+fn a_command_that_traps_ctrl_c_keeps_its_exit_status() {
     let sandbox = Sandbox::new("test");
     sandbox.write(
         "project/redan.toml",
