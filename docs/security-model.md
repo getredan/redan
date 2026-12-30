@@ -305,10 +305,3 @@ keeps the secret host-side and is preferred.
 gets deleted then too. If redan crashes or gets a SIGKILL from something other
 than `redan stop`, the share stays in `~/.local/state/redan/sessions/<id>/guest/`
 until you run `redan sessions remove`.
-
-#### Literal secrets on disk in detached mode
-
-A detached session (`--detach`) serializes its resolved config to
-`daemon_config.json` (mode 0600, in a 0700 directory) until the daemon reads and
-unlinks it. A literal `--secret VALUE:host` therefore touches disk briefly;
-`env://` and `vault://` references do not, since only the reference is written.

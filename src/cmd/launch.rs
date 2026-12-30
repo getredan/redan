@@ -233,7 +233,8 @@ fn launch(
         cmd::daemon::spawn(&request, dirs)?;
         Ok(0)
     } else {
-        cmd::exec::run(&request, None, log_destination, dirs)
+        let session_id = redan::session::new_id();
+        cmd::exec::run(&request, &session_id, log_destination, dirs)
     }
 }
 

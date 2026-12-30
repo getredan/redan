@@ -1,92 +1,22 @@
-//! The detached-session handoff: `redan exec --detach` writes the request
-//! and starts `redan daemon`, which reads it back and runs the session.
+//! Detached sessions: `redan exec --detach` starts `redan daemon` and hands it
+//! the request through a pipe, so the secrets in it never touch the disk.
+
+use std::os::unix::process::CommandExt as _;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use redan::dirs::Dirs;
 use redan::session;
 
 use crate::cmd::{self, Failure};
 
-/// Write `request` for a new session and start `redan daemon` on it, then
-/// return once the daemon runs.
+/// Start `request` as a detached session and say how to follow and stop it.
 pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(), Failure> {
-    // Create session directory and write daemon config.
-    // Directory is 0o700 and config file is 0o600 because the config
-    // contains secret specs that are briefly on disk until the daemon
-    // reads and deletes them.
     let session_id = session::new_id();
-    let session_dir = session::session_dir(&session_id, dirs);
-    std::fs::create_dir_all(&session_dir)
-        .map_err(|e| Failure::from(format!("cannot create session dir: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700));
-    }
-
-    let config_path = session_dir.join("daemon_config.json");
-    let config_json = serde_json::to_string(request)
-        .map_err(|e| Failure::from(format!("cannot serialize daemon config: {e}")))?;
-    {
-        use std::io::Write;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        opts.open(&config_path)
-            .and_then(|mut f| f.write_all(config_json.as_bytes()))
-            .map_err(|e| Failure::from(format!("cannot write daemon config: {e}")))?;
-    }
-
-    // Spawn daemon process. If anything fails before the child starts,
-    // clean up the session dir (it contains daemon_config.json with secret specs).
-    let cleanup = |msg: &str, err: &dyn std::fmt::Display| -> Failure {
+    if let Err(e) = start(request, &session_id, dirs) {
+        // `redan sessions` doesn't list it, so nothing else would delete it.
         let _ = session::remove(&session_id, dirs);
-        Failure::from(format!("{msg}: {err}"))
-    };
-
-    let exe = std::env::current_exe().map_err(|e| cleanup("cannot find redan executable", &e))?;
-
-    let log_path = session::log_path(&session_id, dirs);
-    let log_file =
-        std::fs::File::create(&log_path).map_err(|e| cleanup("cannot create log file", &e))?;
-    let log_copy = log_file
-        .try_clone()
-        .map_err(|e| cleanup("cannot clone log file handle", &e))?;
-
-    let mut child = std::process::Command::new(exe)
-        .arg("daemon")
-        .arg("--session")
-        .arg(&session_id)
-        .stdin(std::process::Stdio::null())
-        .stdout(log_copy)
-        .stderr(log_file)
-        .spawn()
-        .map_err(|e| cleanup("cannot spawn daemon", &e))?;
-
-    let daemon_pid = child.id();
-
-    // Detach from child: parent exits soon, daemon gets reparented to init.
-    // Spawn a thread to wait() so we don't leave a zombie if parent lingers.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-
-    // Write initial session metadata
-    let mut meta = session::SessionMeta::new(
-        &session_id,
-        request.image_name.as_deref(),
-        Some(&request.command),
-    );
-    meta.set_pid(daemon_pid);
-    meta.name.clone_from(&request.session_name);
-    if let Some(p) = &request.audit_log_path {
-        meta.set_audit_log(p);
-    }
-    if let Err(e) = meta.save(dirs) {
-        eprintln!("warning: cannot save session metadata: {e}");
+        return Err(e);
     }
 
     let name_display = request
@@ -99,8 +29,59 @@ pub(crate) fn spawn(request: &cmd::exec::LaunchRequest, dirs: &Dirs) -> Result<(
     Ok(())
 }
 
-/// `redan daemon`: read the request [`spawn`] wrote, apply the policy again
-/// and run the session.
+/// Start `redan daemon` for session `session_id`, hand it `request`, and wait
+/// until it runs the session.
+fn start(request: &cmd::exec::LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<(), Failure> {
+    session::create_dir(session_id, dirs)?;
+    let log_path = session::log_path(session_id, dirs);
+    let cannot_log = |e| Failure::from(format!("cannot create {}: {e}", log_path.display()));
+    let stderr = std::fs::File::create(&log_path).map_err(cannot_log)?;
+    let stdout = stderr.try_clone().map_err(cannot_log)?;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| Failure::from(format!("cannot find redan itself: {e}")))?;
+    let mut daemon = Command::new(exe)
+        .args(["daemon", "--session", session_id])
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
+        // Ctrl-C in the script that started the session would end it too.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| Failure::from(format!("cannot start the session: {e}")))?;
+    if let Some(stdin) = daemon.stdin.take() {
+        serde_json::to_writer(stdin, request)
+            .map_err(|e| Failure::from(format!("cannot hand over the session: {e}")))?;
+    }
+    wait_until_listed(&mut daemon, session_id, dirs)
+}
+
+/// Wait until `daemon` has saved its session's metadata. From then on `redan
+/// sessions` lists the session, and `redan stop` ends it.
+fn wait_until_listed(daemon: &mut Child, session_id: &str, dirs: &Dirs) -> Result<(), Failure> {
+    loop {
+        // Before looking at the list, because the daemon may save the metadata
+        // and exit in between.
+        let exited = daemon
+            .try_wait()
+            .map_err(|e| Failure::from(format!("cannot wait for the session: {e}")))?;
+        let sessions = session::list_sessions(dirs);
+        if sessions.iter().any(|meta| meta.id == session_id) {
+            return Ok(());
+        }
+        if exited.is_some() {
+            let log = std::fs::read_to_string(session::log_path(session_id, dirs));
+            return Err(Failure::from(format!(
+                "the session didn't start:\n{}",
+                log.unwrap_or_default().trim_end()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// `redan daemon`: read the request that [`start`] hands over, apply the policy
+/// again and run the session.
 pub(crate) fn serve(
     session_id: &str,
     policy: Option<&redan::policy::Loaded>,
@@ -109,35 +90,53 @@ pub(crate) fn serve(
     if !session::valid_session_id(session_id) {
         return Err(Failure::from(format!("invalid session ID: {session_id}")));
     }
-    let session_dir = session::session_dir(session_id, dirs);
-    let config_path = session_dir.join("daemon_config.json");
-
-    // Open the file, then unlink it before reading. The fd keeps the
-    // data accessible but the directory entry is gone, so a crash
-    // between here and process exit can't leave secrets on disk.
-    // Fail closed: if we can't unlink, don't proceed with secrets.
-    let mut config_file = std::fs::File::open(&config_path)
-        .map_err(|e| Failure::from(format!("cannot open daemon config: {e}")))?;
-    if let Err(e) = std::fs::remove_file(&config_path)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(Failure::from(format!("cannot remove daemon config: {e}")));
-    }
-
-    let mut config_json = String::new();
-    std::io::Read::read_to_string(&mut config_file, &mut config_json)
-        .map_err(|e| Failure::from(format!("cannot read daemon config: {e}")))?;
-    let mut request: cmd::exec::LaunchRequest = serde_json::from_str(&config_json)
-        .map_err(|e| Failure::from(format!("invalid daemon config: {e}")))?;
+    let mut request: cmd::exec::LaunchRequest = serde_json::from_reader(std::io::stdin().lock())
+        .map_err(|e| Failure::from(format!("cannot read what to run: {e}")))?;
     // The daemon has no terminal.
     request.interactive = false;
     cmd::policy::enforce(policy, &mut request, dirs)?;
-
-    // Run the VM+proxy
     cmd::exec::run(
         &request,
-        Some(session_id),
+        session_id,
         cmd::exec::LogDestination::Stderr,
         dirs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_that_does_not_start_says_why() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        session::create_dir("aa11", &dirs).unwrap();
+        std::fs::write(
+            session::log_path("aa11", &dirs),
+            "cannot read what to run\n",
+        )
+        .unwrap();
+        let mut daemon = Command::new("false").spawn().unwrap();
+
+        let error = wait_until_listed(&mut daemon, "aa11", &dirs).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "the session didn't start:\ncannot read what to run"
+        );
+    }
+
+    /// `redan sessions` then says that it failed.
+    #[test]
+    fn a_session_that_ended_at_once_did_start() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        let meta = session::SessionMeta::new("aa11", None, None).unwrap();
+        meta.save(&dirs).unwrap();
+        let mut daemon = Command::new("false").spawn().unwrap();
+        daemon.wait().unwrap();
+
+        wait_until_listed(&mut daemon, "aa11", &dirs).unwrap();
+    }
 }

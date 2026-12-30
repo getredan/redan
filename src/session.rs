@@ -79,6 +79,23 @@ pub fn session_dir(id: &str, dirs: &Dirs) -> PathBuf {
     sessions_dir(dirs).join(id)
 }
 
+/// Create a session's directory if it's missing. Only you can open it, since
+/// its logs say what the guest did.
+///
+/// # Errors
+///
+/// Returns a message if the directory can't be created.
+pub fn create_dir(id: &str, dirs: &Dirs) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let dir = session_dir(id, dirs);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("cannot create session dir {}: {e}", dir.display()))
+}
+
 /// Where a session's project filters mount what the guest sees, one directory
 /// per mount.
 #[must_use]
@@ -135,20 +152,13 @@ pub struct SessionMeta {
     pub command: Option<String>,
     pub started_at: String,
     pub status: SessionStatus,
-    #[serde(default)]
-    pub pid: Option<u32>,
-    /// When `pid` started, in clock ticks since boot. The kernel reuses pids,
-    /// so this tells the session's process from a later one with the same pid.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid_start_time: Option<u64>,
-    /// Path to the unix socket for console I/O. No session sets it yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub console_socket: Option<String>,
+    /// The process that runs the session.
+    pub process: Process,
     /// Optional human-friendly name for the session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Custom audit log path, if `--audit-log` was used.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_log: Option<String>,
 }
 
@@ -163,30 +173,27 @@ pub enum SessionStatus {
 }
 
 impl SessionMeta {
-    #[must_use]
-    pub fn new(id: &str, image: Option<&str>, command: Option<&str>) -> Self {
+    /// Metadata for a session that this process runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if this process isn't in `/proc`.
+    pub fn new(id: &str, image: Option<&str>, command: Option<&str>) -> Result<Self, String> {
         let started_at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default();
-        let pid = std::process::id();
-        Self {
+        let process =
+            Process::find(std::process::id()).ok_or("cannot find this process in /proc")?;
+        Ok(Self {
             id: id.into(),
             image: image.map(Into::into),
             command: command.map(Into::into),
             started_at,
             status: SessionStatus::Running,
-            pid: Some(pid),
-            pid_start_time: process_start_time(pid),
-            console_socket: None,
+            process,
             name: None,
             audit_log: None,
-        }
-    }
-
-    /// Record `pid` as the process that runs the session.
-    pub fn set_pid(&mut self, pid: u32) {
-        self.pid = Some(pid);
-        self.pid_start_time = process_start_time(pid);
+        })
     }
 
     /// Set a custom audit log path. A relative path is resolved against the
@@ -203,10 +210,8 @@ impl SessionMeta {
     /// Returns a message if the session directory cannot be created, the
     /// metadata cannot be serialized, or `meta.json` cannot be written.
     pub fn save(&self, dirs: &Dirs) -> Result<(), String> {
-        let dir = session_dir(&self.id, dirs);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create session dir {}: {e}", dir.display()))?;
-        let path = dir.join("meta.json");
+        create_dir(&self.id, dirs)?;
+        let path = session_dir(&self.id, dirs).join("meta.json");
         std::fs::write(&path, self.to_json()?)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
@@ -216,22 +221,12 @@ impl SessionMeta {
             .map_err(|e| format!("cannot serialize session meta: {e}"))
     }
 
-    /// Check if the session's process is still running.
-    ///
-    /// Without a recorded start time it counts as not running, since the pid
-    /// may belong to another process by now.
-    fn is_alive(&self) -> bool {
-        let (Some(pid), Some(started)) = (self.pid, self.pid_start_time) else {
-            return false;
-        };
-        process_start_time(pid) == Some(started)
-    }
-
     /// Whether the session is still going. One that crashed keeps the status
     /// `Running`, so this checks its process too.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        matches!(self.status, SessionStatus::Running) && self.is_alive()
+        matches!(self.status, SessionStatus::Running)
+            && Process::find(self.process.pid) == Some(self.process)
     }
 
     /// Update the status in `meta.json`.
@@ -256,11 +251,23 @@ impl SessionMeta {
     }
 }
 
-/// When process `pid` started, in clock ticks since boot, or `None` if no
-/// such process is running.
-fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_start_time(&stat)
+/// A running process. The kernel reuses pids, so the start time tells it from
+/// a later one with the same pid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    /// In clock ticks since boot.
+    pub start_time: u64,
+}
+
+impl Process {
+    /// The process with this pid, or `None` if no such process is running.
+    #[must_use]
+    pub fn find(pid: u32) -> Option<Self> {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let start_time = parse_start_time(&stat)?;
+        Some(Self { pid, start_time })
+    }
 }
 
 /// The start time in the content of `/proc/<pid>/stat`, see
@@ -278,12 +285,6 @@ fn parse_start_time(stat: &[u8]) -> Option<u64> {
     }
     // Field 22 is the start time.
     fields.get(19)?.parse().ok()
-}
-
-/// Path to the console unix socket for a session.
-#[must_use]
-pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
-    session_dir(id, dirs).join("console.sock")
 }
 
 /// Delete what a session shares with its guest, including the copies of staged
@@ -332,8 +333,6 @@ pub fn remove(id: &str, dirs: &Dirs) -> std::io::Result<()> {
         }
     }
 
-    // The session may have mounted something in the meantime.
-    remove_mounts(&mounts)?;
     // `meta.json` goes last. As long as it's there the session is listed, so
     // you can try again if something above failed.
     if let Err(e) = std::fs::remove_file(&meta_path)
@@ -461,7 +460,7 @@ mod tests {
     fn finish_does_not_bring_back_a_removed_session() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        let mut meta = SessionMeta::new("aa11", None, None);
+        let mut meta = SessionMeta::new("aa11", None, None).unwrap();
         meta.save(&dirs).unwrap();
         let dir = session_dir("aa11", &dirs);
 
@@ -473,9 +472,24 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// The logs say what the guest did and which hosts it asked for.
+    #[test]
+    fn only_you_can_open_a_session_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        SessionMeta::new("aa11", None, None)
+            .unwrap()
+            .save(&dirs)
+            .unwrap();
+
+        let dir = session_dir("aa11", &dirs);
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     #[test]
     fn session_meta_roundtrip() {
-        let meta = SessionMeta::new("test123", Some("dev"), Some("bash"));
+        let meta = SessionMeta::new("test123", Some("dev"), Some("bash")).unwrap();
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: SessionMeta = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.id, "test123");
@@ -486,7 +500,10 @@ mod tests {
     /// and has a file in its guest share.
     fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
-        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        SessionMeta::new("aa11", None, None)
+            .unwrap()
+            .save(&dirs)
+            .unwrap();
         let share = guest_share_dir("aa11", &dirs);
         std::fs::create_dir(&share).unwrap();
         std::fs::write(share.join("ca.pem"), "PEM").unwrap();
@@ -527,21 +544,14 @@ mod tests {
 
     #[test]
     fn session_of_this_process_is_running() {
-        let meta = SessionMeta::new("aa11", None, None);
+        let meta = SessionMeta::new("aa11", None, None).unwrap();
         assert!(meta.is_running());
     }
 
     #[test]
     fn session_is_not_running_when_another_process_got_its_pid() {
-        let mut meta = SessionMeta::new("aa11", None, None);
-        meta.pid_start_time = meta.pid_start_time.map(|started| started + 1);
-        assert!(!meta.is_running());
-    }
-
-    #[test]
-    fn session_without_a_start_time_is_not_running() {
-        let mut meta = SessionMeta::new("aa11", None, None);
-        meta.pid_start_time = None;
+        let mut meta = SessionMeta::new("aa11", None, None).unwrap();
+        meta.process.start_time += 1;
         assert!(!meta.is_running());
     }
 
@@ -597,7 +607,10 @@ mod tests {
         let session_link = session_dir("bb22", &dirs);
         std::os::unix::fs::symlink(&project, &session_link).unwrap();
         let mounts_link = mounts_dir("cc33", &dirs);
-        SessionMeta::new("cc33", None, None).save(&dirs).unwrap();
+        SessionMeta::new("cc33", None, None)
+            .unwrap()
+            .save(&dirs)
+            .unwrap();
         std::os::unix::fs::symlink(&project, &mounts_link).unwrap();
 
         for (id, link) in [("bb22", session_link), ("cc33", mounts_link)] {
@@ -613,7 +626,10 @@ mod tests {
     fn remove_refuses_a_symlink_to_a_missing_directory_and_keeps_the_session() {
         let home = tempfile::tempdir().unwrap();
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        SessionMeta::new("aa11", None, None)
+            .unwrap()
+            .save(&dirs)
+            .unwrap();
         let mounts = mounts_dir("aa11", &dirs);
         std::os::unix::fs::symlink(home.path().join("missing"), &mounts).unwrap();
 
@@ -648,7 +664,10 @@ mod tests {
         // tmpfs lists the newest entry first, so this makes `meta.json` come
         // before the locked directory.
         std::fs::remove_file(session_dir("aa11", &dirs).join("meta.json")).unwrap();
-        SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
+        SessionMeta::new("aa11", None, None)
+            .unwrap()
+            .save(&dirs)
+            .unwrap();
 
         let error = remove("aa11", &dirs).unwrap_err();
         // So the temp directory can be deleted.
@@ -695,7 +714,7 @@ mod tests {
 
     #[test]
     fn resolved_audit_log_uses_default_when_no_override() {
-        let meta = SessionMeta::new("aabb0011", Some("test"), Some("bash"));
+        let meta = SessionMeta::new("aabb0011", Some("test"), Some("bash")).unwrap();
         let path = resolved_audit_log_path(&meta, &dirs());
         assert_eq!(
             path,
@@ -705,7 +724,7 @@ mod tests {
 
     #[test]
     fn resolved_audit_log_uses_custom_path_when_set() {
-        let mut meta = SessionMeta::new("aabb0011", Some("test"), Some("bash"));
+        let mut meta = SessionMeta::new("aabb0011", Some("test"), Some("bash")).unwrap();
         meta.audit_log = Some("/tmp/custom-events.jsonl".into());
         let path = resolved_audit_log_path(&meta, &dirs());
         assert_eq!(path, PathBuf::from("/tmp/custom-events.jsonl"));
@@ -713,7 +732,7 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrip_with_audit_log() {
-        let mut meta = SessionMeta::new("test456", Some("dev"), Some("bash"));
+        let mut meta = SessionMeta::new("test456", Some("dev"), Some("bash")).unwrap();
         meta.audit_log = Some("/var/log/redan.jsonl".into());
         let json = serde_json::to_string(&meta).unwrap();
         let parsed: SessionMeta = serde_json::from_str(&json).unwrap();
@@ -722,7 +741,7 @@ mod tests {
 
     #[test]
     fn session_meta_roundtrip_without_audit_log() {
-        let meta = SessionMeta::new("test789", Some("dev"), Some("bash"));
+        let meta = SessionMeta::new("test789", Some("dev"), Some("bash")).unwrap();
         let json = serde_json::to_string(&meta).unwrap();
         assert!(
             !json.contains("audit_log"),
@@ -734,7 +753,7 @@ mod tests {
 
     #[test]
     fn set_audit_log_resolves_relative_path_to_absolute() {
-        let mut meta = SessionMeta::new("cc001122", Some("test"), Some("bash"));
+        let mut meta = SessionMeta::new("cc001122", Some("test"), Some("bash")).unwrap();
         meta.set_audit_log("events.jsonl");
         let stored = meta.audit_log.as_deref().unwrap();
         assert!(
@@ -746,7 +765,7 @@ mod tests {
 
     #[test]
     fn set_audit_log_preserves_absolute_path() {
-        let mut meta = SessionMeta::new("dd112233", Some("test"), Some("bash"));
+        let mut meta = SessionMeta::new("dd112233", Some("test"), Some("bash")).unwrap();
         meta.set_audit_log("/var/log/redan-audit.jsonl");
         assert_eq!(
             meta.audit_log.as_deref(),
