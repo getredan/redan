@@ -6,6 +6,7 @@
 //! - `audit.jsonl`: structured event log (if no --audit-log override)
 //! - `redan.log`: redan's own log, and a detached session's output
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -206,9 +207,13 @@ impl SessionMeta {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create session dir {}: {e}", dir.display()))?;
         let path = dir.join("meta.json");
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("cannot serialize session meta: {e}"))?;
-        std::fs::write(&path, json).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        std::fs::write(&path, self.to_json()?)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("cannot serialize session meta: {e}"))
     }
 
     /// Check if the session's process is still running.
@@ -229,14 +234,25 @@ impl SessionMeta {
         matches!(self.status, SessionStatus::Running) && self.is_alive()
     }
 
-    /// Update status and re-save.
+    /// Update the status in `meta.json`.
+    ///
+    /// `redan sessions remove` may be deleting the session at the same time,
+    /// so this never creates the file or its directory again.
     ///
     /// # Errors
     ///
-    /// Returns a message if the metadata can't be saved.
+    /// Returns a message if the session is gone or `meta.json` can't be
+    /// written.
     pub fn finish(&mut self, status: SessionStatus, dirs: &Dirs) -> Result<(), String> {
         self.status = status;
-        self.save(dirs)
+        let path = session_dir(&self.id, dirs).join("meta.json");
+        let json = self.to_json()?;
+        std::fs::File::options()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(json.as_bytes()))
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
 
@@ -437,6 +453,24 @@ mod tests {
             session_dir("abcd1234", &dirs()),
             Path::new("/home/you/.local/state/redan/sessions/abcd1234")
         );
+    }
+
+    /// `redan sessions remove` may be deleting a session while `redan stop`
+    /// saves its status. It deletes `meta.json` first and then the directory.
+    #[test]
+    fn finish_does_not_bring_back_a_removed_session() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        let mut meta = SessionMeta::new("aa11", None, None);
+        meta.save(&dirs).unwrap();
+        let dir = session_dir("aa11", &dirs);
+
+        std::fs::remove_file(dir.join("meta.json")).unwrap();
+        meta.finish(SessionStatus::Stopped, &dirs).unwrap_err();
+        std::fs::remove_dir(&dir).unwrap();
+
+        meta.finish(SessionStatus::Stopped, &dirs).unwrap_err();
+        assert!(!dir.exists());
     }
 
     #[test]
