@@ -4,6 +4,9 @@
 //! Each session runs the `test` agent with a made-up credential file, which
 //! redan copies into the session's directory for the guest to read.
 
+use std::fs::Permissions;
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -19,6 +22,11 @@ const CREDENTIAL: &str = "redan-e2e-credential-7f20c5";
 /// waits to be stopped. `--timeout` ends the session if a test fails before
 /// that.
 const WAIT_IN_GUEST: &str = "cat /root/.redan-test-agent/token > /workspace/ready; sleep 60";
+
+/// Like [`WAIT_IN_GUEST`], but the guest goes on once the test writes
+/// `signalled` into the project.
+const WAIT_FOR_SIGNAL: &str = "cat /root/.redan-test-agent/token > /workspace/ready; \
+                               until [ -e /workspace/signalled ]; do sleep 0.1; done";
 
 /// A sandbox with a file in its project and a credential for the `test` agent
 /// in its home.
@@ -223,6 +231,41 @@ fn closing_the_terminal_deletes_the_sessions_copy_of_your_credentials() {
     sandbox.assert_cleaned_up("stopped");
 }
 
+/// Nothing checks for a stop request while redan waits for Vault, so the
+/// signal has to end it right away.
+#[test]
+fn a_closed_terminal_ends_a_session_that_waits_for_vault() {
+    let sandbox = session_sandbox();
+    let vault = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", vault.local_addr().unwrap());
+    let secret = "TOKEN=vault://ci#token:api.fake.test";
+    let mut session = sandbox
+        .command(env!("CARGO_BIN_EXE_redan"))
+        .args(["run", "test", "--secret", secret, "--", "-c", "true"])
+        .env("VAULT_ADDR", address)
+        .env("VAULT_TOKEN", "made-up")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Accepts the request and never answers it.
+    let _request = vault.accept().unwrap();
+
+    let pid = session.id().to_string();
+    let sent = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
+    assert!(sent.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while session.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ended = session.try_wait().unwrap().is_some();
+    let _ = session.kill();
+    session.wait().unwrap();
+
+    assert!(ended, "redan still waits for Vault");
+}
+
 /// Chrome starts after your credentials were copied for the guest, and here
 /// there is none.
 #[test]
@@ -249,19 +292,46 @@ fn a_session_that_fails_to_start_deletes_its_copy_of_your_credentials() {
     sandbox.assert_cleaned_up("failed");
 }
 
+/// In a terminal redan logs to a file, and nobody would look for this there.
+#[test]
+fn you_are_told_when_a_session_cannot_delete_its_copy_of_your_credentials() {
+    let sandbox = session_sandbox();
+    let script = format!("'{WAIT_FOR_SIGNAL}'");
+    let session = sandbox
+        .in_terminal(&["run", "test", "--timeout", "20", "--", "-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sandbox.wait_for_guest();
+    let share = sandbox.session_dir().join("guest");
+    std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+
+    sandbox.write("project/signalled", "");
+    let out = session.wait_with_output().unwrap();
+    // So the temp directory can be deleted.
+    std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+
+    let expected = format!("warning: cannot remove {}: ", share.display());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&expected),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// Your shell sends Ctrl-C to every process of the session, and it's meant for
 /// the guest. A closed terminal doesn't end a session you started with
 /// `nohup`. The guest has to keep your project in both cases.
 #[test]
 fn ctrl_c_and_nohup_leave_the_guest_running_with_your_project() {
     let sandbox = session_sandbox();
-    let script = "trap : INT; cat /root/.redan-test-agent/token > /workspace/ready; \
-                  until [ -e /workspace/signalled ]; do sleep 0.1; done; \
-                  cat /workspace/src/main.py";
+    let script = format!("trap : INT; {WAIT_FOR_SIGNAL}; cat /workspace/src/main.py");
     let session = sandbox
         .command("nohup")
         .arg(env!("CARGO_BIN_EXE_redan"))
-        .args(["run", "test", "--timeout", "10", "--", "-c", script])
+        .args(["run", "test", "--timeout", "10", "--", "-c", &script])
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

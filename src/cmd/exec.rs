@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use redan::ca::MitmCa;
@@ -145,32 +145,29 @@ pub(crate) fn run(
         None
     };
 
-    // `redan stop` and a closed terminal end the session through the cleanup
-    // below.
-    let stop = signals::catch_stop_signals()
-        .map_err(|e| Failure::from(format!("cannot catch signals: {e}")))?;
-
-    let ended = run_guest(cfg, &session_id, stop, dirs);
+    let ended = run_guest(cfg, &session_id, dirs);
 
     // The share holds copies of staged credentials, so it goes even if the
     // guest never started.
-    if let Err(e) = session::remove_guest_share(&session_id, dirs) {
-        let share = session::guest_share_dir(&session_id, dirs);
-        log::warn!("cannot remove {}: {e}", share.display());
-    }
-    let status = if stop.load(Ordering::Relaxed) {
+    let share_removed = session::remove_guest_share(&session_id, dirs);
+    let status = if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
         SessionStatus::Stopped
     } else if ended.as_ref().is_ok_and(|guest| guest.exit_code == 0) {
         SessionStatus::Finished
     } else {
         SessionStatus::Failed
     };
-    if let Err(e) = meta.finish(status, dirs) {
-        log::warn!("cannot save the session's status: {e}");
-    }
+    let status_saved = meta.finish(status, dirs);
 
-    // An error and the report below are for your terminal, not for the log.
+    // The rest is for your terminal, not for the log.
     drop(redirected_stderr);
+    if let Err(e) = share_removed {
+        let share = session::guest_share_dir(&session_id, dirs);
+        eprintln!("warning: cannot remove {}: {e}", share.display());
+    }
+    if let Err(e) = status_saved {
+        eprintln!("warning: cannot save the session's status: {e}");
+    }
     let guest = ended?;
     if cfg.discover && !guest.discovered.is_empty() {
         eprint!("{}", discover_report(&guest.discovered));
@@ -186,17 +183,12 @@ struct GuestResult {
 }
 
 /// Prepare the guest of session `session_id`, boot it, and serve its network
-/// until it exits, times out or `stop` is set.
+/// until it exits, times out or something asks the session to stop.
 #[expect(
     clippy::too_many_lines,
     reason = "one guest lifecycle (setup, boot, wait) sharing secrets, proxy and VM state"
 )]
-fn run_guest(
-    cfg: &LaunchRequest,
-    session_id: &str,
-    stop: &AtomicBool,
-    dirs: &Dirs,
-) -> Result<GuestResult, Failure> {
+fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<GuestResult, Failure> {
     // Use session audit log if no explicit --audit-log
     let session_audit = session::audit_log_path(session_id, dirs);
     let audit_log_path = cfg
@@ -266,6 +258,12 @@ fn run_guest(
         }
         Some(hosts)
     };
+
+    // Your project gets mounted next, so from here on `redan stop` and a closed
+    // terminal end the session through the cleanup in `run`. Before this line
+    // they end redan right away, which matters while it waits for Vault.
+    signals::catch_stop_signals()
+        .map_err(|e| Failure::from(format!("cannot catch signals: {e}")))?;
 
     // Parse mounts. Each one goes through a project filter of its own, and
     // libkrun shares the filter's mount instead of the directory.
@@ -569,7 +567,7 @@ fn run_guest(
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
         timeout: Duration::from_secs(cfg.timeout_secs),
-        stop,
+        stop: &signals::STOP_REQUESTED,
         allowlist: redan::host::Allowlist::new(allowed_hosts, &cfg.named_hosts),
         audit_log: Some(audit_log),
         discover: cfg.discover,
