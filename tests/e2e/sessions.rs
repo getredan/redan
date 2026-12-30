@@ -4,10 +4,12 @@
 //! Each session runs the `test` agent with a made-up credential file, which
 //! redan copies into the session's directory for the guest to read.
 
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+use redan::session::SessionMeta;
 
 use super::{Sandbox, contains};
 
@@ -56,8 +58,17 @@ impl Sandbox {
     /// Start a detached session and wait until its guest has read the
     /// credential. Returns the session's directory.
     fn start_detached(&self) -> PathBuf {
-        let args = ["run", "test", "--detach", "--timeout", "60", "--", "-c"];
-        let out = self.redan(&[&args[..], &[WAIT_IN_GUEST]].concat(), &[]);
+        let args = [
+            "run",
+            "test",
+            "--detach",
+            "--timeout",
+            "60",
+            "--",
+            "-c",
+            WAIT_IN_GUEST,
+        ];
+        let out = self.redan(&args, &[]);
         assert!(out.status.success(), "{}", self.explain(&out));
         self.wait_for_guest();
         self.session_dir()
@@ -78,11 +89,10 @@ impl Sandbox {
         dir
     }
 
-    /// The process that runs the only session in this sandbox.
-    fn session_pid(&self) -> String {
+    /// The metadata of the only session in this sandbox.
+    fn session_meta(&self) -> SessionMeta {
         let meta = std::fs::read_to_string(self.session_dir().join("meta.json")).unwrap();
-        let meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
-        meta["pid"].to_string()
+        serde_json::from_str(&meta).unwrap()
     }
 
     /// Assert that no copy of the credential is left in the session's
@@ -170,7 +180,7 @@ fn stop_deletes_the_sessions_copy_of_your_credentials() {
 fn stop_cleans_up_after_a_session_it_had_to_kill() {
     let sandbox = session_sandbox();
     sandbox.start_detached();
-    let pid = sandbox.session_pid();
+    let pid = sandbox.session_meta().pid.unwrap().to_string();
     let frozen = Command::new("kill").args(["-STOP", &pid]).status().unwrap();
     assert!(frozen.success());
 
@@ -189,72 +199,74 @@ fn stop_cleans_up_after_a_session_it_had_to_kill() {
 #[test]
 fn closing_the_terminal_deletes_the_sessions_copy_of_your_credentials() {
     let sandbox = session_sandbox();
-    let command_line = format!(
-        "'{}' run test --timeout 60 -- -c '{WAIT_IN_GUEST}'",
-        env!("CARGO_BIN_EXE_redan")
-    );
+    let script = format!("'{WAIT_IN_GUEST}'");
     let mut terminal = sandbox
-        .command("script")
-        .args(["-q", "-e", "-c", &command_line, "/dev/null"])
+        .in_terminal(&["run", "test", "--timeout", "60", "--", "-c", &script])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     sandbox.wait_for_guest();
-    let session_process = PathBuf::from("/proc").join(sandbox.session_pid());
+    let session = sandbox.session_meta();
 
     // SIGKILL, so `script` can't pass anything on. The terminal goes away
     // with it, like a window that's closed.
     terminal.kill().unwrap();
     terminal.wait().unwrap();
 
-    wait_until("the session ending", || !session_process.exists());
+    wait_until("the session ending", || !session.is_running());
     sandbox.assert_cleaned_up_and_stopped();
+}
+
+/// Your shell sends Ctrl-C to every process of the session, and it's meant for
+/// the guest. A closed terminal doesn't end a session you started with
+/// `nohup`. The guest has to keep your project in both cases.
+#[test]
+fn ctrl_c_and_nohup_leave_the_guest_running_with_your_project() {
+    let sandbox = session_sandbox();
+    let script = "trap : INT; cat /root/.redan-test-agent/token > /workspace/ready; \
+                  until [ -e /workspace/signalled ]; do sleep 0.1; done; \
+                  cat /workspace/src/main.py";
+    let session = sandbox
+        .command("nohup")
+        .arg(env!("CARGO_BIN_EXE_redan"))
+        .args(["run", "test", "--timeout", "10", "--", "-c", script])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sandbox.wait_for_guest();
+
+    let group = format!("-{}", session.id());
+    for signal in ["-INT", "-HUP"] {
+        let sent = Command::new("kill").args([signal, "--", &group]).status();
+        assert!(sent.unwrap().success());
+    }
+    sandbox.write("project/signalled", "");
+    let out = session.wait_with_output().unwrap();
+
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("print('hello')"),
+        "{}",
+        sandbox.explain(&out)
+    );
 }
 
 /// A session can die before its filter has asked the kernel to end it as
 /// well. The filter would then keep your project mounted forever.
 #[test]
-fn a_filter_whose_session_is_gone_never_mounts() {
-    let sandbox = session_sandbox();
-    let mountpoint = sandbox.path("mountpoint");
-    std::fs::create_dir(&mountpoint).unwrap();
-    let config = serde_json::json!({
-        "source": sandbox.path("project"),
-        "mountpoint": mountpoint,
-        "hide": [],
-        "read_only": [],
-        "audit_log": null,
-    });
+fn a_filter_whose_session_is_gone_refuses_to_start() {
+    let sandbox = Sandbox::new("test");
 
     // The filter's parent is this test, not pid 1.
-    let mut filter = sandbox
-        .command(env!("CARGO_BIN_EXE_redan"))
-        .args(["fuse-filter", "1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Fails if the filter exits without reading it, which is fine.
-    let _ = serde_json::to_writer(filter.stdin.take().unwrap(), &config);
-    // It prints `ready` once the mount is up.
-    let mut line = String::new();
-    BufReader::new(filter.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let _ = filter.kill();
-    let status = filter.wait().unwrap();
-    let mut stderr = String::new();
-    filter
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut stderr)
-        .unwrap();
+    let filter = sandbox.manage(&["fuse-filter", "1"]);
 
-    assert_eq!(line, "", "the filter mounted the project");
-    assert_eq!(status.code(), Some(1));
-    assert_eq!(stderr, "error: the project filter lost its session\n");
+    assert_eq!(filter.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&filter.stderr),
+        "error: the project filter lost its session\n"
+    );
 }

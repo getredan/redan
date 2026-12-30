@@ -256,12 +256,9 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
         .map_err(|e| Failure::from(format!("failed to send SIGTERM: {e}")))?;
     if !wait_for_exit(&meta) {
         eprintln!("session {} did not exit, sending SIGKILL", meta.id);
-        if let Err(e) = send_signal(target, libc::SIGKILL)
-            // The process may have exited since the last check.
-            && e.raw_os_error() != Some(libc::ESRCH)
-        {
-            return Err(Failure::from(format!("failed to send SIGKILL: {e}")));
-        }
+        // This fails if the process has exited since the last check, and the
+        // wait below notices that.
+        let _ = send_signal(target, libc::SIGKILL);
         if !wait_for_exit(&meta) {
             return Err(Failure::from(format!(
                 "session {} is still running after SIGKILL",
@@ -272,16 +269,13 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
 
     // A session deletes its copies of your credentials when it gets SIGTERM,
     // but one that was killed can't.
-    let share = session::guest_share_dir(&meta.id, dirs);
-    if let Err(e) = std::fs::remove_dir_all(&share)
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(Failure::from(format!(
+    session::remove_guest_share(&meta.id, dirs).map_err(|e| {
+        Failure::from(format!(
             "session {} stopped, but {} can't be removed: {e}",
             meta.id,
-            share.display()
-        )));
-    }
+            session::guest_share_dir(&meta.id, dirs).display()
+        ))
+    })?;
     meta.finish(session::SessionStatus::Stopped, dirs);
     eprintln!("session {} stopped", meta.id);
     Ok(())
@@ -299,6 +293,9 @@ fn status_label(s: &session::SessionMeta) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
@@ -327,6 +324,35 @@ mod tests {
             format!("{reason}. This session's log is {}", log_path.display())
         );
         assert_eq!(without_log, reason);
+    }
+
+    /// The share holds copies of your credentials, so you have to know.
+    #[test]
+    fn stop_says_when_it_cannot_delete_the_guest_share() {
+        let home = tempfile::tempdir().unwrap();
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
+        let mut process = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut meta = session::SessionMeta::new("aa11", None, None);
+        meta.set_pid(process.id());
+        meta.save(&dirs).unwrap();
+        let share = session::guest_share_dir("aa11", &dirs);
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("ca.pem"), "PEM").unwrap();
+        std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
+
+        let error = stop(Some("aa11"), &dirs).unwrap_err().to_string();
+        process.wait().unwrap();
+        // So the temp directory can be deleted.
+        std::fs::set_permissions(&share, Permissions::from_mode(0o700)).unwrap();
+
+        let expected = format!(
+            "session aa11 stopped, but {} can't be removed: ",
+            share.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
     }
 
     #[test]

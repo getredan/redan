@@ -441,23 +441,9 @@ pub(crate) fn run(
     let vm_handle =
         vm::Vm::boot(&vm_config).map_err(|e| Failure::from(format!("failed to boot VM: {e}")))?;
 
-    // Ignore SIGINT in the parent. Ctrl-C must reach the guest, not kill
-    // redan: the terminal delivers SIGINT to the whole foreground process
-    // group, and the VM child (libkrun) forwards it to the guest console.
-    // The guest agent handles it (or its shell exits), the VM child dies,
-    // and the parent cleans up through the normal reap path.
-    // SAFETY: `signal(signum, handler)` needs a valid signal number and a
-    // valid handler value. SIGINT is a valid, catchable signal, and SIG_IGN
-    // is a disposition constant rather than a function pointer, so no handler
-    // code can run and no handler state can be invalidated.
-    let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-    if previous == libc::SIG_ERR {
-        // Not fatal: the VM child is already running, so exiting here would
-        // orphan it. Ctrl-C would then also terminate redan itself.
-        eprintln!(
-            "warning: could not ignore SIGINT: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Err(e) = signals::leave_ctrl_c_to_the_guest() {
+        // Not fatal, Ctrl-C would then also end redan itself.
+        eprintln!("warning: could not ignore SIGINT: {e}");
     }
 
     let net_sock = match vm_handle.net_sock.try_clone() {
@@ -557,7 +543,7 @@ pub(crate) fn run(
     redan::terminal::restore_saved_terminal();
     drop(filters);
     // The share holds copies of staged credentials.
-    if let Err(e) = std::fs::remove_dir_all(&share) {
+    if let Err(e) = session::remove_guest_share(&session_id, dirs) {
         log::warn!("cannot remove {}: {e}", share.display());
     }
 

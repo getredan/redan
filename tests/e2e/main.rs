@@ -168,6 +168,15 @@ impl Sandbox {
         command.output().unwrap()
     }
 
+    /// `redan` with `args` in a terminal that `script` provides. The `args`
+    /// go through a shell.
+    fn in_terminal(&self, args: &[&str]) -> Command {
+        let command_line = format!("'{}' {}", env!("CARGO_BIN_EXE_redan"), args.join(" "));
+        let mut command = self.command("script");
+        command.args(["-q", "-e", "-c", &command_line, "/dev/null"]);
+        command
+    }
+
     /// Run `redan` in a terminal, as you would from your shell, and type
     /// `input`. `script` provides the terminal, and everything redan prints
     /// comes back as stdout. The `args` go through a shell, so keep them to
@@ -179,11 +188,9 @@ impl Sandbox {
     /// Like [`Self::redan_in_terminal`], but type `input` only once redan
     /// has printed `prompt`.
     fn redan_in_terminal_at_prompt(&self, args: &[&str], prompt: &str, input: &str) -> Output {
-        let command_line = format!("'{}' {}", env!("CARGO_BIN_EXE_redan"), args.join(" "));
         let _turn = vm_turn();
         let mut child = self
-            .command("script")
-            .args(["-q", "-e", "-c", &command_line, "/dev/null"])
+            .in_terminal(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

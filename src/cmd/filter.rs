@@ -2,6 +2,7 @@
 //! each project share (see [`redan::filter`]).
 
 use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -17,9 +18,9 @@ pub(crate) fn serve(session_pid: u32) -> i32 {
     // Die with the session process, so a filter never outlives it. The
     // signal comes when the thread that started this process exits, which
     // is the session's main thread.
-    // SAFETY: prctl(PR_SET_PDEATHSIG) takes an option and a signal number as
-    // integers and touches no memory. SIGKILL is a valid signal.
-    let ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    // SAFETY: prctl(PR_SET_PDEATHSIG) takes the signal number as an unsigned
+    // long and touches no memory. SIGKILL is a valid signal.
+    let ret = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) };
     // The session may already have died before the death signal was set. This
     // process then has another parent, which isn't always init: a desktop
     // session's `systemd --user` takes over orphans too.
@@ -69,6 +70,10 @@ impl FilterProcess {
             .arg(std::process::id().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Ctrl-C and a closed terminal send their signal to the session's
+            // whole process group. Without a group of its own the filter would
+            // die while the guest still uses your project.
+            .process_group(0)
             .spawn()
             .map_err(|e| format!("cannot start the project filter: {e}"))?;
         // From here on, dropping `process` on an error kills the child.

@@ -266,6 +266,21 @@ pub fn console_socket_path(id: &str, dirs: &Dirs) -> std::path::PathBuf {
     session_dir(id, dirs).join("console.sock")
 }
 
+/// Delete what a session shares with its guest, including the copies of staged
+/// credentials. Does nothing if it's already gone.
+///
+/// # Errors
+///
+/// Returns the OS error if something can't be deleted.
+pub fn remove_guest_share(id: &str, dirs: &Dirs) -> std::io::Result<()> {
+    if let Err(e) = std::fs::remove_dir_all(guest_share_dir(id, dirs))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Delete a session's directory.
 ///
 /// Your project is mounted below it while the session runs, and deleting
@@ -432,7 +447,7 @@ mod tests {
     fn session_with_mountpoint(home: &Path) -> (Dirs, PathBuf) {
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
         SessionMeta::new("aa11", None, None).save(&dirs).unwrap();
-        let share = session_dir("aa11", &dirs).join("guest");
+        let share = guest_share_dir("aa11", &dirs);
         std::fs::create_dir(&share).unwrap();
         std::fs::write(share.join("ca.pem"), "PEM").unwrap();
         let mountpoint = mounts_dir("aa11", &dirs).join("fs0");
@@ -584,7 +599,7 @@ mod tests {
     fn remove_keeps_the_metadata_of_a_session_it_cannot_fully_delete() {
         let home = tempfile::tempdir().unwrap();
         let (dirs, _) = session_with_mountpoint(home.path());
-        let share = session_dir("aa11", &dirs).join("guest");
+        let share = guest_share_dir("aa11", &dirs);
         std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
         // tmpfs lists the newest entry first, so this makes `meta.json` come
         // before the share.
