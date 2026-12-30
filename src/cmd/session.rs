@@ -276,7 +276,13 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
             session::guest_share_dir(&meta.id, dirs).display()
         ))
     })?;
-    meta.finish(session::SessionStatus::Stopped, dirs);
+    meta.finish(session::SessionStatus::Stopped, dirs)
+        .map_err(|e| {
+            Failure::from(format!(
+                "session {} stopped, but its status can't be saved: {e}",
+                meta.id
+            ))
+        })?;
     eprintln!("session {} stopped", meta.id);
     Ok(())
 }
@@ -326,18 +332,24 @@ mod tests {
         assert_eq!(without_log, reason);
     }
 
-    /// The share holds copies of your credentials, so you have to know.
-    #[test]
-    fn stop_says_when_it_cannot_delete_the_guest_share() {
-        let home = tempfile::tempdir().unwrap();
-        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.path().into())).unwrap();
-        let mut process = std::process::Command::new("sleep")
+    /// Dirs under `home` with a running session `aa11`, and its process.
+    fn running_session(home: &std::path::Path) -> (Dirs, std::process::Child) {
+        let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
+        let process = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
             .unwrap();
         let mut meta = session::SessionMeta::new("aa11", None, None);
         meta.set_pid(process.id());
         meta.save(&dirs).unwrap();
+        (dirs, process)
+    }
+
+    /// The share holds copies of your credentials, so you have to know.
+    #[test]
+    fn stop_says_when_it_cannot_delete_the_guest_share() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mut process) = running_session(home.path());
         let share = session::guest_share_dir("aa11", &dirs);
         std::fs::create_dir(&share).unwrap();
         std::fs::write(share.join("ca.pem"), "PEM").unwrap();
@@ -351,6 +363,23 @@ mod tests {
         let expected = format!(
             "session aa11 stopped, but {} can't be removed: ",
             share.display()
+        );
+        assert!(error.starts_with(&expected), "{error}");
+    }
+
+    #[test]
+    fn stop_says_when_it_cannot_save_the_status() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mut process) = running_session(home.path());
+        let meta_path = session::session_dir("aa11", &dirs).join("meta.json");
+        std::fs::set_permissions(&meta_path, Permissions::from_mode(0o400)).unwrap();
+
+        let error = stop(Some("aa11"), &dirs).unwrap_err().to_string();
+        process.wait().unwrap();
+
+        let expected = format!(
+            "session aa11 stopped, but its status can't be saved: cannot write {}: ",
+            meta_path.display()
         );
         assert!(error.starts_with(&expected), "{error}");
     }

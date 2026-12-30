@@ -230,9 +230,13 @@ impl SessionMeta {
     }
 
     /// Update status and re-save.
-    pub fn finish(&mut self, status: SessionStatus, dirs: &Dirs) {
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if the metadata can't be saved.
+    pub fn finish(&mut self, status: SessionStatus, dirs: &Dirs) -> Result<(), String> {
         self.status = status;
-        let _ = self.save(dirs);
+        self.save(dirs)
     }
 }
 

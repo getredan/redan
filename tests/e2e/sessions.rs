@@ -96,8 +96,8 @@ impl Sandbox {
     }
 
     /// Assert that no copy of the credential is left in the session's
-    /// directory, and that the session is listed as stopped.
-    fn assert_cleaned_up_and_stopped(&self) {
+    /// directory, and that `redan sessions` lists it with `status`.
+    fn assert_cleaned_up(&self, status: &str) {
         let session_dir = self.session_dir();
         for (path, content) in self.files() {
             assert!(
@@ -110,7 +110,11 @@ impl Sandbox {
 
         let sessions = self.manage(&["sessions"]);
         let listed = String::from_utf8_lossy(&sessions.stdout);
-        assert!(listed.contains(" stopped "), "{}", self.explain(&sessions));
+        assert!(
+            listed.contains(&format!(" {status} ")),
+            "{}",
+            self.explain(&sessions)
+        );
     }
 }
 
@@ -171,7 +175,7 @@ fn stop_deletes_the_sessions_copy_of_your_credentials() {
         "{}",
         sandbox.explain(&stop)
     );
-    sandbox.assert_cleaned_up_and_stopped();
+    sandbox.assert_cleaned_up("stopped");
 }
 
 /// A session that doesn't react to SIGTERM gets killed and can't clean up
@@ -192,7 +196,7 @@ fn stop_cleans_up_after_a_session_it_had_to_kill() {
         "{}",
         sandbox.explain(&stop)
     );
-    sandbox.assert_cleaned_up_and_stopped();
+    sandbox.assert_cleaned_up("stopped");
 }
 
 /// Closing the terminal window sends the session a SIGHUP.
@@ -216,7 +220,33 @@ fn closing_the_terminal_deletes_the_sessions_copy_of_your_credentials() {
     terminal.wait().unwrap();
 
     wait_until("the session ending", || !session.is_running());
-    sandbox.assert_cleaned_up_and_stopped();
+    sandbox.assert_cleaned_up("stopped");
+}
+
+/// Chrome starts after your credentials were copied for the guest, and here
+/// there is none.
+#[test]
+fn a_session_that_fails_to_start_deletes_its_copy_of_your_credentials() {
+    let sandbox = session_sandbox();
+    let bin = sandbox.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // The project filter needs this one.
+    let which = Command::new("which").arg("fusermount3").output().unwrap();
+    let fusermount3 = String::from_utf8(which.stdout).unwrap();
+    std::os::unix::fs::symlink(fusermount3.trim(), bin.join("fusermount3")).unwrap();
+
+    let out = sandbox.redan(
+        &["run", "test", "--browser", "--", "-c", "true"],
+        &[("PATH", bin.into())],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no Chrome/Chromium binary found"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    sandbox.assert_cleaned_up("failed");
 }
 
 /// Your shell sends Ctrl-C to every process of the session, and it's meant for
