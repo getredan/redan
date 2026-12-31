@@ -49,8 +49,8 @@ pub(crate) fn serve(session_pid: u32) -> i32 {
     }
 }
 
-/// A running `redan fuse-filter`. Dropping it kills the process, and the
-/// mount goes away with it.
+/// A running `redan fuse-filter`. Dropping it unmounts the filtered view and
+/// ends the process.
 pub(crate) struct FilterProcess {
     child: Child,
     mountpoint: PathBuf,
@@ -106,6 +106,17 @@ impl FilterProcess {
 
 impl Drop for FilterProcess {
     fn drop(&mut self) {
+        // `auto_unmount` also unmounts when the filter dies, but only a moment
+        // later, and not at all if the kernel hasn't talked to the filter yet.
+        // `-z` unmounts even if a VM still uses the mount.
+        let _ = Command::new("fusermount3")
+            .args(["-u", "-z", "--"])
+            .arg(&self.mountpoint)
+            // It complains if the filter didn't get as far as mounting.
+            .stderr(Stdio::null())
+            // Pressing Ctrl-C again must not stop it.
+            .process_group(0)
+            .status();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

@@ -194,6 +194,19 @@ impl Vm {
                 // and atexit handlers is intended in the forked child.
                 unsafe { libc::_exit(EXIT_VMM_ERROR) };
             }
+            // Ctrl-C is for the guest, and libkrun passes it on once the guest
+            // runs. Until then it should end this process, but a handler
+            // inherited from the parent would swallow it.
+            // SAFETY: SIGINT is a valid signal that can be caught, and SIG_DFL
+            // is a constant, not a function that could be called.
+            let inherited = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+            if inherited == libc::SIG_IGN {
+                // A script can ignore Ctrl-C for the programs it starts. Leave
+                // it like that.
+                // SAFETY: SIGINT is the same valid signal as above, and SIG_IGN
+                // is a constant, not a function that could be called.
+                unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            }
             // Close the host end so the parent's proxy sees EOF when
             // this child dies, not a silently held-open socket.
             drop(host_sock);

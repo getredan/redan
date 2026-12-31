@@ -13,9 +13,9 @@ use redan::spec::{ForwardSpec, MountSpec, SecretSpec};
 use redan::templates;
 use redan::vm;
 
-use crate::cmd::Failure;
 use crate::cmd::filter::FilterProcess;
 use crate::cmd::signals;
+use crate::cmd::{self, Failure};
 
 /// Where the host-side `redan` logs go while a session runs.
 #[derive(PartialEq, Eq)]
@@ -118,9 +118,11 @@ pub(crate) fn run(
 
     let ended = run_guest(cfg, session_id, dirs);
 
-    // The share holds copies of staged credentials, so it goes even if the
-    // guest never started.
-    let share_removed = session::remove_guest_share(session_id, dirs);
+    // The rest is for your terminal, not for the log.
+    drop(redirected_stderr);
+    // The share holds copies of staged credentials, so it goes first, and even
+    // if the guest never started.
+    cmd::session::remove_guest_share_or_warn(session_id, dirs);
     let status = if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
         SessionStatus::Stopped
     } else if ended.as_ref().is_ok_and(|guest| guest.exit_code == 0) {
@@ -128,15 +130,7 @@ pub(crate) fn run(
     } else {
         SessionStatus::Failed
     };
-    let status_saved = meta.finish(status, dirs);
-
-    // The rest is for your terminal, not for the log.
-    drop(redirected_stderr);
-    if let Err(e) = share_removed {
-        let share = session::guest_share_dir(session_id, dirs);
-        eprintln!("warning: cannot remove {}: {e}", share.display());
-    }
-    if let Err(e) = status_saved {
+    if let Err(e) = meta.finish(status, dirs) {
         eprintln!("warning: cannot save the session's status: {e}");
     }
     let guest = ended?;
@@ -230,9 +224,10 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         Some(hosts)
     };
 
-    // Your project gets mounted next, so from here on `redan stop` and a closed
-    // terminal end the session through the cleanup in `run`. Before this line
-    // they end redan right away, which matters while it waits for Vault.
+    // Your project gets mounted next, so from here on `redan stop`, a closed
+    // terminal and Ctrl-C end the session through the cleanup in `run`. Before
+    // this line they end redan right away, which matters while it waits for
+    // Vault.
     signals::catch_stop_signals()
         .map_err(|e| Failure::from(format!("cannot catch signals: {e}")))?;
 
@@ -285,6 +280,12 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         ));
         filters.push(filter);
         guest_mounts.push((tag, guest_path, read_only));
+    }
+    // Ctrl-C and a closed terminal also end the `git` that says which of your
+    // files need protection (see `start_filter`), and then some are missing
+    // from its list. So the guest must not start after that.
+    if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
+        return Err(Failure::from("stopped before the guest started"));
     }
     if !filters.is_empty() && !cfg.hide.is_empty() {
         // A test that imports a hidden module fails in the guest with an
@@ -458,15 +459,15 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // here before libkrun breaks console output due to interaction between
     // the pre-existing raw mode and libkrun's make_non_blocking on dup'd fds.
     // Save the state so the parent can restore it after reaping the VM
-    // child; libkrun raw-modes the TTY whenever stdin is one, not just
-    // in interactive mode.
+    // child; libkrun raw-modes the TTY whenever stdin, stdout or stderr is
+    // one, not just in interactive mode.
     redan::terminal::save_terminal();
 
     let vm_handle =
         vm::Vm::boot(&vm_config).map_err(|e| Failure::from(format!("failed to boot VM: {e}")))?;
 
     if let Err(e) = signals::leave_ctrl_c_to_the_guest() {
-        // Not fatal, Ctrl-C would then also end redan itself.
+        // Not fatal, Ctrl-C would then stop the whole session.
         eprintln!("warning: could not ignore SIGINT: {e}");
     }
 
