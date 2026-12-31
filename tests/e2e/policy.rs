@@ -6,7 +6,7 @@ use std::process::Output;
 
 use redan::fake_upstream::FakeUpstream;
 
-use super::Sandbox;
+use super::{Sandbox, vm_turn};
 
 /// A policy that lets the `test-support` build's `test` agent run.
 const AGENT_POLICY: &str = "version = 1\n[agents]\nallow = [\"test\"]\n";
@@ -191,6 +191,52 @@ fn policy_drops_a_configured_host_outside_its_ceiling() {
     assert_held(&sandbox, &out, "held");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("warning: not allowing example.com"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// In a terminal redan's logs go to a file once the session runs, so what the
+/// guest can't see or reach has to be in the terminal before that.
+#[test]
+fn your_terminal_shows_what_a_session_hides_and_blocks() {
+    let sandbox = agent_sandbox(&format!(
+        "{AGENT_POLICY}[network]\nallow = [\"*.npmjs.org\"]\n[files]\nhide = [\"*.key\"]\n"
+    ));
+    sandbox.write(
+        "project/redan.toml",
+        "[network]\nallow = [\"example.com\"]\nforward = [\"8631:631\"]\n",
+    );
+    // redan asks about a forward in a project's config first.
+    let trusted = sandbox.redan(&["trust"], &[]);
+    assert!(trusted.status.success(), "{}", sandbox.explain(&trusted));
+
+    let turn = vm_turn();
+    let out = sandbox
+        .in_terminal(&["run", "test", "--timeout", "60", "--", "-c", "true"])
+        .env("REDAN_TEST_AGENT_TOKEN", "fake-agent-token")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    drop(turn);
+
+    let terminal = String::from_utf8_lossy(&out.stdout);
+    for expected in [
+        "hiding from the guest: *.key",
+        "warning: not allowing example.com",
+        // The agent's token is bound to this one.
+        "warning: not allowing api.fake.test",
+        "warning: not forwarding 8631:631",
+    ] {
+        assert!(
+            terminal.contains(expected),
+            "no {expected:?}\n{}",
+            sandbox.explain(&out)
+        );
+    }
+    // The policy dropped that forward, so there's nothing to warn about.
+    assert!(
+        !terminal.contains("privileged host port"),
         "{}",
         sandbox.explain(&out)
     );

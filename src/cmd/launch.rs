@@ -220,14 +220,23 @@ fn launch(
     let Plan {
         mut request,
         log_destination,
-        warnings,
+        mut warnings,
     } = plan(base, args, facts, |name| find_image(name, dirs))?;
     cmd::policy::enforce(policy, &mut request, dirs)?;
+    // The policy may have dropped some forwards, so look at them after it.
+    warnings.extend(forward_warnings(&request.forward_specs)?);
     for warning in &warnings {
         eprintln!("warning: {warning}");
     }
     if let Some(loaded) = policy {
         eprintln!("policy: {}", cmd::policy::describe(loaded));
+    }
+    if !request.mount_specs.is_empty() && !request.hide.is_empty() {
+        // A test that imports a hidden module fails in the guest with an
+        // error that doesn't mention redan, so say what's hidden up front.
+        // The patterns can come from a cloned project's config.
+        let hidden = cmd::trust::escape_controls(&request.hide.join(", "));
+        eprintln!("hiding from the guest: {hidden}");
     }
     cmd::session::remove_leftover_guest_shares(dirs);
     if mode == LaunchMode::Detached {
@@ -237,6 +246,21 @@ fn launch(
         let session_id = redan::session::new_id();
         cmd::exec::run(&request, &session_id, log_destination, dirs)
     }
+}
+
+/// Warnings about the forwards `specs` that reach a port below 1024, which
+/// usually belongs to a system service.
+fn forward_warnings(specs: &[String]) -> Result<Vec<String>, Failure> {
+    let mut warnings = Vec::new();
+    for forward in cmd::exec::parse_forwards(specs)? {
+        if forward.host_port < 1024 {
+            warnings.push(format!(
+                "forwarding to privileged host port {}, make sure this is intentional",
+                forward.host_port
+            ));
+        }
+    }
+    Ok(warnings)
 }
 
 /// The `allowedDomains` in Claude Code's settings, printing what's wrong with
@@ -403,6 +427,15 @@ fn plan(
     let mut mounts = args.mounts;
     mounts.extend(cfg.mount_specs());
     cmd::exec::check_specs(&secrets, &mounts, &forwards)?;
+    // A secret is only useful with its hosts, so you don't have to allow them
+    // yourself.
+    for spec in &secrets {
+        for host in cmd::exec::secret_spec_hosts(spec) {
+            if !allow_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                allow_hosts.push(host);
+            }
+        }
+    }
 
     let mut warnings = Vec::new();
     if args.browser {
@@ -444,7 +477,6 @@ fn plan(
         browser: args.browser,
         ssh: true,
         deny_git_push: false,
-        host_ceiling: None,
     };
     Ok(Plan {
         request,
@@ -746,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn hosts_from_your_flags_the_config_and_claude_add_up() {
+    fn hosts_from_your_flags_the_config_claude_and_secrets_add_up() {
         let base = Base::plain(config::Config {
             image: Some("i".into()),
             network: config::NetworkConfig {
@@ -769,7 +801,12 @@ mod tests {
 
         assert_eq!(
             request.allow_host_specs,
-            ["flag.example", "config.example", "claude.example"]
+            [
+                "flag.example",
+                "config.example",
+                "claude.example",
+                "secret.example"
+            ]
         );
         // Only what you typed counts as named by you, not the project's
         // config or Claude Code's settings.
@@ -845,6 +882,32 @@ mod tests {
         assert_eq!(
             planned.warnings,
             ["image 'old' is 31 days old. Run: redan image update old"]
+        );
+    }
+
+    #[test]
+    fn a_secrets_host_that_is_already_allowed_is_not_added_again() {
+        let args = ExecArgs {
+            allow_hosts: vec!["API.example".into()],
+            ..ExecArgs::default()
+        };
+        let facts = Facts {
+            cli_secrets: vec!["TOKEN=t:api.example".into()],
+            ..facts()
+        };
+
+        let request = plan(with_image("i"), args, facts, images).unwrap().request;
+
+        assert_eq!(request.allow_host_specs, ["API.example"]);
+    }
+
+    #[test]
+    fn a_forward_to_a_privileged_port_adds_a_warning() {
+        let warnings = forward_warnings(&["8631:631".into(), "5432".into()]).unwrap();
+
+        assert_eq!(
+            warnings,
+            ["forwarding to privileged host port 631, make sure this is intentional"]
         );
     }
 
