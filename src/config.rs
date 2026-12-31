@@ -405,6 +405,12 @@ pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
     {
         return Ok(FilesConfig::default());
     }
+    if !path.is_file() {
+        return Err(format!(
+            "{} isn't a file, or links to something that isn't",
+            path.display()
+        ));
+    }
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let config: OnlyFiles =
@@ -544,17 +550,20 @@ target = "/workspace"
         assert_eq!(rules, Ok(FilesConfig::default()));
     }
 
-    /// Its rules may be the ones that hide something, so it isn't the same as
-    /// having no config.
+    /// A repository can track a `redan.toml` that links anywhere. A broken link
+    /// can stand for rules that hide something, and reading from a device like
+    /// `/dev/zero` never ends.
     #[test]
-    fn a_config_that_is_a_broken_link_is_an_error() {
-        let home = tempfile::tempdir().unwrap();
-        let path = home.path().join("redan.toml");
-        std::os::unix::fs::symlink("not-there.toml", &path).unwrap();
+    fn a_config_that_does_not_link_to_a_file_is_an_error() {
+        for target in ["not-there.toml", "/dev/null"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("redan.toml");
+            std::os::unix::fs::symlink(target, &path).unwrap();
 
-        let error = files_rules(&path).unwrap_err();
+            let error = files_rules(&path).unwrap_err();
 
-        assert!(error.contains("cannot read"), "{error}");
+            assert!(error.contains("redan.toml isn't a file"), "{error}");
+        }
     }
 
     #[test]

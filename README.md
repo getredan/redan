@@ -404,17 +404,19 @@ With a policy in place:
   and closes the guest's port 22
 - its `[files]` rules apply on top of every project's
 - the session mounts the git checkout you're in as a whole, and starts the
-  guest in your directory inside it. If that's a subdirectory, the `[files]`
-  rules in the checkout's top-level `redan.toml` apply too, and a pattern
-  like `/secrets` from your own config covers the one in your directory as
-  well as the one at the top. A `redan.toml` in any other directory doesn't
-  count. It refuses to start outside a
-  repository, in a repository at your home or `/`, in a worktree, in a
-  directory that holds another checkout, and in a repository whose remote
-  (any of them, as `host/path`, its submodules' included) or path the
-  policy protects. redan reads
-  the remotes with git and only your `PATH`, `HOME` and `XDG_CONFIG_HOME`,
-  so `GIT_DIR` and the other `GIT_*` variables can't point it elsewhere
+  guest in your directory inside it
+- in a subdirectory, the `[files]` rules in the checkout's top-level
+  `redan.toml` apply too, and a pattern like `/secrets` from your own config
+  covers the one in your directory as well as the one at the top. If your
+  config mounts the checkout itself, with `source = ".."` in
+  `[mount.workspace]`, it only covers the one at the top. A `redan.toml` in
+  any other directory doesn't count
+- redan refuses to start outside a repository, in a repository at your home
+  or `/`, in a worktree, in a directory that holds another checkout, and in a
+  repository whose remote (any of them, as `host/path`, its submodules'
+  included) or path the policy protects. It reads the remotes with git and
+  only your `PATH`, `HOME` and `XDG_CONFIG_HOME`, so `GIT_DIR` and the other
+  `GIT_*` variables can't point it elsewhere
 
 A list you leave out allows nothing. Each session prints which policy it
 used, with its hash, and every refusal points at `redan doctor`, which
