@@ -649,6 +649,10 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try move-git-directory 'mv .bare old'; \
          try link-a-file-git-writes 'ln -s ../README.md .bare/COMMIT_EDITMSG'; \
          try link-any-other-file 'ln -s ../README.md .bare/ANY_FILE'; \
+         try link-to-refs 'ln -s .bare/refs/heads linked'; \
+         try link-to-bare 'ln -s .bare linked'; \
+         try wait-for-the-config 'echo x > .bare/config.lock'; \
+         try add-a-stash 'echo x > .bare/MERGE_AUTOSTASH'; \
          try move-a-link-in 'ln -s README.md link && mv link .bare/COMMIT_EDITMSG'; \
          try add-old-remote 'mkdir -p .bare/remotes; echo URL: /evil > .bare/remotes/x'; \
          try add-old-branch 'mkdir -p .bare/branches; echo /evil > .bare/branches/x'; \
@@ -685,10 +689,8 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
            echo ref: refs/heads/main > .git/logs/HEAD || echo ESCAPED: cannot commit
            try move-refs-out 'mv .git/refs/remotes/origin moved-refs'
            try borrow-objects 'mkdir -p .git/objects/info; echo /evil > .git/objects/info/alternates'
-           try make-in-refs '(cd .git/refs/remotes/origin; mkdir -p objects refs; echo x > config; ls refs)'
-           try make-in-objects 'mkdir -p .git/objects/x; echo x > .git/objects/x/HEAD'
-           try make-nested 'mkdir -p .git/refs/remotes/y/.git'
-           try move-to-objects 'mv .git/refs/remotes/origin .git/objects/y'
+           try link-to-refs 'ln -s .git/refs/remotes/origin linked'
+           try link-to-git 'ln -s .git linked'
            try move-logs-out 'mv .git/logs moved-logs'
            for folder in made moved-refs moved-logs; do
              mkdir -p $folder/objects $folder/refs
@@ -704,44 +706,22 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
     }
 }
 
-/// Linux can swap two paths in one step. That would move a folder with a `HEAD`
-/// to a place in `.git` where git has none.
+/// Git on the host trusts what's in the index, the branches and the objects.
+/// This is how you keep the guest from writing them.
 #[test]
-#[ignore = "needs the claude-code image: mise run e2e"]
-fn guest_cannot_swap_a_folder_in_a_git_directory() {
-    let sandbox = Sandbox::new("claude-code");
+fn guest_cannot_write_to_a_read_only_git_directory() {
+    let sandbox = Sandbox::new("test");
     sandbox.git(&["init", "-q"]);
+    sandbox.write("project/redan.toml", "[files]\nread_only = [\".git\"]\n");
     let mount = format!("{}:/workspace", sandbox.path("project").display());
-    let swap = "import ctypes, sys
-swap = lambda a, b: ctypes.CDLL(None).renameat2(-100, a.encode(), -100, b.encode(), 2)
-sys.exit(swap(*sys.argv[1:]) != 0)";
-    let script = format!(
-        "{TRY} cd /workspace; echo '{swap}' > swap.py
-         mkdir -p .git/refs/remotes/origin; echo x > .git/refs/remotes/origin/HEAD
-         echo x > .git/objects/x; echo a > a; echo b > b
-         python3 swap.py a b && echo \"a is $(cat a)\"
-         try swap 'python3 swap.py .git/objects/x .git/refs/remotes/origin'
-         echo {DONE}"
-    );
 
-    let out = sandbox.redan(
-        &[
-            "exec",
-            "--image",
-            "claude-code",
-            "-m",
-            &mount,
-            "-c",
-            &script,
-        ],
+    sandbox.attempt(
+        &["-m", &mount],
+        r#"cd /workspace; echo x > file || echo ESCAPED: cannot write the project
+          for path in index HEAD packed-refs MERGE_RR refs/heads/x objects/x rr-cache; do
+            try $path "echo x > .git/$path"
+          done"#,
         &[],
-    );
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("a is b") && stdout.contains(DONE) && !stdout.contains("ESCAPED"),
-        "{}",
-        sandbox.explain(&out)
     );
 }
 

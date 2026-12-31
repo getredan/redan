@@ -24,9 +24,7 @@ and are injected into HTTP requests at the network layer.
   new nested `.git` would all run code on your next git command. Outside of git
   directories, `HEAD` is read-only by name. Git takes any folder with one as a
   repository and uses its config, so the guest can't create a repository in your
-  project, not even a bare one. Inside a git directory, the names that would
-  turn a folder like `refs/remotes/origin` into a repository are read-only.
-  redan refuses a
+  project, not even a bare one. redan refuses a
   mount whose source is a `.git` directory or inside one, since the paths in
   there don't have `.git` in them, and the filter's rules for it wouldn't
   match. Files the repository's config includes from the
@@ -39,8 +37,8 @@ and are injected into HTTP requests at the network layer.
   mounts, since one repository can keep its hooks in another. redan doesn't
   start if git can't read a repository or its config. Nothing can be moved
   into a git directory or out of one, or linked into one from outside. Symlinks
-  that point out of the mount or at a protected path, FIFOs and device
-  files are refused. A second mount of a folder goes by the same paths, so
+  that point out of the mount, at a protected path or into a git directory,
+  FIFOs and device files are refused. A second mount of a folder goes by the same paths, so
   `.vscode/tasks.json` stays read-only in a mount of `.vscode`.
   Each refusal is an `fs_deny` audit event. If the filter
   dies, the guest gets `ENOTCONN`, not the unfiltered directory.
@@ -294,6 +292,13 @@ can also run ordinary project files the guest can change, like `package.json`
 scripts that a husky hook calls, or a script from the project that your git
 config names in an alias or a filter. Review what an agent committed, like any
 other contributor's work, before you check it out.
+
+To commit, the guest has to write the index, branches and objects of your
+repository, and git on your machine trusts what's in them. After a session, git
+commands like `restore`, `reset` or `commit` can therefore read or write files
+that the guest chose, also protected ones and ones outside the project. The
+filter goes by path and can't see that. If the guest doesn't have to commit, add
+`read_only = [".git"]` to `[files]`, and it can't change anything in there.
 
 A bare repository somewhere in your project, like a test fixture, has a config
 that the guest can change, and git uses it when you run git in that folder. It

@@ -119,10 +119,13 @@ const HOOKS: &[&str] = &[
 /// `hooks`, for one with another name than `.git`. Everything else in it stays
 /// writable, since the worktrees of a bare repository can be right inside it.
 const GIT_DIR_CONFIG: &[&str] = &[
+    "MERGE_AUTOSTASH",
     "branches",
     "commondir",
     "config",
+    "config.lock",
     "config.worktree",
+    "config.worktree.lock",
     "info",
     "modules",
     "objects/info/alternates",
