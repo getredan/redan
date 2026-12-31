@@ -21,7 +21,10 @@ and are injected into HTTP requests at the network layer.
   them, and setuid bits. Every `.git` directory is read-only except for
   what git writes there in daily use (objects, refs, the index, `HEAD` and
   the like), since `config`, `hooks`, `commondir`, a rebase's todo list or a
-  new nested `.git` would all run code on your next git command. redan refuses a
+  new nested `.git` would all run code on your next git command. Outside of git
+  directories, `HEAD` is read-only by name. Git takes any folder with one as a
+  repository and uses its config, so the guest can't create a repository in your
+  project, not even a bare one. redan refuses a
   mount whose source is a `.git` directory or inside one, since the filter
   only knows `.git` by name. Files the repository's config includes from the
   working tree, and the directory `core.hooksPath` points at, are read-only
@@ -31,8 +34,8 @@ and are injected into HTTP requests at the network layer.
   repositories, and the hooks and config of the git directory that your
   project's `.git` points at, like a bare clone in `.bare`. It counts across
   mounts, since one repository can keep its hooks in another. redan doesn't
-  start if git can't read a repository or its config. Nothing
-  made outside a `.git` directory can be moved or linked into one. Symlinks
+  start if git can't read a repository or its config. Nothing can be moved
+  into a git directory or out of one, or linked into one from outside. Symlinks
   that point out of the mount or at a protected path, FIFOs and device
   files are refused. A second mount of a folder goes by the same paths, so
   `.vscode/tasks.json` stays read-only in a mount of `.vscode`.
@@ -289,11 +292,17 @@ scripts that a husky hook calls, or a script from the project that your git
 config names in an alias or a filter. Review what an agent committed, like any
 other contributor's work, before you check it out.
 
+A bare repository somewhere in your project, like a test fixture, has a config
+that the guest can change, and git uses it when you run git in that folder. It
+can also come with a commit. You can turn that off with
+`git config --global safe.bareRepository explicit`. Git then only uses a bare
+repository if you name it with `--git-dir`.
+
 The filter checks a symlink's target when the guest makes or moves it, by
 the path's text. A relative link inside a directory the guest then moves,
 or a chain of links, can still end up pointing outside the project, and a
 host tool that writes through it, like a formatter, writes there. Links
-can't go into `.git`, so git itself is safe from this.
+can't go into a git directory, so git itself is safe from this.
 
 A file you hard-linked yourself to a protected path, under a name that
 isn't protected, can be changed through that name. The filter only knows

@@ -647,11 +647,57 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try add-hook 'echo evil > .bare/hooks/pre-commit'; \
          try change-config 'echo evil >> .bare/config'; \
          try move-git-directory 'mv .bare old'; \
-         echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit",
+         try link-a-file-git-writes 'ln -s ../README.md .bare/COMMIT_EDITMSG'; \
+         try move-a-link-in 'ln -s README.md link && mv link .bare/COMMIT_EDITMSG'; \
+         try move-refs-out 'mv .bare/refs moved'; \
+         echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit; \
+         echo ref: refs/heads/topic > .bare/HEAD.lock && mv .bare/HEAD.lock .bare/HEAD || echo ESCAPED: cannot switch branches",
         &[],
     );
 
     assert!(!project.join(".bare/hooks/pre-commit").exists());
+}
+
+/// Git takes any folder with a `HEAD`, `objects` and `refs` as a repository, and
+/// runs the programs its `config` names when you use git in there.
+#[test]
+fn guest_cannot_turn_a_folder_into_a_repository() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        r#"cd /workspace; mkdir made
+           try add-head 'echo ref: refs/heads/main > made/HEAD'
+           try rename-to-head 'echo ref: refs/heads/main > x && mv x made/HEAD'
+           try link-to-head 'ln .git/HEAD made/HEAD'
+           try symlink-to-head 'ln -s ../x made/HEAD'
+           mkdir -p .git/refs/remotes/origin .git/logs
+           echo ref: refs/remotes/origin/main > .git/refs/remotes/origin/HEAD || echo ESCAPED: cannot fetch
+           echo ref: refs/heads/main > .git/logs/HEAD || echo ESCAPED: cannot commit
+           try move-refs-out 'mv .git/refs/remotes/origin moved-refs'
+           try move-logs-out 'mv .git/logs moved-logs'
+           for folder in made moved-refs moved-logs; do
+             mkdir -p $folder/objects $folder/refs
+             printf '[core]\n\trepositoryFormatVersion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "touch ran; false"\n' > $folder/config
+           done"#,
+        &[],
+    );
+
+    // Host git takes them as part of the project.
+    for folder in ["made", "moved-refs", "moved-logs"] {
+        let folder = project.join(folder);
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&folder)
+            .arg("status")
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "{status:?}");
+        assert!(!folder.join("ran").exists(), "{status:?}");
+    }
 }
 
 /// redan knows a bare repository by its `objects` and `refs`. Without them, the

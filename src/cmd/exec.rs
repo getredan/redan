@@ -6,6 +6,7 @@ use std::time::Duration;
 use redan::ca::MitmCa;
 use redan::dirs::Dirs;
 use redan::filter::FilterConfig;
+use redan::git::GitPaths;
 use redan::proxy;
 use redan::secret::SecretBinding;
 use redan::session::{self, SessionMeta, SessionStatus};
@@ -610,13 +611,13 @@ fn invalid_secret(spec: &str, e: &str) -> Failure {
     }
 }
 
-/// What decides which programs host git runs in your project and in every
-/// mount. A repository can keep its hooks in another one, so each mount needs
-/// the paths of all of them.
-pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
+/// What the filter has to know about git in your project and in every mount. A
+/// repository can keep its hooks in another one, so each mount needs the paths
+/// of all of them.
+pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<GitPaths, Failure> {
     // Without a mount, the guest can't change any of them.
     if cfg.mount_specs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(GitPaths::default());
     }
     let mut dirs = vec![cfg.project.clone()];
     for spec in &cfg.mount_specs {
@@ -627,7 +628,7 @@ pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
             dirs.push(source);
         }
     }
-    Ok(redan::git::protected_paths(&dirs)?)
+    Ok(redan::git::find_paths(&dirs)?)
 }
 
 /// The mount `spec` names, if its guest path is one redan allows and its
@@ -849,7 +850,7 @@ fn start_filter(
     tag: &str,
     source: &Path,
     cfg: &LaunchRequest,
-    git_paths: &[PathBuf],
+    git_paths: &GitPaths,
     audit_log_path: Option<&str>,
     dirs: &Dirs,
 ) -> Result<FilterProcess, Failure> {
@@ -862,7 +863,10 @@ fn start_filter(
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
     let mut read_only = redan::filter::builtin_read_only();
-    read_only.extend(redan::filter::patterns_for_paths(git_paths, base));
+    read_only.extend(redan::filter::patterns_for_paths(
+        &git_paths.protected,
+        base,
+    ));
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
     for pattern in redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project) {
@@ -876,6 +880,7 @@ fn start_filter(
         mountpoint,
         hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
         read_only,
+        git_dirs: redan::filter::paths_below(&git_paths.git_dirs, base),
         audit_log: audit_log_path.map(PathBuf::from),
     };
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))

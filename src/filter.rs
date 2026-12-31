@@ -156,6 +156,8 @@ pub struct Rules {
     /// Renaming or removing one would move what's below it out of the
     /// rule's reach, and let the guest put its own in place.
     parents: GlobSet,
+    /// The git directories with another name than `.git`, like `.bare`.
+    git_dirs: Vec<String>,
 }
 
 /// The glob a pattern turns into, with the leading `/` and trailing `/`
@@ -252,6 +254,19 @@ pub fn patterns_for_paths(paths: &[PathBuf], base: &Path) -> Vec<String> {
     patterns
 }
 
+/// Absolute `paths` as the rules see them in a mount whose paths start at
+/// `base`. Leaves out what's outside it.
+#[must_use]
+pub fn paths_below(paths: &[PathBuf], base: &Path) -> Vec<String> {
+    let mut below = Vec::new();
+    for path in paths {
+        if let Ok(inside) = path.strip_prefix(base) {
+            below.push(inside.to_string_lossy().into_owned());
+        }
+    }
+    below
+}
+
 /// `path` for use in a pattern. A directory can have a name like `[slug]`,
 /// which would match other names than its own.
 #[must_use]
@@ -325,7 +340,16 @@ impl Rules {
             read_only: glob_set(&read_only_globs)?,
             writable: glob_set(&writable_globs)?,
             parents: glob_set(&parent_globs)?,
+            git_dirs: Vec::new(),
         })
+    }
+
+    /// The same rules in a mount with `git_dirs`, relative to the base. One
+    /// called `.git` doesn't have to be listed.
+    #[must_use]
+    pub fn with_git_dirs(mut self, git_dirs: &[String]) -> Self {
+        self.git_dirs = git_dirs.to_vec();
+        self
     }
 
     /// Whether `path`, relative to the base, is hidden.
@@ -337,7 +361,36 @@ impl Rules {
     /// Whether `path`, relative to the base, is read-only.
     #[must_use]
     pub fn read_only(&self, path: &str) -> bool {
-        self.read_only.is_match(path) && !self.writable.is_match(path)
+        if self.read_only.is_match(path) && !self.writable.is_match(path) {
+            return true;
+        }
+        // Git takes a directory with a `HEAD` as a repository and runs the
+        // programs its config names. Without one, the guest can't make any.
+        path.split('/').next_back() == Some("HEAD") && !self.in_git_dir(path)
+    }
+
+    /// Whether `path` is in a git directory and belongs to git.
+    fn in_git_dir(&self, path: &str) -> bool {
+        let Some(parent) = Path::new(path).parent() else {
+            return false;
+        };
+        if parent.iter().any(|name| name == ".git") {
+            return true;
+        }
+        for git_dir in &self.git_dirs {
+            let Ok(inside) = parent.strip_prefix(git_dir) else {
+                continue;
+            };
+            let Some(folder) = inside.iter().next() else {
+                return true;
+            };
+            // Any other folder can be a worktree of a bare repository.
+            let mut git_names = GIT_WRITES.iter().chain(GIT_DIR_CONFIG);
+            if git_names.any(|name| folder == *name) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `path` mustn't be created, removed or renamed: it's
@@ -360,6 +413,8 @@ pub struct FilterConfig {
     pub mountpoint: PathBuf,
     pub hide: Vec<String>,
     pub read_only: Vec<String>,
+    /// See [`Rules::with_git_dirs`].
+    pub git_dirs: Vec<String>,
     /// The session's audit log, for `fs_deny` events.
     pub audit_log: Option<PathBuf>,
 }
@@ -379,7 +434,7 @@ const THREADS: usize = 4;
 /// Returns a message if the rules are invalid, the audit log can't be
 /// opened, or the source can't be served or mounted.
 pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> {
-    let rules = Rules::new(&config.hide, &config.read_only)?;
+    let rules = Rules::new(&config.hide, &config.read_only)?.with_git_dirs(&config.git_dirs);
     let audit_log = match &config.audit_log {
         Some(path) => Some(
             crate::audit::open(path)
@@ -609,9 +664,10 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     /// Refuse a symlink at `path` to `target` that a host tool following it
     /// could use to read or write somewhere the rules protect: an absolute
     /// target, one that climbs out of the share, or one that names a hidden
-    /// or read-only path. Git never makes links inside `.git`, so none go there.
+    /// or read-only path. Git never makes links in a git directory, so none go
+    /// there.
     fn check_symlink(&self, path: &str, target: &CStr) -> io::Result<()> {
-        if in_git_dir(path) {
+        if self.rules.in_git_dir(path) {
             self.report(path, "symlink", "read_only");
             return Err(err(libc::EACCES));
         }
@@ -652,13 +708,6 @@ fn link_target(path: &str, target: &CStr, root: &str) -> Option<String> {
         return None;
     }
     Some(resolved)
-}
-
-/// Whether `path` is inside a `.git` directory.
-fn in_git_dir(path: &str) -> bool {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    parts.pop();
-    parts.contains(&".git")
 }
 
 /// Most paths the filter reports once, so a loop over a hidden dir doesn't
@@ -758,7 +807,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         if matches!(
             mode & libc::S_IFMT,
             libc::S_IFIFO | libc::S_IFCHR | libc::S_IFBLK
-        ) || in_git_dir(&path)
+        ) || self.rules.in_git_dir(&path)
         {
             self.report(&path, "mknod", "special_file");
             return Err(err(libc::EACCES));
@@ -808,11 +857,14 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         let new = self.child(newdir, newname)?;
         self.check_write(&old, "rename")?;
         self.check_write(&new, "rename")?;
-        // Whatever is in a `.git` directory has to have been made there, so
-        // a link or another name for a project file can't take a path host
-        // git writes, like `COMMIT_EDITMSG`.
-        if in_git_dir(&new) && !in_git_dir(&old) {
-            self.report(&new, "rename", "read_only");
+        // Whatever is in a git directory has to have been made there, so a link
+        // or another name for a project file can't take a path host git writes,
+        // like `COMMIT_EDITMSG`. And it has to stay there, since a folder like
+        // `refs/remotes/origin` brings a `HEAD` with it.
+        let (from_git, to_git) = (self.rules.in_git_dir(&old), self.rules.in_git_dir(&new));
+        if from_git != to_git {
+            let in_git = if from_git { &old } else { &new };
+            self.report(in_git, "rename", "read_only");
             return Err(err(libc::EACCES));
         }
         // A moved symlink resolves from its new place.
@@ -844,7 +896,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         // file next to them. A link from anywhere else could make a file git
         // writes on the host, like `COMMIT_EDITMSG`, another name for a
         // project file.
-        if in_git_dir(&path) && !in_git_dir(&source) {
+        if self.rules.in_git_dir(&path) && !self.rules.in_git_dir(&source) {
             self.report(&path, "link", "read_only");
             return Err(err(libc::EACCES));
         }
@@ -1388,10 +1440,59 @@ mod tests {
 
     #[test]
     fn in_git_dir_looks_at_the_parents_only() {
-        assert!(in_git_dir(".git/x"));
-        assert!(in_git_dir("sub/.git/hooks/x"));
-        assert!(!in_git_dir(".git"));
-        assert!(!in_git_dir("src/x"));
+        let rules = rules(&[], &[]);
+        assert!(rules.in_git_dir(".git/x"));
+        assert!(rules.in_git_dir("sub/.git/hooks/x"));
+        assert!(!rules.in_git_dir(".git"));
+        assert!(!rules.in_git_dir("src/x"));
+    }
+
+    /// Worktrees can be right inside a bare repository, and what's in them
+    /// isn't git's.
+    #[test]
+    fn a_git_directory_can_have_another_name() {
+        // An empty path is a mount of the repository itself.
+        for (git_dir, prefix) in [(".bare", ".bare/"), ("a/app.git", "a/app.git/"), ("", "")] {
+            let rules = rules(&[], &[]).with_git_dirs(&[git_dir.to_string()]);
+            for path in [
+                "HEAD",
+                "COMMIT_EDITMSG",
+                "refs/heads/x",
+                "logs/HEAD",
+                "worktrees/x/index",
+            ] {
+                assert!(
+                    rules.in_git_dir(&format!("{prefix}{path}")),
+                    "{prefix}{path}"
+                );
+            }
+            assert!(
+                !rules.in_git_dir(&format!("{prefix}main/README.md")),
+                "{prefix}"
+            );
+            assert!(!rules.in_git_dir(git_dir));
+        }
+        let rules = rules(&[], &[]).with_git_dirs(&[".bare".to_string()]);
+        assert!(!rules.in_git_dir(".bare2/x") && !rules.in_git_dir("sub/.bare/x"));
+    }
+
+    #[test]
+    fn a_head_is_read_only_outside_of_git_directories() {
+        let rules = rules(&[], &[]).with_git_dirs(&["app.git".to_string()]);
+        for path in ["HEAD", "docs/HEAD", "app.git/main/HEAD", "x.git/HEAD"] {
+            assert!(rules.read_only(path) && rules.fixed(path), "{path}");
+        }
+        for path in [
+            ".git/HEAD",
+            ".git/refs/remotes/origin/HEAD",
+            "sub/.git/logs/HEAD",
+            "app.git/HEAD",
+            "app.git/logs/HEAD",
+            "HEAD.md",
+            "docs/HEAD/x",
+        ] {
+            assert!(!rules.read_only(path), "{path}");
+        }
     }
 
     #[test]
