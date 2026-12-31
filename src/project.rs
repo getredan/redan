@@ -149,22 +149,23 @@ pub fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
     Ok(urls)
 }
 
-/// Read-only patterns for files in `mount` that host git reads as config.
+/// Read-only patterns for files that host git reads as config when you run it
+/// in `dir`.
 ///
 /// Those are config files from outside `.git`, like an
 /// `include.path = ../shared.gitconfig`, and the directory `core.hooksPath`
 /// points at, which is relative to the toplevel even when it's set in your
 /// global config. Without them the guest could change what host git runs,
-/// around the read-only `.git`. The patterns are anchored at `base`, which is
-/// `mount` or a directory above it, and there are none if `mount` isn't in a
-/// repository. Both paths have to be without links.
+/// around the read-only `.git`. The patterns are anchored at `base` and leave
+/// out what's outside it. There are none if `dir` isn't in a repository.
+/// `base` has to be without links.
 #[must_use]
-pub fn git_read_only(mount: &Path, base: &Path) -> Vec<String> {
-    let Ok(toplevel) = git(mount, &["rev-parse", "--show-toplevel"]) else {
+pub fn git_read_only(dir: &Path, base: &Path) -> Vec<String> {
+    let Ok(toplevel) = git(dir, &["rev-parse", "--show-toplevel"]) else {
         return Vec::new();
     };
     let toplevel = PathBuf::from(toplevel.trim());
-    let config = git(mount, &["config", "--list", "--show-origin"]).unwrap_or_default();
+    let config = git(dir, &["config", "--list", "--show-origin"]).unwrap_or_default();
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     for line in config.lines() {
         let Some((origin, entry)) = line.split_once('\t') else {

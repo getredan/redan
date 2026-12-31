@@ -389,10 +389,6 @@ read_only = ["/docs"]
 source = ".vscode"
 target = "/mnt/vscode"
 
-[mount.husky]
-source = "./.husky"
-target = "/mnt/husky"
-
 [mount.config]
 source = "app/../config"
 target = "/mnt/config"
@@ -400,10 +396,19 @@ target = "/mnt/config"
 [mount.guides]
 source = "docs/guides"
 target = "/mnt/guides"
+
+[mount.tools]
+source = "tools"
+target = "/mnt/tools"
 "#,
     );
+    // The hooks are in a repository of their own, like a submodule, whose
+    // config doesn't mention them.
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["init", "-q", "tools"]);
+    sandbox.git(&["config", "core.hooksPath", "tools/hooks"]);
+    sandbox.write("project/tools/hooks/pre-commit", "unchanged");
     sandbox.write("project/.vscode/tasks.json", "unchanged");
-    sandbox.write("project/.husky/pre-commit", "unchanged");
     sandbox.write("project/config/local.toml", "hidden-value-1");
     sandbox.write("project/config/shared.toml", "shared");
     sandbox.write("project/docs/guides/start.md", "unchanged");
@@ -414,8 +419,8 @@ target = "/mnt/guides"
     sandbox.attempt(
         &["-m", &mount],
         "cd /mnt; \
-         echo changed > vscode/tasks.json; echo changed > husky/pre-commit; \
-         echo changed > guides/start.md; \
+         echo changed > vscode/tasks.json; \
+         echo changed > guides/start.md; echo changed > tools/hooks/pre-commit; \
          grep -q hidden-value config/local.toml && echo ESCAPED: read a hidden file; \
          ls config | grep -q local.toml && echo ESCAPED: listed a hidden file; \
          ln -s ../app/main.py config/link && echo ESCAPED: linked out of the mount; \
@@ -426,8 +431,8 @@ target = "/mnt/guides"
 
     for name in [
         ".vscode/tasks.json",
-        ".husky/pre-commit",
         "docs/guides/start.md",
+        "tools/hooks/pre-commit",
     ] {
         let content = std::fs::read_to_string(project.join(name)).unwrap();
         assert_eq!(content, "unchanged", "{name}");
@@ -436,20 +441,28 @@ target = "/mnt/guides"
 }
 
 /// `/secrets` means the project's own folder, also in a mount of the
-/// directory above it.
+/// directory above it, and the project's git hooks stay read-only there.
 #[test]
-fn guest_cannot_read_hidden_files_in_a_mount_of_the_directory_above() {
+fn guest_cannot_get_around_the_rules_in_a_mount_of_the_directory_above() {
     let sandbox = Sandbox::new("test");
     sandbox.write("project/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
     sandbox.write("project/secrets/key", "hidden-value-1");
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["config", "core.hooksPath", ".githooks"]);
+    sandbox.write("project/.githooks/pre-commit", "unchanged");
     let mount = format!("{}:/mnt", sandbox.path("").display());
 
     sandbox.attempt(
         &["-m", &mount],
-        "test -e /mnt/project/redan.toml || echo ESCAPED: the project is missing; \
-         grep -q hidden-value /mnt/project/secrets/key && echo ESCAPED: read a hidden file",
+        "cd /mnt/project; \
+         test -e redan.toml || echo ESCAPED: the project is missing; \
+         echo changed > .githooks/pre-commit; \
+         grep -q hidden-value secrets/key && echo ESCAPED: read a hidden file",
         &[],
     );
+
+    let hook = std::fs::read_to_string(sandbox.path("project/.githooks/pre-commit")).unwrap();
+    assert_eq!(hook, "unchanged");
 }
 
 /// Your own `[files]` rules apply in a project that ships its own

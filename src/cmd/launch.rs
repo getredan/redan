@@ -788,6 +788,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mount_of_a_hidden_folder_is_refused_however_you_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(project.join("app/secrets/keys")).unwrap();
+        std::fs::create_dir(project.join("docs")).unwrap();
+        std::os::unix::fs::symlink("app/secrets", project.join("link")).unwrap();
+        let refused = |source: &str| {
+            let request = cmd::exec::LaunchRequest {
+                project: project.clone(),
+                hide: vec!["secrets".into()],
+                mount_specs: vec![format!("{}:/mnt", project.join(source).display())],
+                ..cmd::exec::LaunchRequest::default()
+            };
+            refuse_hidden_mounts(&request).is_err()
+        };
+
+        for source in [
+            "app/secrets",
+            "app/secrets/keys",
+            "docs/../app/secrets",
+            "link",
+        ] {
+            assert!(refused(source), "{source}");
+        }
+        assert!(!refused("docs"));
+    }
+
+    #[test]
     fn hosts_from_your_flags_the_config_claude_and_secrets_add_up() {
         let base = Base::plain(config::Config {
             image: Some("i".into()),
@@ -802,10 +830,9 @@ mod tests {
             ..ExecArgs::default()
         };
         let facts = Facts {
-            cwd: "/home/you/project".into(),
             claude_hosts: vec!["claude.example".into()],
             cli_secrets: vec!["TOKEN=t:secret.example".into()],
-            terminal: false,
+            ..facts()
         };
 
         let request = plan(base, args, facts, images).unwrap().request;

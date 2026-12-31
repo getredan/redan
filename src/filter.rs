@@ -125,11 +125,11 @@ pub fn builtin_read_only() -> Vec<String> {
     patterns
 }
 
-/// Hide and read-only rules, as gitignore-style patterns relative to
-/// [`FilterConfig::base`].
+/// Hide and read-only rules, as gitignore-style patterns relative to the
+/// base directory, see [`base_and_root`].
 ///
 /// A pattern without a `/`, or with one only at the end, matches at any
-/// depth. Any other pattern is anchored at the root, and a leading `/` only
+/// depth. Any other pattern is anchored at the base, and a leading `/` only
 /// makes that explicit. `*` doesn't cross a `/`, `**` does, and a pattern also
 /// covers everything below what it matches. A read-only pattern starting
 /// with `!` makes what it matches writable again.
@@ -151,6 +151,21 @@ fn base_glob(pattern: &str) -> String {
         Some(anchored) => anchored.to_string(),
         None if trimmed.contains('/') => trimmed.to_string(),
         None => format!("**/{trimmed}"),
+    }
+}
+
+/// The directory that patterns for `project` are relative to in a mount of
+/// `source`, and where the mount is below it.
+///
+/// A mount inside the project goes by the project's paths, so a rule for
+/// `docs/api` works in a mount of `docs` too. Any other mount goes by its own
+/// paths, and [`reanchor`] rewrites the patterns if the project is below it.
+/// Both paths have to be without links.
+#[must_use]
+pub fn base_and_root<'a>(source: &'a Path, project: &'a Path) -> (&'a Path, &'a Path) {
+    match source.strip_prefix(project) {
+        Ok(root) => (project, root),
+        Err(_) => (source, Path::new("")),
     }
 }
 
@@ -253,13 +268,13 @@ impl Rules {
         })
     }
 
-    /// Whether `path`, relative to the root, is hidden.
+    /// Whether `path`, relative to the base, is hidden.
     #[must_use]
     pub fn hidden(&self, path: &str) -> bool {
         self.hide.is_match(path)
     }
 
-    /// Whether `path`, relative to the root, is read-only.
+    /// Whether `path`, relative to the base, is read-only.
     #[must_use]
     pub fn read_only(&self, path: &str) -> bool {
         self.read_only.is_match(path) && !self.writable.is_match(path)
@@ -278,10 +293,9 @@ impl Rules {
 pub struct FilterConfig {
     /// The mounted directory on the host.
     pub source: PathBuf,
-    /// The directory that `hide` and `read_only` are relative to: `source`
-    /// or a directory above it. A second mount of the project's `docs` has
-    /// the project here, so a rule for `docs/api` works in both mounts.
-    pub base: PathBuf,
+    /// Where `source` is below the directory that `hide` and `read_only` are
+    /// relative to, see [`base_and_root`]. Empty if it's that directory.
+    pub root: String,
     /// Where the filtered view is mounted, for libkrun to share.
     pub mountpoint: PathBuf,
     pub hide: Vec<String>,
@@ -306,13 +320,6 @@ const THREADS: usize = 4;
 /// opened, or the source can't be served or mounted.
 pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> {
     let rules = Rules::new(&config.hide, &config.read_only)?;
-    let root = config.source.strip_prefix(&config.base).map_err(|_| {
-        format!(
-            "{} isn't inside {}",
-            config.source.display(),
-            config.base.display()
-        )
-    })?;
     let audit_log = match &config.audit_log {
         Some(path) => Some(
             crate::audit::open(path)
@@ -334,7 +341,7 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
     let server = Arc::new(Server::new(Filter::new(
         passthrough,
         rules,
-        root.to_string_lossy().into_owned(),
+        config.root.clone(),
         audit_log,
     )));
 
@@ -367,8 +374,8 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
     Ok(())
 }
 
-/// A path the kernel knows an inode by, relative to [`FilterConfig::base`],
-/// and how many lookups it holds on it.
+/// A path the kernel knows an inode by, as the rules see it, and how many
+/// lookups it holds on it.
 struct Known {
     path: String,
     lookups: u64,
@@ -378,7 +385,7 @@ struct Known {
 pub struct Filter<F> {
     inner: F,
     rules: Rules,
-    /// The path of the share's own root, `""` if the rules are relative to it.
+    /// The mount's own path as the rules see it, see [`FilterConfig::root`].
     root: String,
     known: RwLock<HashMap<u64, Known>>,
     audit_log: AuditLog,
@@ -548,12 +555,8 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
             self.report(path, "symlink", "read_only");
             return Err(err(libc::EACCES));
         }
-        match link_target(path, target) {
-            Some(resolved)
-                if Path::new(&resolved).starts_with(&self.root)
-                    && !self.rules.hidden(&resolved)
-                    && !self.rules.read_only(&resolved) =>
-            {
+        match link_target(path, target, &self.root) {
+            Some(resolved) if !self.rules.hidden(&resolved) && !self.rules.read_only(&resolved) => {
                 Ok(())
             }
             _ => {
@@ -565,9 +568,9 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
 }
 
 /// Where a symlink at `path` to `target` points, relative to the same directory
-/// as `path`. `None` for a target that isn't UTF-8, is absolute or climbs out
-/// of that directory.
-fn link_target(path: &str, target: &CStr) -> Option<String> {
+/// as `path`. `None` for a target that isn't UTF-8, is absolute or leaves the
+/// mount at `root`.
+fn link_target(path: &str, target: &CStr, root: &str) -> Option<String> {
     let target = target.to_str().ok()?;
     if target.starts_with('/') {
         return None;
@@ -583,7 +586,12 @@ fn link_target(path: &str, target: &CStr) -> Option<String> {
             name => parts.push(name),
         }
     }
-    Some(parts.join("/"))
+    let resolved = parts.join("/");
+    // `Path` compares whole names, so `config2` isn't inside `config`.
+    if !Path::new(&resolved).starts_with(root) {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// Whether `path` is inside a `.git` directory.
@@ -1154,11 +1162,46 @@ mod tests {
     fn patterns_only_change_for_a_base_above_the_project() {
         let patterns = ["/secrets".to_string(), ".env".to_string()];
         let project = Path::new("/home/you/app/web");
-        let reanchor = |base: &str| reanchor(&patterns, project, Path::new(base));
+        let seen_from = |base: &str| reanchor(&patterns, project, Path::new(base));
 
-        assert_eq!(reanchor("/home/you/app"), ["/web/secrets", ".env"]);
-        assert_eq!(reanchor("/home/you/app/web"), patterns);
-        assert_eq!(reanchor("/home/you/other"), patterns);
+        assert_eq!(seen_from("/home/you/app"), ["/web/secrets", ".env"]);
+        assert_eq!(seen_from("/home/you/app/web"), patterns);
+        assert_eq!(seen_from("/home/you/other"), patterns);
+    }
+
+    #[test]
+    fn a_mount_inside_the_project_goes_by_the_projects_paths() {
+        let project = Path::new("/home/you/app");
+        for (source, base, root) in [
+            ("/home/you/app", "/home/you/app", ""),
+            ("/home/you/app/docs", "/home/you/app", "docs"),
+            ("/home/you", "/home/you", ""),
+            ("/home/you/app2", "/home/you/app2", ""),
+        ] {
+            assert_eq!(
+                base_and_root(Path::new(source), project),
+                (Path::new(base), Path::new(root)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_that_leaves_the_mount_has_no_target() {
+        for (target, resolved) in [
+            (c"b.toml", Some("config/b.toml")),
+            (c"../config/b.toml", Some("config/b.toml")),
+            (c"../app/main.py", None),
+            (c"../config2/b.toml", None),
+            (c"../../etc/passwd", None),
+            (c"/etc/passwd", None),
+        ] {
+            assert_eq!(
+                link_target("config/link", target, "config").as_deref(),
+                resolved,
+                "{target:?}"
+            );
+        }
     }
 
     /// The built-in list isn't rewritten when a policy mounts the whole

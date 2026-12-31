@@ -161,11 +161,10 @@ pub(crate) fn apply(
     Ok(())
 }
 
-/// Make the whole git checkout around the request's project its project, with
-/// the `[files]` rules that needs. Refuses a checkout the policy protects, one
-/// redan can't reason about, or a mount outside it.
-///
-/// A detached session's daemon does this again, which changes nothing more.
+/// Widen `request` from the directory you started in to the whole git checkout
+/// around it: its mount, its `project` and its `[files]` rules. Refuses a
+/// checkout the policy protects, one redan can't reason about, or a mount
+/// outside it.
 fn mount_checkout(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> Result<(), String> {
     let refuse = |why: String| {
         Err(format!(
@@ -173,52 +172,52 @@ fn mount_checkout(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> 
             loaded.path.display()
         ))
     };
-    let project = match redan::project::find(&request.project, Some(dirs.home())) {
-        Ok(project) => project,
+    let checkout = match redan::project::find(&request.project, Some(dirs.home())) {
+        Ok(checkout) => checkout,
         Err(why) => return refuse(why),
     };
     let protected = redan::policy::protected_remotes(&loaded.policy.protected)?;
-    for remote in &project.remotes {
+    for remote in &checkout.remotes {
         if protected.is_match(remote) {
             return refuse(format!("its remote {remote} is protected"));
         }
     }
     for path in &loaded.policy.protected.paths {
         let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-        if project.toplevel.starts_with(&path) || path.starts_with(&project.toplevel) {
+        if checkout.toplevel.starts_with(&path) || path.starts_with(&checkout.toplevel) {
             return refuse(format!("{} is protected", path.display()));
         }
+    }
+    if !request.project.starts_with(&checkout.toplevel) {
+        return refuse(format!(
+            "{} isn't inside {}",
+            request.project.display(),
+            checkout.toplevel.display()
+        ));
     }
     for spec in &mut request.mount_specs {
         let mut mount = redan::spec::MountSpec::parse(spec);
         let source =
             std::fs::canonicalize(&mount.host).unwrap_or_else(|_| mount.host.clone().into());
         if source == request.project {
-            mount.host = project.toplevel.display().to_string();
+            mount.host = checkout.toplevel.display().to_string();
             *spec = mount.to_string();
-        } else if !source.starts_with(&project.toplevel) {
+        } else if !source.starts_with(&checkout.toplevel) {
             return refuse(format!(
                 "the mount {} is outside {}",
                 mount.host,
-                project.toplevel.display()
+                checkout.toplevel.display()
             ));
         }
     }
-    if !request.project.starts_with(&project.toplevel) {
-        return refuse(format!(
-            "{} isn't inside {}",
-            request.project.display(),
-            project.toplevel.display()
-        ));
-    }
-    request.hide = reanchor(&request.hide, &request.project, &project.toplevel);
-    request.read_only = reanchor(&request.read_only, &request.project, &project.toplevel);
-    request.project.clone_from(&project.toplevel);
+    request.hide = reanchor(&request.hide, &request.project, &checkout.toplevel);
+    request.read_only = reanchor(&request.read_only, &request.project, &checkout.toplevel);
+    request.project.clone_from(&checkout.toplevel);
     // You may have started in a subdirectory, whose config is the only one
     // `launch` read.
-    let checkout = redan::config::files_rules(&project.toplevel.join("redan.toml"))?;
-    add_missing(&mut request.hide, &checkout.hide);
-    add_missing(&mut request.read_only, &checkout.read_only);
+    let rules = redan::config::files_rules(&checkout.toplevel.join("redan.toml"))?;
+    add_missing(&mut request.hide, &rules.hide);
+    add_missing(&mut request.read_only, &rules.read_only);
     Ok(())
 }
 

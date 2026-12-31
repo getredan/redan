@@ -320,8 +320,9 @@ The patterns work like `.gitignore`: one without a `/` matches at any
 depth, one with a `/` starts at the directory you run redan in, and each
 covers everything below it. They apply in every mount, so mounting `docs` a
 second time under another path doesn't make it writable, and redan refuses to
-mount a hidden folder. In a mount from outside your directory, a pattern with
-a `/` starts at the top of that mount.
+mount a hidden folder. If you mount the directory above yours, `/secrets`
+still means the one in your directory. In a mount from anywhere else, a
+pattern with a `/` starts at the top of that mount.
 
 Hidden files look like they don't exist, even ones you create while the
 session runs. Every layer's rules apply, and redan prints the hidden patterns
