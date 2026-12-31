@@ -836,27 +836,28 @@ fn a_git_config_that_git_cannot_read_stops_the_session() {
     sandbox.git(&["init", "-q"]);
     sandbox.write("project/.git/config", "[core\n");
     let mount = format!("{}:/workspace", sandbox.path("project").display());
+    let args = [
+        "exec",
+        "--image",
+        "test",
+        "-m",
+        &mount,
+        "-c",
+        "echo started",
+    ];
 
-    let out = sandbox.redan(
-        &[
-            "exec",
-            "--image",
-            "test",
-            "-m",
-            &mount,
-            "-c",
-            "echo started",
-        ],
-        &[],
-    );
-
-    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
-    assert!(out.stdout.is_empty(), "{}", sandbox.explain(&out));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("bad config line 1"),
-        "{}",
-        sandbox.explain(&out)
-    );
+    for out in [
+        sandbox.redan(&args, &[]),
+        sandbox.redan(&[&args[..], &["--detach"]].concat(), &[]),
+    ] {
+        assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+        assert!(out.stdout.is_empty(), "{}", sandbox.explain(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bad config line 1"),
+            "{}",
+            sandbox.explain(&out)
+        );
+    }
 }
 
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks

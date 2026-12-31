@@ -225,20 +225,15 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // relative paths) instead of in `/`.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     let mut workdir: Option<(usize, String)> = None;
-    let mut mounts: Vec<(MountSpec, PathBuf)> = Vec::new();
-    for spec in &cfg.mount_specs {
-        let mount = check_mount(spec)?;
-        let source = std::fs::canonicalize(&mount.host)
-            .map_err(|e| Failure::from(format!("error: cannot resolve {}: {e}", mount.host)))?;
-        mounts.push((mount, source));
-    }
-    let git_paths = git_paths(&cfg.project, &mounts)?;
-    for (i, (mount, source)) in mounts.into_iter().enumerate() {
+    let git_paths = git_paths(cfg)?;
+    for (i, spec) in cfg.mount_specs.iter().enumerate() {
         let MountSpec {
             host: host_path,
             guest: guest_path,
             read_only,
-        } = mount;
+        } = check_mount(spec)?;
+        let source = std::fs::canonicalize(&host_path)
+            .map_err(|e| Failure::from(format!("error: cannot resolve {host_path}: {e}")))?;
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
         if let Some(cwd) = &cwd
@@ -620,17 +615,21 @@ fn invalid_secret(spec: &str, e: &str) -> Failure {
 /// What decides which programs host git runs in your project and in every
 /// mount. A repository can keep its hooks in another one, so each mount needs
 /// the paths of all of them.
-fn git_paths(project: &Path, mounts: &[(MountSpec, PathBuf)]) -> Result<Vec<PathBuf>, Failure> {
-    if mounts.is_empty() {
+pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
+    // Without a mount, the guest can't change any of them.
+    if cfg.mount_specs.is_empty() {
         return Ok(Vec::new());
     }
-    let mut paths = redan::git::protected_paths(project)?;
-    for (_, source) in mounts {
-        if source != project {
-            paths.extend(redan::git::protected_paths(source)?);
+    let mut dirs = vec![cfg.project.clone()];
+    for spec in &cfg.mount_specs {
+        let host = check_mount(spec)?.host;
+        let source = std::fs::canonicalize(&host)
+            .map_err(|e| Failure::from(format!("error: cannot resolve {host}: {e}")))?;
+        if !dirs.contains(&source) {
+            dirs.push(source);
         }
     }
-    Ok(paths)
+    Ok(redan::git::protected_paths(&dirs)?)
 }
 
 /// The mount `spec` names, if its guest path is one redan allows and its

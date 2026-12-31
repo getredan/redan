@@ -251,6 +251,9 @@ fn launch(
     }
     cmd::session::remove_leftover_guest_shares(dirs);
     if mode == LaunchMode::Detached {
+        // The session reads git's config itself. If that doesn't work, it should
+        // fail in your terminal and not in its log.
+        cmd::exec::git_paths(&request)?;
         cmd::daemon::spawn(&request, dirs)?;
         Ok(0)
     } else {

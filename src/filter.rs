@@ -115,14 +115,13 @@ const GIT_WRITES: &[&str] = &[
     "gc.log",
 ];
 
-/// What decides in a git directory which programs git runs, for one with
-/// another name than `.git`. Everything else in it stays writable, since the
-/// worktrees of a bare repository can be right inside it.
+/// What decides in a git directory which programs git runs, apart from its
+/// `hooks`, for one with another name than `.git`. Everything else in it stays
+/// writable, since the worktrees of a bare repository can be right inside it.
 pub(crate) const GIT_DIR_CONFIG: &[&str] = &[
     "commondir",
     "config",
     "config.worktree",
-    "hooks",
     "info",
     "modules",
     "rebase-apply",
@@ -230,7 +229,10 @@ fn reanchor_pattern(pattern: &str, dir: &Path) -> String {
 }
 
 /// The patterns for absolute `paths` in a mount whose rules start at `base`.
-/// Leaves out what's outside it. None of the paths may go through a link.
+/// Leaves out what's outside it.
+///
+/// None of the paths may go through a link. One like `web/..` matches nothing,
+/// but it keeps `web` from being replaced.
 #[must_use]
 pub fn patterns_for_paths(paths: &[PathBuf], base: &Path) -> Vec<String> {
     let mut patterns = Vec::new();

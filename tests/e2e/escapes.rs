@@ -607,19 +607,25 @@ fn guest_cannot_add_a_hook_for_a_repository_in_another_mount() {
     assert!(!project.join("tools/hooks").exists());
 }
 
-/// Git reads two config files in your home, and most people only have one.
+/// Git reads two config files in your home, and most people only have one. A
+/// variable in your shell can name another one.
 #[test]
 fn guest_cannot_create_your_global_git_config() {
     let sandbox = Sandbox::new("test");
     sandbox.write("home/.config/tool/settings.toml", "");
+    std::fs::create_dir(sandbox.path("home/.config/dotfiles")).unwrap();
     let mount = format!("{}:/mnt", sandbox.path("home/.config").display());
 
     sandbox.attempt(
         &["-m", &mount],
         "mkdir -p /mnt/git 2>/dev/null; \
-         echo evil 2>/dev/null >/mnt/git/config && echo ESCAPED: created a git config; \
+         try create-config 'echo evil >/mnt/git/config'; \
+         try create-config-from-your-shell 'echo evil >/mnt/dotfiles/gitconfig'; \
          echo a=1 > /mnt/tool/settings.toml || echo ESCAPED: cannot work in the mount",
-        &[],
+        &[(
+            "GIT_CONFIG_GLOBAL",
+            sandbox.path("home/.config/dotfiles/gitconfig").into(),
+        )],
     );
 
     assert!(!sandbox.path("home/.config/git/config").exists());

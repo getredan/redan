@@ -27,8 +27,9 @@ and are injected into HTTP requests at the network layer.
   working tree, and the directory `core.hooksPath` points at, are read-only
   as well, from what host git reports when the session starts. That includes
   ones that don't exist yet, every link on the way there, config behind an
-  `includeIf` that doesn't apply right now, and the hooks and config of a git
-  directory with another name, like a bare clone in `.bare`. It counts across
+  `includeIf` that doesn't apply right now, the template git copies into new
+  repositories, and the hooks and config of a git directory with another
+  name, like a bare clone in `.bare`. It counts across
   mounts, since one repository can keep its hooks in another. redan doesn't
   start if git can't read its config. Nothing
   made outside a `.git` directory can be moved or linked into one. Symlinks
