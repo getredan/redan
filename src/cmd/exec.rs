@@ -45,6 +45,8 @@ pub(crate) struct LaunchRequest {
     pub interactive: bool,
     pub timeout_secs: u64,
     pub secret_specs: Vec<String>,
+    /// Every host the guest may reach, including the ones `secret_specs` are
+    /// bound to.
     pub allow_host_specs: Vec<String>,
     /// The allowlist entries you or an agent profile named, on the command
     /// line, in your own config or in the profile. Only these may reach a
@@ -74,9 +76,6 @@ pub(crate) struct LaunchRequest {
     pub ssh: bool,
     /// Refuse git pushes over HTTPS to every host.
     pub deny_git_push: bool,
-    /// An admin policy's ceiling: allowlist entries outside it are dropped,
-    /// whatever added them.
-    pub host_ceiling: Option<redan::policy::NetworkPolicy>,
 }
 
 /// Run `cfg` as session `session_id` until its guest exits, with redan's logs
@@ -193,29 +192,11 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     {
         None
     } else {
-        let mut hosts: Vec<String> = cfg
+        let hosts: Vec<String> = cfg
             .allow_host_specs
             .iter()
             .map(|host| host.to_ascii_lowercase())
             .collect();
-        // Include secret hosts automatically
-        for s in &secrets {
-            for h in s.allowed_hosts() {
-                let lower = h.to_ascii_lowercase();
-                if !hosts.contains(&lower) {
-                    hosts.push(lower);
-                }
-            }
-        }
-        if let Some(ceiling) = &cfg.host_ceiling {
-            hosts.retain(|host| {
-                let covered = ceiling.covers(host);
-                if !covered {
-                    eprintln!("warning: not allowing {host}: the admin policy's [network] allow doesn't cover it");
-                }
-                covered
-            });
-        }
         if hosts.is_empty() {
             log::info!("network: default-deny (no hosts allowed)");
         } else {
@@ -280,11 +261,6 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         ));
         filters.push(filter);
         guest_mounts.push((tag, guest_path, read_only));
-    }
-    if !filters.is_empty() && !cfg.hide.is_empty() {
-        // A test that imports a hidden module fails in the guest with an
-        // error that doesn't mention redan, so say what's hidden up front.
-        eprintln!("hiding from the guest: {}", cfg.hide.join(", "));
     }
 
     // Validate run_as username before interpolating into shell commands
@@ -483,12 +459,6 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
 
     let mut forwards = parse_forwards(&cfg.forward_specs)?;
     for fwd in &forwards {
-        if fwd.host_port < 1024 {
-            log::warn!(
-                "forwarding to privileged host port {}; make sure this is intentional",
-                fwd.host_port
-            );
-        }
         log::info!(
             "forward: :{} -> 127.0.0.1:{}",
             fwd.guest_port,
@@ -660,7 +630,7 @@ fn check_mount(spec: &str) -> Result<MountSpec, Failure> {
 }
 
 /// The forwards `specs` name, each guest port at most once.
-fn parse_forwards(specs: &[String]) -> Result<Vec<ForwardSpec>, Failure> {
+pub(crate) fn parse_forwards(specs: &[String]) -> Result<Vec<ForwardSpec>, Failure> {
     let mut forwards: Vec<ForwardSpec> = Vec::new();
     for spec in specs {
         let fwd: ForwardSpec = spec

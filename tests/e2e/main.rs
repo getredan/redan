@@ -536,6 +536,26 @@ fn your_terminal_works_after_a_timeout_with_input_from_a_file() {
     }
 }
 
+/// `[files]` applies without asking you, so a cloned project could otherwise
+/// use a pattern to hide or fake lines in your terminal.
+#[test]
+fn control_characters_in_hidden_patterns_are_escaped() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "[mount.workspace]\nsource = \".\"\n[files]\nhide = [\"a\\u001b]0;b\\u0007\"]\n",
+    );
+
+    let out = sandbox.redan(&["exec", "--image", "test", "-c", "true"], &[]);
+
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("hiding from the guest: a\\u{1b}]0;b\\u{7}\n"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// `image import --force` checks its source before it removes the image it
 /// would replace, so leaving out `--from` keeps the image.
 #[test]

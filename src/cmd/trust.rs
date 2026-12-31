@@ -132,7 +132,7 @@ fn describe_all(caps: &[Capability]) -> Vec<String> {
 
 /// `line` with every control character and bidi override written as its
 /// Rust escape, like `\u{1b}`.
-fn escape_controls(line: &str) -> String {
+pub(crate) fn escape_controls(line: &str) -> String {
     let mut escaped = String::with_capacity(line.len());
     for c in line.chars() {
         let bidi = matches!(

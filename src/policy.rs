@@ -11,7 +11,7 @@ use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 /// Where the policy lives. It's fixed, since an env var or flag that could
 /// point elsewhere could point at a missing file, which means no policy.
@@ -85,7 +85,7 @@ pub struct AgentsPolicy {
 }
 
 /// `[network]`: the ceiling for every session's allowlist and forwards.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
     /// Hostnames and `*.domain` patterns a session may reach. Nothing else

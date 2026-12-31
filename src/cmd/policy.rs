@@ -132,6 +132,16 @@ pub(crate) fn apply(
             loaded.path.display()
         )
     })?;
+    // This covers the hosts of secrets too, `plan` put them on the list.
+    request.allow_host_specs.retain(|host| {
+        let covered = loaded.policy.network.covers(host);
+        if !covered {
+            eprintln!(
+                "warning: not allowing {host}: the admin policy's [network] allow doesn't cover it"
+            );
+        }
+        covered
+    });
     request.forward_specs.retain(|spec| {
         let allowed = forward_allowed(loaded, spec);
         if !allowed {
@@ -142,7 +152,6 @@ pub(crate) fn apply(
         allowed
     });
     check_project(loaded, request, dirs)?;
-    request.host_ceiling = Some(loaded.policy.network.clone());
     request.ssh = false;
     request.deny_git_push = true;
     for pattern in &loaded.policy.files.hide {
