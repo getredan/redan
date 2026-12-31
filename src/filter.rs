@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -70,7 +70,7 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     ".mise.toml",
     ".mise.*.toml",
     "**/.mise/",
-    "/mise/config.toml",
+    "**/mise/config.toml",
     "**/.config/mise/",
     "**/.config/mise.toml",
 ];
@@ -150,6 +150,27 @@ fn base_glob(pattern: &str) -> String {
         None if trimmed.contains('/') => trimmed.to_string(),
         None => format!("**/{trimmed}"),
     }
+}
+
+/// `pattern` from a share of the directory `below`, for a share of a directory
+/// further up: `/secrets` from `web` is `/web/secrets` there. `None` if it
+/// matches at any depth, since it then covers `below` as it is.
+#[must_use]
+pub fn reanchor(pattern: &str, below: &Path) -> Option<String> {
+    let glob = base_glob(pattern);
+    if glob.starts_with("**/") {
+        return None;
+    }
+    Some(format!("/{}/{glob}", escape_path(below)))
+}
+
+/// `path` as part of a pattern that only matches this path. A directory can
+/// have a name like `[slug]`, which would match other names.
+#[must_use]
+pub fn escape_path(path: &Path) -> String {
+    // `globset::escape` leaves backslashes alone.
+    let path = path.to_string_lossy().replace('\\', r"\\");
+    globset::escape(&path)
 }
 
 /// A set of `(pattern, glob)` pairs. Errors name the pattern as you wrote it.
@@ -1069,6 +1090,31 @@ mod tests {
     }
 
     #[test]
+    fn a_reanchored_pattern_covers_the_same_path_from_further_up() {
+        for below in ["web", "packages/web", "app/[slug]", "{{name}}", r"a\b*"] {
+            for pattern in ["/secrets", "secrets/", "/secrets/", "config/*.toml"] {
+                let from_below = rules(&[pattern], &[]);
+                let moved = reanchor(pattern, Path::new(below));
+                let from_above = rules(&[moved.as_deref().unwrap_or(pattern)], &[]);
+                for path in ["secrets/key", "config/local.toml", "src/main.rs"] {
+                    assert_eq!(
+                        from_above.hidden(&format!("{below}/{path}")),
+                        from_below.hidden(path),
+                        "{pattern} from {below} on {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_for_any_depth_is_not_reanchored() {
+        for pattern in [".env", "secrets/", "**/local/key"] {
+            assert_eq!(reanchor(pattern, Path::new("web")), None, "{pattern}");
+        }
+    }
+
+    #[test]
     fn star_stays_in_one_directory_and_double_star_does_not() {
         let rules = rules(&[".venv/lib/python*/site-packages/internal"], &[]);
         assert!(rules.hidden(".venv/lib/python3.13/site-packages/internal/__init__.py"));
@@ -1116,6 +1162,7 @@ mod tests {
             ".claude/hooks/check.sh",
             "lefthook.yml",
             "mise/config.toml",
+            "web/mise/config.toml",
             ".mise/config.toml",
             ".envrc",
             "web/.envrc",

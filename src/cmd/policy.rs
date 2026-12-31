@@ -1,6 +1,8 @@
 //! Loading the admin policy ([`redan::policy`]) and applying it to a
 //! session before anything runs.
 
+use std::path::Path;
+
 use redan::dirs::Dirs;
 use redan::policy::Loaded;
 
@@ -154,17 +156,18 @@ pub(crate) fn apply(
     check_project(loaded, request, dirs)?;
     request.ssh = false;
     request.deny_git_push = true;
-    for pattern in &loaded.policy.files.hide {
-        if !request.hide.contains(pattern) {
-            request.hide.push(pattern.clone());
-        }
-    }
-    for pattern in &loaded.policy.files.read_only {
-        if !request.read_only.contains(pattern) {
-            request.read_only.push(pattern.clone());
-        }
-    }
+    add_missing(&mut request.hide, &loaded.policy.files.hide);
+    add_missing(&mut request.read_only, &loaded.policy.files.read_only);
     Ok(())
+}
+
+/// Add the patterns of `more` that `patterns` doesn't have yet.
+fn add_missing(patterns: &mut Vec<String>, more: &[String]) {
+    for pattern in more {
+        if !patterns.contains(pattern) {
+            patterns.push(pattern.clone());
+        }
+    }
 }
 
 /// Mount the whole git checkout you started in, not only the directory, and
@@ -196,6 +199,7 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
             return refuse(format!("{} is protected", path.display()));
         }
     }
+    let mut widened = false;
     for spec in &mut request.mount_specs {
         let mut mount = redan::spec::MountSpec::parse(spec);
         let source =
@@ -203,6 +207,7 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
         if source == cwd {
             mount.host = project.toplevel.display().to_string();
             *spec = mount.to_string();
+            widened = project.toplevel != cwd;
         } else if !source.starts_with(&project.toplevel) {
             return refuse(format!(
                 "the mount {} is outside {}",
@@ -211,6 +216,39 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
             ));
         }
     }
+    if widened {
+        widen_files_rules(request, &cwd, &project.toplevel)?;
+    }
+    Ok(())
+}
+
+/// Fit the `[files]` rules to a mount of the checkout at `toplevel` instead of
+/// your directory `cwd`: patterns anchored at the mount cover the same paths
+/// in your directory as before, and the rules of the checkout's own
+/// `redan.toml` count too. Rules are only added, since the request can have
+/// other mounts they apply to.
+fn widen_files_rules(
+    request: &mut LaunchRequest,
+    cwd: &Path,
+    toplevel: &Path,
+) -> Result<(), String> {
+    let below = cwd.strip_prefix(toplevel).map_err(|_| {
+        format!(
+            "the repository root {} isn't above {}",
+            toplevel.display(),
+            cwd.display()
+        )
+    })?;
+    for patterns in [&mut request.hide, &mut request.read_only] {
+        let in_your_directory: Vec<String> = patterns
+            .iter()
+            .filter_map(|pattern| redan::filter::reanchor(pattern, below))
+            .collect();
+        add_missing(patterns, &in_your_directory);
+    }
+    let checkout = redan::config::files_rules(&toplevel.join("redan.toml"))?;
+    add_missing(&mut request.hide, &checkout.hide);
+    add_missing(&mut request.read_only, &checkout.read_only);
     Ok(())
 }
 

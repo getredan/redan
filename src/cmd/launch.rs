@@ -321,26 +321,6 @@ const DEFAULT_TIMEOUT_SECS: u64 = 3600;
 /// How old an image gets before a launch suggests `redan image update`.
 const STALE_IMAGE_DAYS: u64 = 30;
 
-/// Refuse `[files]` rules that would make a protected path writable or
-/// don't parse.
-fn check_files(files: &config::FilesConfig) -> Result<(), Failure> {
-    if let Some(pattern) = files
-        .hide
-        .iter()
-        .chain(&files.read_only)
-        .find(|pattern| pattern.starts_with('!'))
-    {
-        return Err(Failure::from(format!(
-            "error: [files] patterns can't start with `!`, since that would make a path redan \
-             keeps read-only writable: {pattern:?}"
-        )));
-    }
-    if let Err(e) = redan::filter::Rules::new(&files.hide, &files.read_only) {
-        return Err(Failure::from(format!("error: [files] has an {e}")));
-    }
-    Ok(())
-}
-
 /// The rootfs a session boots: the image `image_name` names, looked up with
 /// `image`, or the `rootfs` path. A stale image adds to `warnings`.
 fn rootfs_for(
@@ -420,7 +400,9 @@ fn plan(
             return Err(Failure::from(format!("error: {e}")));
         }
     }
-    check_files(&cfg.files)?;
+    cfg.files
+        .check()
+        .map_err(|e| Failure::from(format!("error: {e}")))?;
 
     let mut forwards = args.forwards;
     forwards.extend(cfg.network.forward.clone());

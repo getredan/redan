@@ -79,6 +79,28 @@ impl FilesConfig {
             read_only: union(self.read_only, other.read_only),
         }
     }
+
+    /// Refuse rules that would make a protected path writable or don't parse.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the pattern.
+    pub fn check(&self) -> Result<(), String> {
+        if let Some(pattern) = self
+            .hide
+            .iter()
+            .chain(&self.read_only)
+            .find(|pattern| pattern.starts_with('!'))
+        {
+            return Err(format!(
+                "[files] patterns can't start with `!`, since that would make a path redan keeps \
+                 read-only writable: {pattern:?}"
+            ));
+        }
+        crate::filter::Rules::new(&self.hide, &self.read_only)
+            .map_err(|e| format!("[files] has an {e}"))?;
+        Ok(())
+    }
 }
 
 /// `first` with each entry of `more` it doesn't have yet added at the end.
@@ -364,18 +386,36 @@ pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
 /// project's `redan.toml` replaces your user config otherwise, and your own
 /// rules must still apply in it.
 fn with_user_files(mut config: Config, user: &Path) -> Result<Config, String> {
+    let user_files = files_rules(user).map_err(|e| format!("error: {e}"))?;
+    config.files = user_files.merge(config.files);
+    Ok(config)
+}
+
+/// Only the `[files]` rules of the config at `path`, none if there's no such
+/// file. They need no trust, since a rule only takes access away.
+///
+/// # Errors
+///
+/// Returns a message naming the file if it can't be read or parsed, or a rule
+/// in it fails [`FilesConfig::check`].
+pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
     #[derive(Deserialize)]
-    struct UserFiles {
+    struct OnlyFiles {
         #[serde(default)]
         files: FilesConfig,
     }
-    let Ok(content) = std::fs::read_to_string(user) else {
-        return Ok(config);
-    };
-    let user_files: UserFiles = toml::from_str(&content)
-        .map_err(|e| format!("error: failed to parse {}: {e}", user.display()))?;
-    config.files = user_files.files.merge(config.files);
-    Ok(config)
+    if !path.is_file() {
+        return Ok(FilesConfig::default());
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let config: OnlyFiles =
+        toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    config
+        .files
+        .check()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(config.files)
 }
 
 /// Warn if a file containing secrets is readable by other users.
@@ -497,6 +537,30 @@ target = "/workspace"
 
         assert_eq!(merged.files.hide, [".env", "*.key"]);
         assert!(merged.image.is_none());
+    }
+
+    #[test]
+    fn files_rules_that_cannot_be_used_name_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redan.toml");
+        assert_eq!(files_rules(&path), Ok(FilesConfig::default()));
+
+        for (content, error) in [
+            (&b"[files"[..], "failed to parse"),
+            (
+                b"[files]\nhide = [\"a[\"]",
+                "[files] has an invalid pattern",
+            ),
+            (b"[files]\nread_only = [\"!.git\"]", "can't start with `!`"),
+            (b"# \xff", "cannot read"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+
+            let refused = files_rules(&path).unwrap_err();
+
+            assert!(refused.contains(error), "{refused}");
+            assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+        }
     }
 
     #[test]

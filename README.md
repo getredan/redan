@@ -404,7 +404,10 @@ With a policy in place:
   and closes the guest's port 22
 - its `[files]` rules apply on top of every project's
 - the session mounts the git checkout you're in as a whole, and starts the
-  guest in your directory inside it. It refuses to start outside a
+  guest in your directory inside it. If that's a subdirectory, the `[files]`
+  rules in the checkout's top-level `redan.toml` apply too, and a pattern
+  like `/secrets` from your own config covers the one in your directory as
+  well as the one at the top. It refuses to start outside a
   repository, in a repository at your home or `/`, in a worktree, in a
   directory that holds another checkout, and in a repository whose remote
   (any of them, as `host/path`, its submodules' included) or path the
