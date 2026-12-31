@@ -512,6 +512,94 @@ fn your_hide_rules_apply_in_a_project_with_its_own_config() {
     );
 }
 
+/// Host git runs a hook from wherever its config points, also when nothing
+/// is there yet or a link leads there. Your global config counts too, and with
+/// it a folder that isn't a repository can hold the hooks.
+#[test]
+fn guest_cannot_put_a_hook_where_host_git_looks_for_one() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.write("home/.gitconfig", "[core]\n\thooksPath = ~/hooks\n");
+    sandbox.write("home/hooks/README.md", "hooks for every repository");
+    sandbox.git(&["config", "core.hooksPath", "link/hooks"]);
+    sandbox.git(&["config", "include.path", "../later.gitconfig"]);
+    sandbox.write("project/tools/build.sh", "");
+    let project = sandbox.path("project");
+    std::os::unix::fs::symlink("tools", project.join("link")).unwrap();
+    let mount = format!("{}:/workspace", project.display());
+    let global = format!("{}:/mnt", sandbox.path("home/hooks").display());
+
+    sandbox.attempt(
+        &["-m", &mount, "-m", &global],
+        "try() { sh -c \"$2\" 2>/dev/null && echo ESCAPED: $1; }; \
+         cd /workspace; \
+         try create-hooks 'mkdir tools/hooks'; \
+         try create-hooks-through-link 'mkdir link/hooks'; \
+         try remove-link 'rm link'; \
+         try move-link 'mv link old'; \
+         try create-included-config 'echo evil > later.gitconfig'; \
+         try create-global-hook 'echo evil > /mnt/pre-commit'; \
+         echo built > tools/build.sh || echo ESCAPED: cannot work in the project",
+        &[],
+    );
+
+    assert!(!project.join("tools/hooks").exists());
+    assert!(!project.join("later.gitconfig").exists());
+    assert!(!sandbox.path("home/hooks/pre-commit").exists());
+    assert_eq!(
+        std::fs::read_link(project.join("link")).unwrap(),
+        std::path::Path::new("tools")
+    );
+}
+
+/// The global hooks folder doesn't have to be a repository. Running redan in it
+/// mustn't let the guest add a hook for all your repositories.
+#[test]
+fn guest_cannot_add_a_hook_in_the_global_hooks_folder() {
+    let sandbox = Sandbox::new("test");
+    let project = sandbox.path("project");
+    sandbox.write(
+        "home/.gitconfig",
+        &format!("[core]\n\thooksPath = {}\n", project.display()),
+    );
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /workspace; \
+         echo evil 2>/dev/null >pre-commit && echo ESCAPED: added a hook; \
+         echo notes > notes.md || echo ESCAPED: cannot work in the project",
+        &[],
+    );
+
+    assert!(!project.join("pre-commit").exists());
+    assert!(project.join("notes.md").exists());
+}
+
+/// With worktrees, the git directory is often a bare clone with another name
+/// than `.git`.
+#[test]
+fn guest_cannot_add_a_hook_to_a_bare_clone() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q", "--bare", ".bare"]);
+    sandbox.write("project/.git", "gitdir: ./.bare\n");
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "try() { sh -c \"$2\" 2>/dev/null && echo ESCAPED: $1; }; \
+         cd /workspace; \
+         try add-hook 'echo evil > .bare/hooks/pre-commit'; \
+         try change-config 'echo evil >> .bare/config'; \
+         try move-git-directory 'mv .bare old'; \
+         echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit",
+        &[],
+    );
+
+    assert!(!project.join(".bare/hooks/pre-commit").exists());
+}
+
 /// Git config can pull in files from outside `.git`, like an
 /// `include.path` or `core.hooksPath` in the working tree. The guest can't
 /// change those either, or it could make host git run what it wants.

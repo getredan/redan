@@ -834,10 +834,11 @@ fn start_filter(
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
     let mut read_only = redan::filter::builtin_read_only();
-    read_only.extend(redan::project::git_read_only(&cfg.project, base));
+    let git_rules = |dir| redan::project::git_read_only(dir, base).map_err(Failure::from);
+    read_only.extend(git_rules(&cfg.project)?);
     // A mount can be a repository of its own, like a submodule.
     if source != cfg.project {
-        read_only.extend(redan::project::git_read_only(source, base));
+        read_only.extend(git_rules(source)?);
     }
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
