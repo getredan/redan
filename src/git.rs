@@ -127,7 +127,7 @@ const HOOKS: &[&str] = &[
 /// # Errors
 ///
 /// Returns git's message if it can't read a repository or its config, and one
-/// saying so if there's a repository but no git.
+/// saying so if there's a `.git` but redan can't find git.
 pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut configs = Vec::new();
     for dir in dirs {
@@ -216,10 +216,11 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
         };
         config.add_git_dir(rev_parse("--git-common-dir")?);
         // A `.git` file names the directory, and there can be links on the way.
-        if let Ok(text) = std::fs::read_to_string(&git_dir)
-            && let Some(target) = text.strip_prefix("gitdir:")
+        if let Ok(content) = std::fs::read(&git_dir)
+            && let Some(target) = content.strip_prefix(b"gitdir:")
         {
-            unread.push(top.join(target.trim()).join("config"));
+            let target = OsStr::from_bytes(target.trim_ascii());
+            unread.push(top.join(target).join("config"));
         }
         list.arg("--git-dir").arg(&git_dir);
     }
@@ -666,21 +667,26 @@ mod tests {
         assert!(rules.read_only("a") && rules.read_only("b"));
     }
 
-    /// Git prints a name like `ä.gitconfig` in quotes unless it's asked not
-    /// to, and a config value doesn't have to be UTF-8.
+    /// The guest can't use a name that isn't UTF-8, but it could replace a link
+    /// that leads there.
     #[test]
-    fn config_doesnt_have_to_be_ascii() {
+    fn config_doesnt_have_to_be_utf8() {
         use std::io::Write as _;
 
         let repo = repo_with(&[("include.path", "../ä.gitconfig")]);
         std::fs::write(repo.path().join("ä.gitconfig"), "[pull]\n\trebase = true\n").unwrap();
+        symlink("vendor", repo.path().join("tools")).unwrap();
         let mut config = std::fs::File::options()
             .append(true)
             .open(repo.path().join(".git/config"))
             .unwrap();
-        config.write_all(b"[user]\n\tname = J\xf6rg\n").unwrap();
+        config
+            .write_all(b"[core]\n\thooksPath = tools/J\xf6rg\n")
+            .unwrap();
 
-        assert!(rules(repo.path(), repo.path()).read_only("ä.gitconfig"));
+        let rules = rules(repo.path(), repo.path());
+
+        assert!(rules.read_only("ä.gitconfig") && rules.read_only("tools"));
     }
 
     #[test]
@@ -798,16 +804,21 @@ mod tests {
 
     #[test]
     fn links_on_the_way_to_the_git_directory_are_protected() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("vendor/store")).unwrap();
-        symlink("vendor/store", dir.path().join("store")).unwrap();
-        git(dir.path(), &["init", "-q", "--bare", "store/app.git"]);
-        std::fs::write(dir.path().join(".git"), "gitdir: ./store/app.git\n").unwrap();
+        for name in [&b"app.git"[..], b"J\xf6rg.git"] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path().join("vendor/store");
+            std::fs::create_dir_all(&store).unwrap();
+            symlink("vendor/store", dir.path().join("store")).unwrap();
+            git(&store, &["init", "-q", "--bare", "new"]);
+            std::fs::rename(store.join("new"), store.join(OsStr::from_bytes(name))).unwrap();
+            let git_file = [b"gitdir: ./store/", name, b"\n"].concat();
+            std::fs::write(dir.path().join(".git"), git_file).unwrap();
 
-        let rules = rules(dir.path(), dir.path());
+            let rules = rules(dir.path(), dir.path());
 
-        assert!(rules.read_only("store"));
-        assert!(!rules.read_only("vendor/store/app.git/HEAD"));
+            assert!(rules.read_only("store"));
+            assert!(!rules.read_only("vendor/store/app.git/HEAD"));
+        }
     }
 
     /// The worktrees of a bare repository can be right inside it.
