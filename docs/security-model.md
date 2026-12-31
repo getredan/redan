@@ -28,10 +28,10 @@ and are injected into HTTP requests at the network layer.
   as well, from what host git reports when the session starts. That includes
   ones that don't exist yet, every link on the way there, config behind an
   `includeIf` that doesn't apply right now, the template git copies into new
-  repositories, and the hooks and config of a git directory with another
-  name, like a bare clone in `.bare`. It counts across
+  repositories, and the hooks and config of the git directory that your
+  project's `.git` points at, like a bare clone in `.bare`. It counts across
   mounts, since one repository can keep its hooks in another. redan doesn't
-  start if git can't read its config. Nothing
+  start if git can't read a repository or its config. Nothing
   made outside a `.git` directory can be moved or linked into one. Symlinks
   that point out of the mount or at a protected path, FIFOs and device
   files are refused. A second mount of a folder goes by the same paths, so

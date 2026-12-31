@@ -19,12 +19,13 @@ const ENV: &[&str] = &["PATH", "HOME", "XDG_CONFIG_HOME"];
 /// Why git gave no answer.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
-    #[error("git isn't installed")]
-    NotInstalled,
+    #[error("redan can't find git on its PATH")]
+    NotFound,
     #[error("cannot run git: {0}")]
     Run(std::io::Error),
-    #[error("{message}")]
-    Failed { code: Option<i32>, message: String },
+    /// What git printed.
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// Host git in `dir`. `core.fsmonitor` is off, since a repo's config could
@@ -48,14 +49,15 @@ fn command(dir: &Path) -> Command {
 /// What `command` prints.
 fn output(command: &mut Command) -> Result<Vec<u8>, Error> {
     let output = command.output().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => Error::NotInstalled,
+        std::io::ErrorKind::NotFound => Error::NotFound,
         _ => Error::Run(e),
     })?;
+    if output.status.code().is_none() {
+        return Err(Error::Run(std::io::Error::other("a signal ended it")));
+    }
     if !output.status.success() {
-        return Err(Error::Failed {
-            code: output.status.code(),
-            message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Failed(message.trim().to_string()));
     }
     Ok(output.stdout)
 }
@@ -71,9 +73,14 @@ pub(crate) fn text(dir: &Path, args: &[&str]) -> Result<String, String> {
     String::from_utf8(output).map_err(|_| "git printed something that isn't UTF-8".into())
 }
 
-/// The absolute path that `git rev-parse` prints for `option` in `dir`.
-pub(crate) fn path(dir: &Path, option: &str) -> Result<PathBuf, Error> {
-    let output = output(command(dir).args(["rev-parse", "--path-format=absolute", option]))?;
+/// The top of the work tree that git finds for `dir`.
+pub(crate) fn toplevel(dir: &Path) -> Result<PathBuf, Error> {
+    rev_parse(&mut command(dir), "--show-toplevel")
+}
+
+/// The absolute path that `git rev-parse` prints for `option`.
+fn rev_parse(git: &mut Command, option: &str) -> Result<PathBuf, Error> {
+    let output = output(git.args(["rev-parse", "--path-format=absolute", option]))?;
     let path = output.strip_suffix(b"\n").unwrap_or(&output);
     Ok(PathBuf::from(OsStr::from_bytes(path)))
 }
@@ -115,18 +122,18 @@ const HOOKS: &[&str] = &[
 ///
 /// Those are git's config files, the hooks and every link on the way to one of
 /// them. They don't have to exist, since the guest could create them. Your
-/// global config counts outside a repository too. There are none if git isn't
-/// installed.
+/// global config counts outside a repository too.
 ///
 /// # Errors
 ///
-/// Returns git's message if it can't read its config.
+/// Returns git's message if it can't read a repository or its config, and one
+/// saying so if there's a repository but no git.
 pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut configs = Vec::new();
     for dir in dirs {
         match read_config(dir) {
             Ok(config) => configs.push(config),
-            Err(Error::NotInstalled) => return Ok(Vec::new()),
+            Err(Error::NotFound) if find_git_dir(dir).is_none() => {}
             Err(e) => {
                 return Err(format!(
                     "cannot read git's config for {}: {e}",
@@ -197,25 +204,33 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
         hooks_paths: Vec::new(),
     };
     let mut unread = global_config_files();
-    if let Some(git_dir) = git_dir(dir)? {
-        config.toplevel = toplevel(dir)?;
-        unread.push(git_dir.join("config"));
-        unread.push(git_dir.join("config.worktree"));
-        config.add_git_dir(git_dir);
+    let mut list = command(dir);
+    if let Some((git_dir, top)) = find_git_dir(dir) {
+        let rev_parse = |option| rev_parse(command(&top).arg("--git-dir").arg(&git_dir), option);
+        config.toplevel = match rev_parse("--show-toplevel") {
+            // A bare repository has none.
+            Err(Error::Failed(message)) if message.contains("must be run in a work tree") => {
+                top.clone()
+            }
+            result => result?,
+        };
+        config.add_git_dir(rev_parse("--git-common-dir")?);
+        // A `.git` file names the directory, and there can be links on the way.
+        if let Ok(text) = std::fs::read_to_string(&git_dir)
+            && let Some(target) = text.strip_prefix("gitdir:")
+        {
+            unread.push(top.join(target.trim()).join("config"));
+        }
+        list.arg("--git-dir").arg(&git_dir);
     }
 
-    // This finds the system's config, which can be anywhere. With `-z`, git ends
-    // each field with a NUL and doesn't quote names. The fields are a setting's
-    // file and its name, in turns.
-    let list = ["config", "--list", "--show-origin", "--name-only", "-z"];
-    let settings = output(command(dir).args(list))?;
+    // With `-z`, git ends each field with a NUL and doesn't quote names. The
+    // fields are a setting's file and its name, in turns.
+    list.args(["config", "--list", "--show-origin", "--name-only", "-z"]);
+    let settings = output(&mut list)?;
     for origin in settings.split(|byte| *byte == 0).step_by(2) {
         if let Some(file) = origin.strip_prefix(b"file:") {
-            let file = Path::new(OsStr::from_bytes(file));
-            // A relative one is the repository's own config from above.
-            if file.is_absolute() {
-                unread.push(file.to_path_buf());
-            }
+            unread.push(PathBuf::from(OsStr::from_bytes(file)));
         }
     }
 
@@ -224,10 +239,8 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
             continue;
         }
         if config.files.len() == MAX_CONFIG_FILES {
-            return Err(Error::Failed {
-                code: None,
-                message: format!("it has more than {MAX_CONFIG_FILES} files"),
-            });
+            let message = format!("it has more than {MAX_CONFIG_FILES} files");
+            return Err(Error::Failed(message));
         }
         for (name, value) in path_settings(&file)? {
             match name.as_str() {
@@ -243,30 +256,35 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
     Ok(config)
 }
 
-/// The git directory of the repository that `dir` is in, if it's in one. All
-/// worktrees of a repository share it.
-fn git_dir(dir: &Path) -> Result<Option<PathBuf>, Error> {
-    match path(dir, "--git-common-dir") {
-        Ok(git_dir) => Ok(Some(git_dir)),
-        // With any other message there can be a repository whose config git
-        // leaves out, like one that belongs to someone else. The bracket goes on
-        // with "or any of the parent directories".
-        Err(Error::Failed { message, .. }) if message.contains("not a git repository (or any") => {
-            Ok(None)
+/// The git directory for `dir` and the directory it's for: the closest `.git` at
+/// or above `dir`, which can be a file or a link too, or a bare repository.
+///
+/// Git skips one that's damaged and looks further up. The guest can do that to a
+/// repository, since it has to write `HEAD`. So redan looks for it on its own
+/// and names it to git, which then fails on a damaged one.
+fn find_git_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    for top in dir.ancestors() {
+        let git_dir = top.join(".git");
+        if git_dir.symlink_metadata().is_ok() {
+            return Some((git_dir, top.to_path_buf()));
         }
-        Err(e) => Err(e),
+        if is_bare_repository(top) {
+            return Some((top.to_path_buf(), top.to_path_buf()));
+        }
     }
+    None
 }
 
-/// The top of the work tree for `dir`, which is in a repository.
-fn toplevel(dir: &Path) -> Result<PathBuf, Error> {
-    match path(dir, "--show-toplevel") {
-        // A bare repository has none.
-        Err(Error::Failed { message, .. }) if message.contains("must be run in a work tree") => {
-            Ok(dir.to_path_buf())
-        }
-        result => result,
+/// Whether `dir` has the config of a bare repository, which the guest can't
+/// change.
+fn is_bare_repository(dir: &Path) -> bool {
+    let config = dir.join("config");
+    if !config.is_file() {
+        return false;
     }
+    let mut git = command(Path::new("/"));
+    git.args(["config", "--file"]).arg(config);
+    output(git.args(["--get", "core.repositoryFormatVersion"])).is_ok()
 }
 
 /// Where git looks for your global config, and for the system's if your shell
@@ -299,15 +317,15 @@ const PATH_SETTINGS: &str =
     r"^(core\.hookspath|init\.templatedir|include\.path|includeif\..*\.path)$";
 
 /// The [`PATH_SETTINGS`] in the config file `file`, as pairs of name and value.
-/// None if it doesn't exist.
+/// None if git can't read it. If it applies, `git config --list` fails on it.
 fn path_settings(file: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
     let mut command = command(Path::new("/"));
     command.args(["config", "--file"]).arg(file);
     command.args(["-z", "--get-regexp", PATH_SETTINGS]);
     let settings = match output(&mut command) {
         Ok(settings) => settings,
-        // That's git's exit code for no match.
-        Err(Error::Failed { code: Some(1), .. }) => return Ok(Vec::new()),
+        // Git also fails if there are no such settings.
+        Err(Error::Failed(_)) => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
     let mut found = Vec::new();
@@ -342,9 +360,7 @@ fn expand(value: &OsStr) -> Result<Option<PathBuf>, Error> {
             let path = output.strip_suffix(b"\0").unwrap_or(&output);
             Ok(Some(PathBuf::from(OsStr::from_bytes(path))))
         }
-        Err(Error::Failed { message, .. }) if message.contains("failed to expand user dir") => {
-            Ok(None)
-        }
+        Err(Error::Failed(message)) if message.contains("failed to expand user dir") => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -626,6 +642,19 @@ mod tests {
         }
     }
 
+    /// `tools/..` is the parent of the folder that `tools` leads to.
+    #[test]
+    fn a_way_out_of_a_link_starts_where_the_link_leads() {
+        let repo = repo_with(&[("core.hooksPath", "tools/../hooks")]);
+        std::fs::create_dir_all(repo.path().join("vendor/tools")).unwrap();
+        symlink("vendor/tools", repo.path().join("tools")).unwrap();
+
+        let rules = rules(repo.path(), repo.path());
+
+        assert!(rules.read_only("vendor/hooks/pre-commit") && rules.read_only("tools"));
+        assert!(!rules.read_only("hooks/pre-commit"));
+    }
+
     #[test]
     fn links_that_go_in_circles_end() {
         let repo = repo_with(&[("core.hooksPath", "a")]);
@@ -658,8 +687,6 @@ mod tests {
     fn a_repository_that_git_cannot_read_is_an_error() {
         let broken = repo_with(&[]);
         std::fs::write(broken.path().join(".git/config"), "[core\n").unwrap();
-        let broken_include = repo_with(&[("includeIf.onbranch:x.path", "../include")]);
-        std::fs::write(broken_include.path().join("include"), "[core\n").unwrap();
         let circle = repo_with(&[("includeIf.onbranch:x.path", "../a/include")]);
         std::fs::create_dir(circle.path().join("a")).unwrap();
         std::fs::write(
@@ -672,13 +699,64 @@ mod tests {
 
         for (dir, message) in [
             (&broken, "bad config line 1"),
-            (&broken_include, "bad config line 1"),
             (&circle, "more than 100 files"),
             // Git words this one differently from version to version.
             (&moved, "cannot read git's config"),
         ] {
             let error = protected_paths(&[dir.path().to_path_buf()]).unwrap_err();
             assert!(error.contains(message), "{error}");
+        }
+    }
+
+    /// The guest can write `HEAD`, and without a valid one git acts as if the
+    /// repository wasn't there. The next session would have no rules for it.
+    #[test]
+    fn a_repository_that_the_guest_damaged_is_an_error() {
+        let outer = repo_with(&[]);
+        git(outer.path(), &["init", "-q", "app"]);
+        std::fs::write(outer.path().join("app/.git/HEAD"), "junk").unwrap();
+        let bare = tempfile::tempdir().unwrap();
+        git(bare.path(), &["init", "-q", "--bare"]);
+        std::fs::remove_file(bare.path().join("HEAD")).unwrap();
+
+        for dir in [outer.path().join("app"), bare.path().to_path_buf()] {
+            let error = protected_paths(&[dir]).unwrap_err();
+            assert!(error.contains("not a git repository: "), "{error}");
+        }
+    }
+
+    /// Git stops on such a file too once it applies, and until then nobody can
+    /// change it.
+    #[test]
+    fn a_broken_file_that_doesnt_apply_is_only_protected() {
+        let repo = repo_with(&[("includeIf.onbranch:x.path", "../encrypted")]);
+        std::fs::write(repo.path().join("encrypted"), b"\0GITCRYPT\0\xff").unwrap();
+
+        assert!(rules(repo.path(), repo.path()).read_only("encrypted"));
+    }
+
+    /// Each worktree can have config of its own, and its path can have a name
+    /// that git prints in quotes unless it's asked not to.
+    #[test]
+    fn config_of_a_single_worktree_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("ä");
+        git(dir.path(), &["init", "-q", "ä"]);
+        git(&main, &["config", "extensions.worktreeConfig", "true"]);
+        let empty_commit = ["commit", "-q", "--allow-empty", "-m", "first"];
+        let author = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+        git(
+            &main,
+            &[&author[..], &["-c", "commit.gpgSign=false"], &empty_commit].concat(),
+        );
+        git(&main, &["worktree", "add", "-q", "../linked"]);
+
+        for worktree in ["ä", "linked"] {
+            let top = dir.path().join(worktree);
+            let hooks = format!("{worktree}-hooks");
+            git(&top, &["config", "--worktree", "core.hooksPath", &hooks]);
+
+            assert!(rules(&top, &top).read_only(&hooks), "{worktree}");
         }
     }
 
@@ -716,6 +794,20 @@ mod tests {
                 assert!(!rules.read_only(&format!(".bare/{path}")), "{path}");
             }
         }
+    }
+
+    #[test]
+    fn links_on_the_way_to_the_git_directory_are_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor/store")).unwrap();
+        symlink("vendor/store", dir.path().join("store")).unwrap();
+        git(dir.path(), &["init", "-q", "--bare", "store/app.git"]);
+        std::fs::write(dir.path().join(".git"), "gitdir: ./store/app.git\n").unwrap();
+
+        let rules = rules(dir.path(), dir.path());
+
+        assert!(rules.read_only("store"));
+        assert!(!rules.read_only("vendor/store/app.git/HEAD"));
     }
 
     /// The worktrees of a bare repository can be right inside it.

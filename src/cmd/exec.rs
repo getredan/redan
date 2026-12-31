@@ -430,9 +430,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
 
     let upstream = upstream()?;
 
-    // Ctrl-C and a closed terminal also end the `git` that says which of your
-    // files need protection (see `start_filter`), and then some are missing
-    // from its list. So the guest must not start after that.
+    // Ctrl-C and a closed terminal can come while redan gets the mounts ready.
     if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
         return Err(Failure::from("stopped before the guest started"));
     }

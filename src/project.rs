@@ -26,8 +26,8 @@ pub struct Project {
 /// in one, its toplevel is `home` or `/`, it's a worktree, a remote URL
 /// can't be read, or it holds another checkout that isn't a submodule.
 pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
-    let toplevel = git::path(cwd, "--show-toplevel")
-        .map_err(|_| format!("{} isn't in a git repository", cwd.display()))?;
+    let toplevel =
+        git::toplevel(cwd).map_err(|_| format!("{} isn't in a git repository", cwd.display()))?;
     let toplevel = std::fs::canonicalize(&toplevel)
         .map_err(|e| format!("cannot resolve the repository root: {e}"))?;
     let home = home.and_then(|home| std::fs::canonicalize(home).ok());

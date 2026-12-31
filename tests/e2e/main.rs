@@ -860,6 +860,34 @@ fn a_git_config_that_git_cannot_read_stops_the_session() {
     }
 }
 
+/// Another git can still use the repository, like the one your editor brings.
+#[test]
+fn a_repository_without_git_on_the_path_stops_the_session() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "-m",
+            &mount,
+            "-c",
+            "echo started",
+        ],
+        &[("PATH", "/nonexistent".into())],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("can't find git"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.
