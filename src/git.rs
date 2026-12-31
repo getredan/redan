@@ -120,14 +120,15 @@ const HOOKS: &[&str] = &[
 /// The files and directories that decide which programs host git runs when you
 /// use it in `dirs`, as absolute paths that don't go through a link.
 ///
-/// Those are git's config files, the hooks and every link on the way to one of
-/// them. They don't have to exist, since the guest could create them. Your
+/// One that ends in `..` only says that the directory before it has to stay.
+/// The others are git's config files, the hooks and every link on the way to one
+/// of them. They don't have to exist, since the guest could create them. Your
 /// global config counts outside a repository too.
 ///
 /// # Errors
 ///
 /// Returns git's message if it can't read a repository or its config, and one
-/// saying so if there's a `.git` but redan can't find git.
+/// saying so if there's a repository but redan can't find git.
 pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut configs = Vec::new();
     for dir in dirs {
@@ -150,6 +151,12 @@ pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         for git_dir in &config.git_dirs {
             for name in GIT_DIR_CONFIG {
                 paths.extend(links_and_target(&git_dir.join(name)));
+            }
+            // The guest writes to these, but it can't remove or rename them.
+            for name in BARE_FOLDERS {
+                for path in links_and_target(&git_dir.join(name)) {
+                    paths.push(path.join(".."));
+                }
             }
         }
         for hooks in &config.hooks_paths {
@@ -257,6 +264,10 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
     Ok(config)
 }
 
+/// The folders redan knows a bare repository by. It has a `HEAD` too, but the
+/// guest can remove that.
+const BARE_FOLDERS: [&str; 2] = ["objects", "refs"];
+
 /// The git directory for `dir` and the directory it's for: the closest `.git` at
 /// or above `dir`, which can be a file or a link too, or a bare repository.
 ///
@@ -269,23 +280,11 @@ fn find_git_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
         if git_dir.symlink_metadata().is_ok() {
             return Some((git_dir, top.to_path_buf()));
         }
-        if is_bare_repository(top) {
+        if BARE_FOLDERS.iter().all(|name| top.join(name).is_dir()) {
             return Some((top.to_path_buf(), top.to_path_buf()));
         }
     }
     None
-}
-
-/// Whether `dir` has the config of a bare repository, which the guest can't
-/// change.
-fn is_bare_repository(dir: &Path) -> bool {
-    let config = dir.join("config");
-    if !config.is_file() {
-        return false;
-    }
-    let mut git = command(Path::new("/"));
-    git.args(["config", "--file"]).arg(config);
-    output(git.args(["--get", "core.repositoryFormatVersion"])).is_ok()
 }
 
 /// Where git looks for your global config, and for the system's if your shell
@@ -748,13 +747,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("ä");
         git(dir.path(), &["init", "-q", "ä"]);
-        git(&main, &["config", "extensions.worktreeConfig", "true"]);
-        let empty_commit = ["commit", "-q", "--allow-empty", "-m", "first"];
-        let author = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
-        git(
-            &main,
-            &[&author[..], &["-c", "commit.gpgSign=false"], &empty_commit].concat(),
-        );
+        for (name, value) in [
+            ("extensions.worktreeConfig", "true"),
+            ("user.name", "a"),
+            ("user.email", "a@example.com"),
+            // Your global config can sign commits and have hooks.
+            ("commit.gpgSign", "false"),
+            ("core.hooksPath", ""),
+        ] {
+            git(&main, &["config", name, value]);
+        }
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
         git(&main, &["worktree", "add", "-q", "../linked"]);
 
         for worktree in ["ä", "linked"] {
@@ -833,5 +836,38 @@ mod tests {
             assert!(rules.read_only(path), "{path}");
         }
         assert!(!rules.read_only("main/README.md"));
+    }
+
+    /// redan knows a bare repository by these two folders. The guest writes to
+    /// them, but it can't move them away to hide the repository.
+    #[test]
+    fn a_bare_repository_is_known_by_its_folders() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q", "--bare"]);
+        git(
+            repo.path(),
+            &["config", "--unset", "core.repositoryFormatVersion"],
+        );
+
+        let rules = rules(repo.path(), repo.path());
+
+        assert!(rules.read_only("hooks/pre-commit") && rules.read_only("config"));
+        for folder in ["objects", "refs"] {
+            assert!(rules.fixed(folder), "{folder}");
+            assert!(!rules.read_only(&format!("{folder}/x")), "{folder}");
+        }
+    }
+
+    /// Git's config can also be a test fixture, and `objects` is a normal name.
+    #[test]
+    fn a_folder_with_git_config_is_no_repository() {
+        let repo = repo_with(&[("core.hooksPath", ".githooks")]);
+        let folder = repo.path().join("fixtures");
+        std::fs::create_dir_all(folder.join("objects")).unwrap();
+        std::fs::copy(repo.path().join(".git/config"), folder.join("config")).unwrap();
+
+        let rules = rules(&folder, repo.path());
+
+        assert!(rules.read_only(".githooks") && !rules.read_only("fixtures/config"));
     }
 }
