@@ -828,6 +828,66 @@ fn a_directory_whose_path_is_not_utf8_is_refused() {
     );
 }
 
+/// Without git's config, redan doesn't know which files decide what host git
+/// runs.
+#[test]
+fn a_git_config_that_git_cannot_read_stops_the_session() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.write("project/.git/config", "[core\n");
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+    let args = [
+        "exec",
+        "--image",
+        "test",
+        "-m",
+        &mount,
+        "-c",
+        "echo started",
+    ];
+
+    for out in [
+        sandbox.redan(&args, &[]),
+        sandbox.redan(&[&args[..], &["--detach"]].concat(), &[]),
+    ] {
+        assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+        assert!(out.stdout.is_empty(), "{}", sandbox.explain(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bad config line 1"),
+            "{}",
+            sandbox.explain(&out)
+        );
+    }
+}
+
+/// Another git can still use the repository, like the one your editor brings.
+#[test]
+fn a_repository_without_git_on_the_path_stops_the_session() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "-m",
+            &mount,
+            "-c",
+            "echo started",
+        ],
+        &[("PATH", "/nonexistent".into())],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("can't find git"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.

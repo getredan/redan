@@ -25,7 +25,13 @@ and are injected into HTTP requests at the network layer.
   mount whose source is a `.git` directory or inside one, since the filter
   only knows `.git` by name. Files the repository's config includes from the
   working tree, and the directory `core.hooksPath` points at, are read-only
-  as well, from what host git reports when the session starts. Nothing
+  as well, from what host git reports when the session starts. That includes
+  ones that don't exist yet, every link on the way there, config behind an
+  `includeIf` that doesn't apply right now, the template git copies into new
+  repositories, and the hooks and config of the git directory that your
+  project's `.git` points at, like a bare clone in `.bare`. It counts across
+  mounts, since one repository can keep its hooks in another. redan doesn't
+  start if git can't read a repository or its config. Nothing
   made outside a `.git` directory can be moved or linked into one. Symlinks
   that point out of the mount or at a protected path, FIFOs and device
   files are refused. A second mount of a folder goes by the same paths, so
@@ -279,7 +285,8 @@ The guest can still write git history. A commit it makes can change
 working tree, and your next `git checkout`, `merge`, `reset --hard` or
 `stash pop` of that commit writes them on the host. Protected configuration
 can also run ordinary project files the guest can change, like `package.json`
-scripts that a husky hook calls. Review what an agent committed, like any
+scripts that a husky hook calls, or a script from the project that your git
+config names in an alias or a filter. Review what an agent committed, like any
 other contributor's work, before you check it out.
 
 The filter checks a symlink's target when the guest makes or moves it, by

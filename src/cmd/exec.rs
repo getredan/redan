@@ -225,6 +225,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // relative paths) instead of in `/`.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     let mut workdir: Option<(usize, String)> = None;
+    let git_paths = git_paths(cfg)?;
     for (i, spec) in cfg.mount_specs.iter().enumerate() {
         let MountSpec {
             host: host_path,
@@ -250,7 +251,15 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(session_id, &tag, &source, cfg, Some(&audit_log_path), dirs)?;
+        let filter = start_filter(
+            session_id,
+            &tag,
+            &source,
+            cfg,
+            &git_paths,
+            Some(&audit_log_path),
+            dirs,
+        )?;
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -421,9 +430,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
 
     let upstream = upstream()?;
 
-    // Ctrl-C and a closed terminal also end the `git` that says which of your
-    // files need protection (see `start_filter`), and then some are missing
-    // from its list. So the guest must not start after that.
+    // Ctrl-C and a closed terminal can come while redan gets the mounts ready.
     if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
         return Err(Failure::from("stopped before the guest started"));
     }
@@ -601,6 +608,26 @@ fn invalid_secret(spec: &str, e: &str) -> Failure {
         Some(env) => Failure::from(format!("invalid --secret spec for {env}: {e}")),
         None => Failure::from(format!("invalid --secret spec: {e}")),
     }
+}
+
+/// What decides which programs host git runs in your project and in every
+/// mount. A repository can keep its hooks in another one, so each mount needs
+/// the paths of all of them.
+pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
+    // Without a mount, the guest can't change any of them.
+    if cfg.mount_specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dirs = vec![cfg.project.clone()];
+    for spec in &cfg.mount_specs {
+        let host = check_mount(spec)?.host;
+        let source = std::fs::canonicalize(&host)
+            .map_err(|e| Failure::from(format!("error: cannot resolve {host}: {e}")))?;
+        if !dirs.contains(&source) {
+            dirs.push(source);
+        }
+    }
+    Ok(redan::git::protected_paths(&dirs)?)
 }
 
 /// The mount `spec` names, if its guest path is one redan allows and its
@@ -822,6 +849,7 @@ fn start_filter(
     tag: &str,
     source: &Path,
     cfg: &LaunchRequest,
+    git_paths: &[PathBuf],
     audit_log_path: Option<&str>,
     dirs: &Dirs,
 ) -> Result<FilterProcess, Failure> {
@@ -834,11 +862,7 @@ fn start_filter(
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
     let mut read_only = redan::filter::builtin_read_only();
-    read_only.extend(redan::project::git_read_only(&cfg.project, base));
-    // A mount can be a repository of its own, like a submodule.
-    if source != cfg.project {
-        read_only.extend(redan::project::git_read_only(source, base));
-    }
+    read_only.extend(redan::filter::patterns_for_paths(git_paths, base));
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
     for pattern in redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project) {
