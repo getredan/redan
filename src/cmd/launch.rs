@@ -400,8 +400,7 @@ fn plan(
             return Err(Failure::from(format!("error: {e}")));
         }
     }
-    cfg.files
-        .check()
+    config::check_files(&cfg.files.hide, &cfg.files.read_only)
         .map_err(|e| Failure::from(format!("error: {e}")))?;
 
     let mut forwards = args.forwards;

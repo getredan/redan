@@ -73,44 +73,39 @@ impl FilesConfig {
     /// Both sets of rules. Every layer's rules apply, since a rule only
     /// takes access away.
     #[must_use]
-    pub fn merge(self, other: Self) -> Self {
-        Self {
-            hide: union(self.hide, other.hide),
-            read_only: union(self.read_only, other.read_only),
-        }
+    pub fn merge(mut self, other: &Self) -> Self {
+        add_missing(&mut self.hide, &other.hide);
+        add_missing(&mut self.read_only, &other.read_only);
+        self
     }
+}
 
-    /// Refuse rules that would make a protected path writable or don't parse.
-    ///
-    /// # Errors
-    ///
-    /// Returns a message naming the pattern.
-    pub fn check(&self) -> Result<(), String> {
-        if let Some(pattern) = self
-            .hide
-            .iter()
-            .chain(&self.read_only)
-            .find(|pattern| pattern.starts_with('!'))
-        {
+/// Refuse `[files]` rules that would make a protected path writable or don't
+/// parse.
+///
+/// # Errors
+///
+/// Returns a message naming the pattern.
+pub fn check_files(hide: &[String], read_only: &[String]) -> Result<(), String> {
+    for pattern in hide.iter().chain(read_only) {
+        if pattern.starts_with('!') {
             return Err(format!(
                 "[files] patterns can't start with `!`, since that would make a path redan keeps \
                  read-only writable: {pattern:?}"
             ));
         }
-        crate::filter::Rules::new(&self.hide, &self.read_only)
-            .map_err(|e| format!("[files] has an {e}"))?;
-        Ok(())
     }
+    crate::filter::Rules::new(hide, read_only).map_err(|e| format!("[files] has an {e}"))?;
+    Ok(())
 }
 
-/// `first` with each entry of `more` it doesn't have yet added at the end.
-fn union(mut first: Vec<String>, more: Vec<String>) -> Vec<String> {
+/// Add each entry of `more` that `list` doesn't have yet at the end.
+pub fn add_missing(list: &mut Vec<String>, more: &[String]) {
     for entry in more {
-        if !first.contains(&entry) {
-            first.push(entry);
+        if !list.contains(entry) {
+            list.push(entry.clone());
         }
     }
-    first
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -184,8 +179,9 @@ impl Config {
 ///   collisions.
 #[must_use]
 pub fn overlay(base: Config, top: Config) -> Config {
-    let allow = union(base.network.allow, top.network.allow);
-    let forward = union(base.network.forward, top.network.forward);
+    let mut network = base.network;
+    add_missing(&mut network.allow, &top.network.allow);
+    add_missing(&mut network.forward, &top.network.forward);
 
     let mut secrets = base.secrets;
     secrets.extend(top.secrets);
@@ -193,7 +189,7 @@ pub fn overlay(base: Config, top: Config) -> Config {
     mount.extend(top.mount);
     let mut env = base.env;
     env.extend(top.env);
-    let files = base.files.merge(top.files);
+    let files = base.files.merge(&top.files);
 
     Config {
         // Scalars: `top` wins when set, else `base` is kept. This deliberately
@@ -207,7 +203,7 @@ pub fn overlay(base: Config, top: Config) -> Config {
         interactive: top.interactive.or(base.interactive),
         audit_log: top.audit_log.or(base.audit_log),
         log_file: top.log_file.or(base.log_file),
-        network: NetworkConfig { allow, forward },
+        network,
         secrets,
         mount,
         env,
@@ -387,7 +383,7 @@ pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
 /// rules must still apply in it.
 fn with_user_files(mut config: Config, user: &Path) -> Result<Config, String> {
     let user_files = files_rules(user).map_err(|e| format!("error: {e}"))?;
-    config.files = user_files.merge(config.files);
+    config.files = user_files.merge(&config.files);
     Ok(config)
 }
 
@@ -397,7 +393,7 @@ fn with_user_files(mut config: Config, user: &Path) -> Result<Config, String> {
 /// # Errors
 ///
 /// Returns a message naming the file if it can't be read or parsed, or a rule
-/// in it fails [`FilesConfig::check`].
+/// in it fails [`check_files`].
 pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
     #[derive(Deserialize)]
     struct OnlyFiles {
@@ -411,9 +407,7 @@ pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let config: OnlyFiles =
         toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
-    config
-        .files
-        .check()
+    check_files(&config.files.hide, &config.files.read_only)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(config.files)
 }
@@ -540,10 +534,18 @@ target = "/workspace"
     }
 
     #[test]
+    fn a_missing_config_has_no_files_rules() {
+        let home = tempfile::tempdir().unwrap();
+
+        let rules = files_rules(&home.path().join("redan.toml"));
+
+        assert_eq!(rules, Ok(FilesConfig::default()));
+    }
+
+    #[test]
     fn files_rules_that_cannot_be_used_name_the_file() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("redan.toml");
-        assert_eq!(files_rules(&path), Ok(FilesConfig::default()));
 
         for (content, error) in [
             (&b"[files"[..], "failed to parse"),

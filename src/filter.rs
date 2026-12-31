@@ -37,7 +37,8 @@ use crate::audit::{AuditLog, audit};
 ///
 /// A hijacked agent could plant code there that runs as you, so they're
 /// read-only in every session, together with every `.git` directory (see
-/// [`builtin_read_only`]).
+/// [`builtin_read_only`]). Each pattern matches at any depth, since the
+/// directory you work in can be anywhere below the mount.
 pub const BUILTIN_READ_ONLY: &[&str] = &[
     ".envrc*",
     ".devcontainer.json",
@@ -152,23 +153,24 @@ fn base_glob(pattern: &str) -> String {
     }
 }
 
-/// `pattern` from a share of the directory `below`, for a share of a directory
-/// further up: `/secrets` from `web` is `/web/secrets` there. `None` if it
-/// matches at any depth, since it then covers `below` as it is.
+/// Rewrite `pattern` for a share that starts further up: `/secrets` written
+/// for the directory `web` becomes `/web/secrets`. A pattern that matches at
+/// any depth, like `.env`, stays the same.
 #[must_use]
-pub fn reanchor(pattern: &str, below: &Path) -> Option<String> {
+pub fn reanchor(pattern: &str, dir: &Path) -> String {
     let glob = base_glob(pattern);
     if glob.starts_with("**/") {
-        return None;
+        return pattern.to_string();
     }
-    Some(format!("/{}/{glob}", escape_path(below)))
+    format!("/{}/{glob}", escape_path(dir))
 }
 
-/// `path` as part of a pattern that only matches this path. A directory can
-/// have a name like `[slug]`, which would match other names.
+/// `path` for use in a pattern. A directory can have a name like `[slug]`,
+/// which would match other names than its own.
 #[must_use]
 pub fn escape_path(path: &Path) -> String {
-    // `globset::escape` leaves backslashes alone.
+    // A backslash is an escape in a pattern, and `globset::escape` leaves it
+    // alone.
     let path = path.to_string_lossy().replace('\\', r"\\");
     globset::escape(&path)
 }
@@ -1091,26 +1093,32 @@ mod tests {
 
     #[test]
     fn a_reanchored_pattern_covers_the_same_path_from_further_up() {
-        for below in ["web", "packages/web", "app/[slug]", "{{name}}", r"a\b*"] {
-            for pattern in ["/secrets", "secrets/", "/secrets/", "config/*.toml"] {
-                let from_below = rules(&[pattern], &[]);
-                let moved = reanchor(pattern, Path::new(below));
-                let from_above = rules(&[moved.as_deref().unwrap_or(pattern)], &[]);
-                for path in ["secrets/key", "config/local.toml", "src/main.rs"] {
-                    assert_eq!(
-                        from_above.hidden(&format!("{below}/{path}")),
-                        from_below.hidden(path),
-                        "{pattern} from {below} on {path}"
-                    );
-                }
-            }
+        for dir in ["web", "packages/web", "app/[slug]", "{{name}}", r"a\b*"] {
+            let secrets = reanchor("/secrets/", Path::new(dir));
+            let config = reanchor("config/*.toml", Path::new(dir));
+
+            let rules = rules(&[&secrets, &config], &[]);
+
+            assert!(rules.hidden(&format!("{dir}/secrets/key")), "{dir}");
+            assert!(rules.hidden(&format!("{dir}/config/local.toml")), "{dir}");
+            assert!(!rules.hidden(&format!("{dir}/src/secrets")), "{dir}");
+            assert!(!rules.hidden("secrets/key"), "{dir}");
         }
     }
 
     #[test]
-    fn a_pattern_for_any_depth_is_not_reanchored() {
+    fn a_pattern_for_any_depth_stays_the_same() {
         for pattern in [".env", "secrets/", "**/local/key"] {
-            assert_eq!(reanchor(pattern, Path::new("web")), None, "{pattern}");
+            assert_eq!(reanchor(pattern, Path::new("web")), pattern);
+        }
+    }
+
+    /// The built-in list isn't rewritten when a policy mounts the whole
+    /// checkout.
+    #[test]
+    fn builtin_patterns_match_at_any_depth() {
+        for pattern in BUILTIN_READ_ONLY {
+            assert_eq!(reanchor(pattern, Path::new("web")), *pattern);
         }
     }
 
