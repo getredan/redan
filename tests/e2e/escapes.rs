@@ -654,6 +654,32 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
     assert!(!project.join(".bare/hooks/pre-commit").exists());
 }
 
+/// redan knows a bare repository by its `objects` and `refs`. Without them, the
+/// next session would have no rules for its hooks.
+#[test]
+fn guest_cannot_hide_a_bare_repository() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q", "--bare", "app.git"]);
+    let repo = sandbox.path("project/app.git");
+    let mount = format!("{}:/workspace", repo.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /workspace; \
+         for folder in objects refs; do \
+           try move-$folder \"mv $folder old\"; \
+           try remove-$folder \"rm -r $folder\"; \
+           echo new > $folder/new || echo ESCAPED: cannot write to $folder; \
+         done",
+        &[],
+    );
+
+    for folder in ["objects", "refs"] {
+        let new = std::fs::read_to_string(repo.join(folder).join("new")).unwrap();
+        assert_eq!(new, "new\n", "{folder}");
+    }
+}
+
 /// Git config can pull in files from outside `.git`, like an
 /// `include.path` or `core.hooksPath` in the working tree. The guest can't
 /// change those either, or it could make host git run what it wants.
