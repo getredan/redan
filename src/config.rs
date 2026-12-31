@@ -250,34 +250,42 @@ pub fn claude_allowed_domains(project: &Path, home: Option<&Path>) -> ClaudeDoma
     domains
 }
 
-/// Largest settings file redan reads, far above any real one.
-const MAX_CLAUDE_SETTINGS_BYTES: u64 = 1 << 20;
+/// Largest config or settings file redan reads, far above any real one.
+const MAX_FILE_BYTES: usize = 1 << 20;
+
+/// The content of the config or settings file at `path`.
+///
+/// Such a file can come with the repo, and the guest can write the project's
+/// `.claude/`. A FIFO or a link to a device would block or never end before
+/// the session starts, so the file is opened without blocking, and that same
+/// handle has to be a regular file. A check on the path could be raced by
+/// another process.
+fn read_file(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::other("not a regular file"));
+    }
+    let mut content = String::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut content)?;
+    if content.len() > MAX_FILE_BYTES {
+        return Err(Error::other("larger than 1 MiB"));
+    }
+    Ok(content)
+}
 
 /// Skipped entries in one settings file that get a warning of their own. The
 /// rest are counted, since the guest can fill the project's settings.
 const MAX_SKIP_WARNINGS: usize = 5;
 
 fn read_claude_settings(path: &Path) -> Option<ClaudeDomains> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    // The guest can write the project's `.claude/`, and a FIFO or a link to a
-    // device there would block or never end before the session starts. So
-    // the file is opened without blocking, and that same handle has to be a
-    // regular file, since a check on the path could be raced by a second
-    // session on the project.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut content = String::new();
-    file.take(MAX_CLAUDE_SETTINGS_BYTES)
-        .read_to_string(&mut content)
-        .ok()?;
+    let content = read_file(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&content).ok()?;
     let entries = value
         .get("sandbox")?
@@ -358,8 +366,8 @@ pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
         if !path.is_file() {
             continue;
         }
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
+        let content =
+            read_file(&path).map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
         let mut config: Config = toml::from_str(&content)
             .map_err(|e| format!("error: failed to parse {}: {e}", path.display()))?;
         if !config.secrets.is_empty() {
@@ -405,14 +413,7 @@ pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
     {
         return Ok(FilesConfig::default());
     }
-    if !path.is_file() {
-        return Err(format!(
-            "{} isn't a file, or links to something that isn't",
-            path.display()
-        ));
-    }
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let content = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let config: OnlyFiles =
         toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     check_files(&config.files.hide, &config.files.read_only)
@@ -562,8 +563,23 @@ target = "/workspace"
 
             let error = files_rules(&path).unwrap_err();
 
-            assert!(error.contains("redan.toml isn't a file"), "{error}");
+            assert!(error.contains("cannot read"), "{error}");
+            assert!(error.contains("redan.toml"), "{error}");
         }
+    }
+
+    /// Reading only the start of a large config could miss rules at its end.
+    #[test]
+    fn a_config_that_is_too_large_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redan.toml");
+        let mut content = "# a comment\n".repeat(100_000);
+        content.push_str("[files]\nhide = [\"secrets\"]\n");
+        std::fs::write(&path, content).unwrap();
+
+        let error = files_rules(&path).unwrap_err();
+
+        assert!(error.contains("larger than 1 MiB"), "{error}");
     }
 
     #[test]
