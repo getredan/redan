@@ -149,6 +149,38 @@ pub fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
     Ok(urls)
 }
 
+/// The hooks git knows, see <https://git-scm.com/docs/githooks>.
+const GIT_HOOKS: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
+
 /// Read-only patterns for files that host git reads as config when you run it
 /// in `dir`.
 ///
@@ -174,7 +206,10 @@ pub fn git_read_only(dir: &Path, base: &Path) -> Vec<String> {
         if let Some(file) = origin.strip_prefix("file:") {
             paths.push((toplevel.join(file), false));
         }
-        if let Some(hooks) = entry.strip_prefix("core.hookspath=") {
+        // An empty value turns hooks off.
+        if let Some(hooks) = entry.strip_prefix("core.hookspath=")
+            && !hooks.is_empty()
+        {
             paths.push((toplevel.join(hooks), true));
         }
     }
@@ -183,14 +218,20 @@ pub fn git_read_only(dir: &Path, base: &Path) -> Vec<String> {
         let Ok(path) = std::fs::canonicalize(&path) else {
             continue;
         };
-        // `core.hooksPath =` turns hooks off, and would stand for the whole
-        // repository here.
-        if path == toplevel {
-            continue;
-        }
         let Ok(inside) = path.strip_prefix(base) else {
             continue;
         };
+        // The hooks are next to everything else in the repository, and you
+        // still want to work on the rest.
+        if path == toplevel {
+            for hook in GIT_HOOKS {
+                patterns.push(format!(
+                    "/{}",
+                    crate::filter::escape_path(&inside.join(hook))
+                ));
+            }
+            continue;
+        }
         let suffix = if is_dir { "/" } else { "" };
         let pattern = format!("/{}{suffix}", crate::filter::escape_path(inside));
         if !patterns.contains(&pattern) {
@@ -513,6 +554,27 @@ mod tests {
         let patterns = git_read_only(&repo, dir.path());
 
         assert!(!patterns.contains(&"/app/".to_string()), "{patterns:?}");
+    }
+
+    /// A repository that only holds hooks can be its own `core.hooksPath`. You
+    /// still want to work in it.
+    #[test]
+    fn git_read_only_covers_hooks_at_the_top_of_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("hooks");
+        std::fs::create_dir(&repo).unwrap();
+        git_init(&repo);
+
+        for value in [".", repo.to_str().unwrap()] {
+            git_config(&repo, "core.hooksPath", value);
+
+            let patterns = git_read_only(&repo, dir.path());
+            let rules = crate::filter::Rules::new(&[], &patterns).unwrap();
+
+            assert!(rules.read_only("hooks/pre-commit"), "{value}");
+            assert!(!rules.read_only("hooks/README.md"), "{value}");
+            assert!(!rules.read_only("hooks/tests/pre-commit"), "{value}");
+        }
     }
 
     /// A clone of a protected repo with an entry in `.gitmodules` passes as

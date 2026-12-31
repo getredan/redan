@@ -468,6 +468,7 @@ fn policy_keeps_the_files_rules_of_your_directory() {
     sandbox.write("project/sub/secrets/key", "hidden-value");
     sandbox.write("project/sub/docs/guide.md", "guide");
     sandbox.write("project/shared/secrets/key", "hidden-value");
+    sandbox.write("project/shared/notes.md", "notes");
 
     let out = run_test_agent_in(
         "project/sub",
@@ -475,6 +476,7 @@ fn policy_keeps_the_files_rules_of_your_directory() {
         &["--mount", "../shared:/mnt"],
         "cat secrets/key 2>/dev/null && echo ESCAPED: read a hidden file; \
          cat /mnt/secrets/key 2>/dev/null && echo ESCAPED: read a hidden file in the other mount; \
+         test -e /mnt/notes.md || echo ESCAPED: the other mount is missing; \
          echo changed 2>/dev/null >docs/guide.md && echo ESCAPED: changed a read-only file; \
          cat docs/guide.md",
     );
