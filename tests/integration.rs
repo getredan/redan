@@ -2,6 +2,7 @@
 ///
 /// Require KVM (`/dev/kvm`) and a redan image named "test".
 /// Create it with: `redan image create test`
+use std::io::Read as _;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -80,7 +81,7 @@ fn end_to_end_secret_injection() {
         read_only_root: false,
     };
 
-    let vm_handle = vm::Vm::boot(&config).expect("boot VM");
+    let vm_handle = vm::Vm::boot(&config, &AtomicBool::new(false)).expect("boot VM");
     let net_sock = vm_handle.net_sock.try_clone().expect("clone net_sock");
 
     let _ = proxy::run(proxy::ProxyConfig {
@@ -170,7 +171,7 @@ fn synthetic_dns_resolution() {
         read_only_root: false,
     };
 
-    let vm_handle = vm::Vm::boot(&config).expect("boot VM");
+    let vm_handle = vm::Vm::boot(&config, &AtomicBool::new(false)).expect("boot VM");
     let net_sock = vm_handle.net_sock.try_clone().expect("clone net_sock");
 
     let _ = proxy::run(proxy::ProxyConfig {
@@ -203,4 +204,28 @@ fn synthetic_dns_resolution() {
         "{audit}"
     );
     assert_eq!(upstream.requests_for("api.fake.test").len(), 1, "{audit}");
+}
+
+/// The stop request can arrive in the new VM process, before libkrun or
+/// anything else there reacts to signals.
+#[test]
+fn a_guest_does_not_boot_after_a_stop_request() {
+    redan::check_kvm().expect("KVM required: /dev/kvm not accessible");
+    let _lock = VM_LOCK.lock().unwrap();
+    let config = vm::VmConfig {
+        rootfs: test_rootfs(),
+        vcpus: 1,
+        ram_mib: 256,
+        command: "exit 7".into(),
+        env: vec![],
+        virtiofs_mounts: vec![],
+        interactive: false,
+        read_only_root: true,
+    };
+
+    let mut vm_handle = vm::Vm::boot(&config, &AtomicBool::new(true)).expect("boot VM");
+    // The VM process holds the other end, so this returns once it's gone.
+    vm_handle.net_sock.read_to_end(&mut Vec::new()).unwrap();
+
+    assert_eq!(vm_handle.shutdown(), 130);
 }

@@ -519,18 +519,21 @@ fn your_terminal_works_after_a_timeout_with_input_from_a_file() {
 
     let out = sandbox.redan_in_terminal(
         &[
-            "exec --image test --timeout 1 -c 'sleep 20' < /dev/null;",
-            "stty -a",
+            "exec --image test --timeout 2 -c 'echo guest runs; sleep 20' < /dev/null;",
+            "echo status=$?; stty -a",
         ],
         "",
     );
 
-    let settings = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        settings.contains(" icanon") && settings.contains(" echo "),
-        "{}",
-        sandbox.explain(&out)
-    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 137 means that redan had to kill the VM.
+    for expected in ["guest runs", "status=137", " icanon", " echo "] {
+        assert!(
+            stdout.contains(expected),
+            "no {expected:?}\n{}",
+            sandbox.explain(&out)
+        );
+    }
 }
 
 /// `image import --force` checks its source before it removes the image it

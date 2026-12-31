@@ -281,12 +281,6 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         filters.push(filter);
         guest_mounts.push((tag, guest_path, read_only));
     }
-    // Ctrl-C and a closed terminal also end the `git` that says which of your
-    // files need protection (see `start_filter`), and then some are missing
-    // from its list. So the guest must not start after that.
-    if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
-        return Err(Failure::from("stopped before the guest started"));
-    }
     if !filters.is_empty() && !cfg.hide.is_empty() {
         // A test that imports a hidden module fails in the guest with an
         // error that doesn't mention redan, so say what's hidden up front.
@@ -454,6 +448,13 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
 
     let upstream = upstream()?;
 
+    // Ctrl-C and a closed terminal also end the `git` that says which of your
+    // files need protection (see `start_filter`), and then some are missing
+    // from its list. So the guest must not start after that.
+    if signals::STOP_REQUESTED.load(Ordering::Relaxed) {
+        return Err(Failure::from("stopped before the guest started"));
+    }
+
     // libkrun handles raw terminal mode inside krun_start_enter via its
     // implicit console setup (setup_terminal_raw_mode). Calling cfmakeraw
     // here before libkrun breaks console output due to interaction between
@@ -463,8 +464,8 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // one, not just in interactive mode.
     redan::terminal::save_terminal();
 
-    let vm_handle =
-        vm::Vm::boot(&vm_config).map_err(|e| Failure::from(format!("failed to boot VM: {e}")))?;
+    let vm_handle = vm::Vm::boot(&vm_config, &signals::STOP_REQUESTED)
+        .map_err(|e| Failure::from(format!("failed to boot VM: {e}")))?;
 
     if let Err(e) = signals::leave_ctrl_c_to_the_guest() {
         // Not fatal, Ctrl-C would then stop the whole session.
