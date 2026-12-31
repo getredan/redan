@@ -225,14 +225,20 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // relative paths) instead of in `/`.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     let mut workdir: Option<(usize, String)> = None;
-    for (i, spec) in cfg.mount_specs.iter().enumerate() {
+    let mut mounts: Vec<(MountSpec, PathBuf)> = Vec::new();
+    for spec in &cfg.mount_specs {
+        let mount = check_mount(spec)?;
+        let source = std::fs::canonicalize(&mount.host)
+            .map_err(|e| Failure::from(format!("error: cannot resolve {}: {e}", mount.host)))?;
+        mounts.push((mount, source));
+    }
+    let git_paths = git_paths(&cfg.project, &mounts)?;
+    for (i, (mount, source)) in mounts.into_iter().enumerate() {
         let MountSpec {
             host: host_path,
             guest: guest_path,
             read_only,
-        } = check_mount(spec)?;
-        let source = std::fs::canonicalize(&host_path)
-            .map_err(|e| Failure::from(format!("error: cannot resolve {host_path}: {e}")))?;
+        } = mount;
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
         if let Some(cwd) = &cwd
@@ -250,7 +256,15 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(session_id, &tag, &source, cfg, Some(&audit_log_path), dirs)?;
+        let filter = start_filter(
+            session_id,
+            &tag,
+            &source,
+            cfg,
+            &git_paths,
+            Some(&audit_log_path),
+            dirs,
+        )?;
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -603,6 +617,22 @@ fn invalid_secret(spec: &str, e: &str) -> Failure {
     }
 }
 
+/// What decides which programs host git runs in your project and in every
+/// mount. A repository can keep its hooks in another one, so each mount needs
+/// the paths of all of them.
+fn git_paths(project: &Path, mounts: &[(MountSpec, PathBuf)]) -> Result<Vec<PathBuf>, Failure> {
+    if mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut paths = redan::git::protected_paths(project)?;
+    for (_, source) in mounts {
+        if source != project {
+            paths.extend(redan::git::protected_paths(source)?);
+        }
+    }
+    Ok(paths)
+}
+
 /// The mount `spec` names, if its guest path is one redan allows and its
 /// source exists outside any `.git` directory.
 fn check_mount(spec: &str) -> Result<MountSpec, Failure> {
@@ -822,6 +852,7 @@ fn start_filter(
     tag: &str,
     source: &Path,
     cfg: &LaunchRequest,
+    git_paths: &[PathBuf],
     audit_log_path: Option<&str>,
     dirs: &Dirs,
 ) -> Result<FilterProcess, Failure> {
@@ -834,12 +865,7 @@ fn start_filter(
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
     let mut read_only = redan::filter::builtin_read_only();
-    let git_rules = |dir| redan::project::git_read_only(dir, base).map_err(Failure::from);
-    read_only.extend(git_rules(&cfg.project)?);
-    // A mount can be a repository of its own, like a submodule.
-    if source != cfg.project {
-        read_only.extend(git_rules(source)?);
-    }
+    read_only.extend(redan::filter::patterns_for_paths(git_paths, base));
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
     for pattern in redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project) {

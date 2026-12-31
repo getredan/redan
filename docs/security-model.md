@@ -26,9 +26,11 @@ and are injected into HTTP requests at the network layer.
   only knows `.git` by name. Files the repository's config includes from the
   working tree, and the directory `core.hooksPath` points at, are read-only
   as well, from what host git reports when the session starts. That includes
-  ones that don't exist yet and every link on the way there, and the hooks
-  and config of a git directory with another name, like a bare clone in
-  `.bare`. redan doesn't start if git can't read its config. Nothing
+  ones that don't exist yet, every link on the way there, config behind an
+  `includeIf` that doesn't apply right now, and the hooks and config of a git
+  directory with another name, like a bare clone in `.bare`. It counts across
+  mounts, since one repository can keep its hooks in another. redan doesn't
+  start if git can't read its config. Nothing
   made outside a `.git` directory can be moved or linked into one. Symlinks
   that point out of the mount or at a protected path, FIFOs and device
   files are refused. A second mount of a folder goes by the same paths, so

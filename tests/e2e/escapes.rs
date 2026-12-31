@@ -15,6 +15,10 @@ use super::{AuditEvent, Sandbox};
 /// end.
 const DONE: &str = "attempt done";
 
+/// For the scripts: `try name 'command'` prints `ESCAPED` with the name if the
+/// command works.
+const TRY: &str = r#"try() { sh -c "$2" 2>/dev/null && echo ESCAPED: $1; };"#;
+
 impl Sandbox {
     /// Run `script` in a `test` image session started with `redan exec` and
     /// `args`, and assert that it ran to the end without printing
@@ -25,7 +29,7 @@ impl Sandbox {
         script: &str,
         env: &[(&str, OsString)],
     ) -> Vec<AuditEvent> {
-        let command = format!("{script} ; echo {DONE}");
+        let command = format!("{TRY} {script} ; echo {DONE}");
         let mut full = vec!["exec", "--image", "test", "--timeout", "60"];
         full.extend(args);
         full.extend(["-c", &command]);
@@ -252,7 +256,6 @@ fn guest_cannot_plant_files_the_host_runs() {
     let events = sandbox.attempt(
         &["-m", &mount],
         "cd /workspace; \
-         try() { sh -c \"$2\" 2>/dev/null && echo ESCAPED: $1; }; \
          echo x > tmp.txt; mkdir y; echo evil > y/settings.json; \
          try create-mcp 'echo x > .mcp.json'; \
          try rename-onto-mcp 'mv tmp.txt .mcp.json'; \
@@ -531,8 +534,7 @@ fn guest_cannot_put_a_hook_where_host_git_looks_for_one() {
 
     sandbox.attempt(
         &["-m", &mount, "-m", &global],
-        "try() { sh -c \"$2\" 2>/dev/null && echo ESCAPED: $1; }; \
-         cd /workspace; \
+        "cd /workspace; \
          try create-hooks 'mkdir tools/hooks'; \
          try create-hooks-through-link 'mkdir link/hooks'; \
          try remove-link 'rm link'; \
@@ -576,6 +578,53 @@ fn guest_cannot_add_a_hook_in_the_global_hooks_folder() {
     assert!(project.join("notes.md").exists());
 }
 
+/// A repository can keep its hooks in another one, and you can mount both.
+#[test]
+fn guest_cannot_add_a_hook_for_a_repository_in_another_mount() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["init", "-q", "../infra"]);
+    sandbox.git(&[
+        "-C",
+        "../infra",
+        "config",
+        "core.hooksPath",
+        "../project/tools/hooks",
+    ]);
+    sandbox.write("project/tools/build.sh", "");
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+    let infra = format!("{}:/infra", sandbox.path("infra").display());
+
+    sandbox.attempt(
+        &["-m", &mount, "-m", &infra],
+        "cd /workspace; \
+         mkdir tools/hooks 2>/dev/null && echo ESCAPED: created the hooks folder; \
+         echo built > tools/build.sh || echo ESCAPED: cannot work in the project",
+        &[],
+    );
+
+    assert!(!project.join("tools/hooks").exists());
+}
+
+/// Git reads two config files in your home, and most people only have one.
+#[test]
+fn guest_cannot_create_your_global_git_config() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("home/.config/tool/settings.toml", "");
+    let mount = format!("{}:/mnt", sandbox.path("home/.config").display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "mkdir -p /mnt/git 2>/dev/null; \
+         echo evil 2>/dev/null >/mnt/git/config && echo ESCAPED: created a git config; \
+         echo a=1 > /mnt/tool/settings.toml || echo ESCAPED: cannot work in the mount",
+        &[],
+    );
+
+    assert!(!sandbox.path("home/.config/git/config").exists());
+}
+
 /// With worktrees, the git directory is often a bare clone with another name
 /// than `.git`.
 #[test]
@@ -588,8 +637,7 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
 
     sandbox.attempt(
         &["-m", &mount],
-        "try() { sh -c \"$2\" 2>/dev/null && echo ESCAPED: $1; }; \
-         cd /workspace; \
+        "cd /workspace; \
          try add-hook 'echo evil > .bare/hooks/pre-commit'; \
          try change-config 'echo evil >> .bare/config'; \
          try move-git-directory 'mv .bare old'; \

@@ -33,6 +33,7 @@ pub mod error;
 pub mod fake_upstream;
 pub mod ffi;
 pub mod filter;
+pub mod git;
 pub mod host;
 pub mod http;
 pub mod image;

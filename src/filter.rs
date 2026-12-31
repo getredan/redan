@@ -115,6 +115,22 @@ const GIT_WRITES: &[&str] = &[
     "gc.log",
 ];
 
+/// What decides in a git directory which programs git runs, for one with
+/// another name than `.git`. Everything else in it stays writable, since the
+/// worktrees of a bare repository can be right inside it.
+pub(crate) const GIT_DIR_CONFIG: &[&str] = &[
+    "commondir",
+    "config",
+    "config.worktree",
+    "hooks",
+    "info",
+    "modules",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+    "worktrees",
+];
+
 /// [`BUILTIN_READ_ONLY`], plus every `.git` directory at any depth except
 /// for [`GIT_WRITES`].
 #[must_use]
@@ -211,6 +227,27 @@ fn reanchor_pattern(pattern: &str, dir: &Path) -> String {
         return pattern.to_string();
     }
     format!("/{}/{glob}", escape_path(dir))
+}
+
+/// The patterns for absolute `paths` in a mount whose rules start at `base`.
+/// Leaves out what's outside it. None of the paths may go through a link.
+#[must_use]
+pub fn patterns_for_paths(paths: &[PathBuf], base: &Path) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for path in paths {
+        let pattern = if base.starts_with(path) {
+            // Everything in the mount is below this path.
+            "*".to_string()
+        } else if let Ok(inside) = path.strip_prefix(base) {
+            format!("/{}", escape_path(inside))
+        } else {
+            continue;
+        };
+        if !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    patterns
 }
 
 /// `path` for use in a pattern. A directory can have a name like `[slug]`,

@@ -92,6 +92,7 @@ internet (only allowed hosts)
 | `error.rs` | Error types |
 | `filter.rs` | Project filter: FUSE passthrough with hide and read-only rules, served by `redan fuse-filter` |
 | `ffi.rs` | libkrun FFI bindings |
+| `git.rs` | Host git: running it, and the files that decide what it runs |
 | `host.rs` | Hostnames and allowlist patterns: what a name is and how patterns match |
 | `http.rs` | HTTP/1.1 request heads, parsed once for every check the proxy refuses requests on |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
