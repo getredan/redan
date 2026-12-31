@@ -47,6 +47,26 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Where your `fusermount3` is. The project filter mounts with it.
+#[expect(
+    clippy::unwrap_used,
+    reason = "a test helper outside a #[test] fn: without fusermount3 the test must fail"
+)]
+fn fusermount3() -> String {
+    let which = Command::new("which").arg("fusermount3").output().unwrap();
+    String::from_utf8(which.stdout).unwrap().trim().to_string()
+}
+
+/// Send `signal`, like `-INT`, to `target`: a pid, or `-` and the id of a
+/// process group.
+fn send(signal: &str, target: &str) {
+    let sent = Command::new("kill").args([signal, "--", target]).status();
+    assert!(
+        sent.is_ok_and(|status| status.success()),
+        "kill {signal} -- {target} failed"
+    );
+}
+
 /// Poll `condition` for up to 20 seconds, and fail the test with `what` if it
 /// never holds.
 fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -71,6 +91,19 @@ impl Sandbox {
             .stdin(Stdio::null())
             .output()
             .unwrap()
+    }
+
+    /// `redan` with `args`, without a terminal and in a process group of its
+    /// own. Programs that a shell runs in the background ignore Ctrl-C and
+    /// Ctrl-\, and that may include this test, so `env` turns that off.
+    fn in_own_group(&self, args: &[&str]) -> Command {
+        let mut command = self.command("env");
+        command
+            .args(["--default-signal=INT,QUIT", env!("CARGO_BIN_EXE_redan")])
+            .args(args)
+            .process_group(0)
+            .stdin(Stdio::null());
+        command
     }
 
     /// Start a detached session and wait until its guest has read the
@@ -219,12 +252,7 @@ fn a_detached_session_survives_ctrl_c_in_the_script_that_started_it() {
     let mut script = KillOnDrop(script);
     sandbox.wait_for_guest();
 
-    let group = format!("-{}", script.0.id());
-    let sent = Command::new("kill")
-        .args(["-INT", "--", &group])
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    send("-INT", &format!("-{}", script.0.id()));
     script.0.wait().unwrap();
     sandbox.write("project/signalled", "");
 
@@ -239,9 +267,7 @@ fn a_detached_session_survives_ctrl_c_in_the_script_that_started_it() {
 fn stop_cleans_up_after_a_session_it_had_to_kill() {
     let sandbox = session_sandbox();
     sandbox.start_detached();
-    let pid = sandbox.session_meta().process.pid.to_string();
-    let frozen = Command::new("kill").args(["-STOP", &pid]).status().unwrap();
-    assert!(frozen.success());
+    send("-STOP", &sandbox.session_meta().process.pid.to_string());
 
     let stop = sandbox.manage(&["stop"]);
 
@@ -252,6 +278,146 @@ fn stop_cleans_up_after_a_session_it_had_to_kill() {
         sandbox.explain(&stop)
     );
     sandbox.assert_cleaned_up("stopped");
+}
+
+/// Otherwise `redan sessions remove` fails right after a session.
+#[test]
+fn your_project_is_unmounted_once_redan_exits() {
+    let sandbox = session_sandbox();
+
+    let out = sandbox.redan(&["run", "test", "--", "-c", "true"], &[]);
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
+
+    assert!(out.status.success(), "{}", sandbox.explain(&out));
+    let session_dir = sandbox.session_dir();
+    assert!(
+        !mounts.contains(session_dir.to_str().unwrap()),
+        "still mounted:\n{mounts}"
+    );
+}
+
+/// A session that was killed can't clean up after itself, so the next one
+/// does it.
+#[test]
+fn a_new_session_cleans_up_after_one_that_was_killed() {
+    let sandbox = session_sandbox();
+    let killed_dir = sandbox.start_detached();
+    let killed = sandbox.session_meta();
+    send("-KILL", &killed.process.pid.to_string());
+    wait_until("the session ending", || !killed.is_running());
+    assert!(killed_dir.join("guest").exists());
+
+    let out = sandbox.redan(&["exec", "--image", "test", "-c", "true"], &[]);
+
+    assert!(out.status.success(), "{}", sandbox.explain(&out));
+    assert!(!killed_dir.join("guest").exists());
+}
+
+/// Until the guest runs, Ctrl-C is meant for redan. The session has to clean
+/// up then too, so it can't just die. The guest must not start anymore: Ctrl-C
+/// also ends the `git` that redan asks which files to protect.
+#[test]
+fn ctrl_c_while_your_project_gets_mounted_ends_the_session() {
+    let sandbox = session_sandbox();
+    // The project filter runs this `fusermount3` to mount, and redan runs the
+    // filter. To unmount (`-u`), redan runs it itself.
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = -u ] || kill -INT $(ps -o ppid= -p $PPID)\nexec '{}' \"$@\"\n",
+        fusermount3()
+    );
+    sandbox.write("bin/fusermount3", &script);
+    let bin = sandbox.path("bin");
+    std::fs::set_permissions(bin.join("fusermount3"), Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let out = sandbox
+        .in_own_group(&["run", "test", "--timeout", "20", "--", "-c", WAIT_IN_GUEST])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stopped before the guest started"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    sandbox.assert_cleaned_up("stopped");
+}
+
+/// Ctrl-\ sends SIGQUIT. In a terminal the guest gets the key, but not when
+/// redan reads its input from somewhere else.
+#[test]
+fn ctrl_backslash_deletes_the_sessions_copy_of_your_credentials() {
+    let sandbox = session_sandbox();
+    let session = sandbox
+        .in_own_group(&["run", "test", "--timeout", "60", "--", "-c", WAIT_IN_GUEST])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut session = KillOnDrop(session);
+    sandbox.wait_for_guest();
+
+    send("-QUIT", &format!("-{}", session.0.id()));
+
+    wait_until("redan ending", || session.0.try_wait().unwrap().is_some());
+    sandbox.assert_cleaned_up("stopped");
+}
+
+/// In a terminal the guest gets Ctrl-C as a key. A program like `timeout` can
+/// still send the signal, and then it ends the VM process.
+#[test]
+fn a_sigint_from_another_program_ends_a_session_in_a_terminal() {
+    let sandbox = session_sandbox();
+    let script = format!("'{WAIT_IN_GUEST}'");
+    let terminal = sandbox
+        .in_terminal(&["run", "test", "--timeout", "60", "--", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _terminal = KillOnDrop(terminal);
+    sandbox.wait_for_guest();
+    let session = sandbox.session_meta();
+
+    send("-INT", &format!("-{}", session.process.pid));
+
+    wait_until("the session ending", || !session.is_running());
+    sandbox.assert_cleaned_up("failed");
+}
+
+/// A script can ignore Ctrl-C for the programs it starts.
+#[test]
+fn an_ignored_sigint_does_not_end_a_session_in_a_terminal() {
+    let sandbox = session_sandbox();
+    let command_line = format!(
+        "trap '' INT; '{}' run test --timeout 60 -- -c '{WAIT_FOR_SIGNAL}'",
+        env!("CARGO_BIN_EXE_redan")
+    );
+    let terminal = sandbox
+        .command("script")
+        .args(["-q", "-e", "-c", &command_line, "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _terminal = KillOnDrop(terminal);
+    sandbox.wait_for_guest();
+    let session = sandbox.session_meta();
+
+    let vm_process = Command::new("pgrep")
+        .args(["-P", &session.process.pid.to_string(), "--newest"])
+        .output()
+        .unwrap();
+    let vm_process = String::from_utf8(vm_process.stdout).unwrap();
+    send("-INT", vm_process.trim());
+    sandbox.write("project/signalled", "");
+
+    wait_until("the session ending", || !session.is_running());
+    sandbox.assert_cleaned_up("finished");
 }
 
 /// Closing the terminal window sends the session a SIGHUP.
@@ -305,9 +471,7 @@ fn a_closed_terminal_ends_a_session_that_waits_for_vault() {
         request.is_some()
     });
 
-    let pid = session.0.id().to_string();
-    let sent = Command::new("kill").args(["-HUP", &pid]).status().unwrap();
-    assert!(sent.success());
+    send("-HUP", &session.0.id().to_string());
 
     wait_until("redan ending", || session.0.try_wait().unwrap().is_some());
 }
@@ -320,9 +484,7 @@ fn a_session_that_fails_to_start_deletes_its_copy_of_your_credentials() {
     let bin = sandbox.path("bin");
     std::fs::create_dir(&bin).unwrap();
     // The project filter needs this one.
-    let which = Command::new("which").arg("fusermount3").output().unwrap();
-    let fusermount3 = String::from_utf8(which.stdout).unwrap();
-    std::os::unix::fs::symlink(fusermount3.trim(), bin.join("fusermount3")).unwrap();
+    std::os::unix::fs::symlink(fusermount3(), bin.join("fusermount3")).unwrap();
 
     let out = sandbox.redan(
         &["run", "test", "--browser", "--", "-c", "true"],
@@ -387,10 +549,8 @@ fn ctrl_c_and_nohup_leave_the_guest_running_with_your_project() {
     sandbox.wait_for_guest();
 
     let group = format!("-{}", session.id());
-    for signal in ["-INT", "-HUP"] {
-        let sent = Command::new("kill").args([signal, "--", &group]).status();
-        assert!(sent.unwrap().success());
-    }
+    send("-INT", &group);
+    send("-HUP", &group);
     sandbox.write("project/signalled", "");
     let out = session.wait_with_output().unwrap();
 

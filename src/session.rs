@@ -168,7 +168,7 @@ pub enum SessionStatus {
     Running,
     Finished,
     Failed,
-    /// Ended from outside, by `redan stop` or a closed terminal.
+    /// Ended from outside, for example by `redan stop` or a closed terminal.
     Stopped,
 }
 

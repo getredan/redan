@@ -18,6 +18,7 @@ use std::os::raw::c_char;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi;
 use crate::rootfs::Rootfs;
@@ -152,6 +153,9 @@ impl Vm {
     /// exits, the child closes its socket end and the peer sees EOF.
     /// Call `shutdown()` to reap the child and get the guest exit code.
     ///
+    /// A signal handler of the caller sets `stop` when the session should
+    /// end. The guest doesn't boot anymore after that.
+    ///
     /// Must be called before the process spawns any threads: the child
     /// inherits only the calling thread, and a lock held by another
     /// thread at fork time would deadlock the child.
@@ -162,7 +166,7 @@ impl Vm {
     /// created or if `fork` fails. Failures inside the forked child never
     /// reach the caller: they make the child exit with the VMM error code,
     /// which `shutdown()` reports.
-    pub fn boot(config: &VmConfig) -> std::io::Result<Self> {
+    pub fn boot(config: &VmConfig, stop: &AtomicBool) -> std::io::Result<Self> {
         let (host_sock, guest_sock) = UnixStream::pair()?;
         let guest_fd = guest_sock.as_raw_fd();
 
@@ -193,6 +197,26 @@ impl Vm {
                 // SAFETY: _exit has no preconditions. Skipping destructors
                 // and atexit handlers is intended in the forked child.
                 unsafe { libc::_exit(EXIT_VMM_ERROR) };
+            }
+            // Ctrl-C is for the guest, and libkrun passes it on once the guest
+            // runs. Until then it should end this process, but a handler
+            // inherited from the parent would swallow it.
+            // SAFETY: SIGINT is a valid signal that can be caught, and SIG_DFL
+            // is a constant, not a function that could be called.
+            let inherited = unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
+            if inherited == libc::SIG_IGN {
+                // A script can ignore Ctrl-C for the programs it starts. Leave
+                // it like that.
+                // SAFETY: SIGINT is the same valid signal as above, and SIG_IGN
+                // is a constant, not a function that could be called.
+                unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+            }
+            // The inherited handler may already have run in this process, where
+            // nothing else looks at `stop`. Exit as if Ctrl-C had ended it.
+            if stop.load(Ordering::Relaxed) {
+                // SAFETY: _exit has no preconditions. Skipping destructors
+                // and atexit handlers is intended in the forked child.
+                unsafe { libc::_exit(128 + libc::SIGINT) };
             }
             // Close the host end so the parent's proxy sees EOF when
             // this child dies, not a silently held-open socket.

@@ -2,6 +2,7 @@
 
 use std::io::{self, IsTerminal};
 use std::mem::MaybeUninit;
+use std::os::fd::RawFd;
 use std::sync::Mutex;
 
 #[must_use]
@@ -35,14 +36,27 @@ pub fn host_terminal_size() -> Option<(u16, u16)> {
     }
 }
 
-/// Read the termios settings of stdin.
-fn get_termios() -> io::Result<libc::termios> {
+/// The terminal that libkrun puts into raw mode: the first of stdin, stdout and
+/// stderr that is one.
+fn raw_mode_terminal() -> Option<RawFd> {
+    if io::stdin().is_terminal() {
+        Some(libc::STDIN_FILENO)
+    } else if io::stdout().is_terminal() {
+        Some(libc::STDOUT_FILENO)
+    } else if io::stderr().is_terminal() {
+        Some(libc::STDERR_FILENO)
+    } else {
+        None
+    }
+}
+
+/// Read the termios settings of `terminal`.
+fn get_termios(terminal: RawFd) -> io::Result<libc::termios> {
     let mut termios = MaybeUninit::<libc::termios>::uninit();
     // SAFETY: `tcgetattr` writes one `termios` through its second argument.
     // `termios.as_mut_ptr()` points to writable, properly aligned memory of
-    // that type, and STDIN_FILENO is a valid descriptor number (a closed one
-    // makes the call fail with EBADF instead).
-    let ret = unsafe { libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) };
+    // that type. A closed or invalid descriptor makes the call fail with EBADF.
+    let ret = unsafe { libc::tcgetattr(terminal, termios.as_mut_ptr()) };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -52,20 +66,13 @@ fn get_termios() -> io::Result<libc::termios> {
     Ok(unsafe { termios.assume_init() })
 }
 
-/// Apply termios settings to stdin immediately.
-fn set_termios(termios: &libc::termios) -> io::Result<()> {
+/// Apply termios settings to `terminal` immediately.
+fn set_termios(terminal: RawFd, termios: &libc::termios) -> io::Result<()> {
     // SAFETY: `tcsetattr` reads one `termios` through its third argument.
     // The pointer comes from a reference, so it is non-null, aligned, and
-    // points to an initialized value that outlives the call. STDIN_FILENO is
-    // a valid descriptor number (a closed one makes the call fail with EBADF
-    // instead).
-    let ret = unsafe {
-        libc::tcsetattr(
-            libc::STDIN_FILENO,
-            libc::TCSANOW,
-            std::ptr::from_ref(termios),
-        )
-    };
+    // points to an initialized value that outlives the call. A closed or
+    // invalid descriptor makes the call fail with EBADF.
+    let ret = unsafe { libc::tcsetattr(terminal, libc::TCSANOW, std::ptr::from_ref(termios)) };
     if ret != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -75,7 +82,7 @@ fn set_termios(termios: &libc::termios) -> io::Result<()> {
 /// Terminal state saved before booting the VM. libkrun puts the shared
 /// TTY into raw mode inside the VM child process; the parent restores
 /// from this global after reaping the child.
-static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
+static SAVED_TERMIOS: Mutex<Option<(RawFd, libc::termios)>> = Mutex::new(None);
 
 /// Restore the terminal to the state captured by [`save_terminal`].
 ///
@@ -84,27 +91,27 @@ static SAVED_TERMIOS: Mutex<Option<libc::termios>> = Mutex::new(None);
 /// do this on clean guest shutdown, but not when the child is killed).
 pub fn restore_saved_terminal() {
     if let Ok(guard) = SAVED_TERMIOS.lock()
-        && let Some(ref original) = *guard
+        && let Some((terminal, original)) = &*guard
     {
         // Best effort: this runs on the way out, where there is nothing
         // useful to do about a failure.
-        let _ = set_termios(original);
+        let _ = set_termios(*terminal, original);
     }
 }
 
 /// Save the current terminal state for [`restore_saved_terminal`],
-/// without modifying the terminal mode. No-op if stdin is not a TTY
+/// without modifying the terminal mode. No-op if redan has no terminal
 /// or a state was already saved.
 pub fn save_terminal() {
-    if !stdin_is_tty() {
+    let Some(terminal) = raw_mode_terminal() else {
         return;
-    }
-    let Ok(current) = get_termios() else {
+    };
+    let Ok(current) = get_termios(terminal) else {
         return;
     };
     if let Ok(mut saved) = SAVED_TERMIOS.lock()
         && saved.is_none()
     {
-        *saved = Some(current);
+        *saved = Some((terminal, current));
     }
 }

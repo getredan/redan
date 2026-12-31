@@ -107,6 +107,26 @@ pub(crate) fn attach(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failur
     Err(Failure::from(reason))
 }
 
+/// Delete the directory session `id` shared with its guest. It holds copies of
+/// your credentials, so you get a warning if it can't be deleted.
+pub(crate) fn remove_guest_share_or_warn(id: &str, dirs: &Dirs) {
+    if let Err(e) = session::remove_guest_share(id, dirs) {
+        let share = session::guest_share_dir(id, dirs);
+        eprintln!("warning: cannot remove {}: {e}", share.display());
+    }
+}
+
+/// Call [`remove_guest_share_or_warn`] for every session that isn't running
+/// anymore. A session does that itself when it ends, but not if it crashed or
+/// was killed.
+pub(crate) fn remove_leftover_guest_shares(dirs: &Dirs) {
+    for session in session::list_sessions(dirs) {
+        if !session.is_running() {
+            remove_guest_share_or_warn(&session.id, dirs);
+        }
+    }
+}
+
 /// Convert a pid read from session metadata into a value that is safe to pass
 /// to `kill(2)`.
 ///
@@ -156,6 +176,8 @@ pub(crate) fn stop(id_or_name: Option<&str>, dirs: &Dirs) -> Result<(), Failure>
     let mut meta = find(id_or_name, dirs)?;
 
     if !meta.is_running() {
+        // It couldn't do this itself if it crashed or was killed.
+        remove_guest_share_or_warn(&meta.id, dirs);
         return Err(Failure::from(format!("session {} is not running", meta.id)));
     }
 
@@ -245,7 +267,8 @@ mod tests {
         assert_eq!(without_log, reason);
     }
 
-    /// Dirs under `home` with a running session `aa11`, and its process.
+    /// Dirs under `home` with a running session `aa11` that has a file in its
+    /// guest share, and the session's process.
     fn running_session(home: &std::path::Path) -> (Dirs, std::process::Child) {
         let dirs = Dirs::from_env(|var| (var == "HOME").then(|| home.into())).unwrap();
         let process = std::process::Command::new("sleep")
@@ -255,7 +278,40 @@ mod tests {
         let mut meta = session::SessionMeta::new("aa11", None, "bash").unwrap();
         meta.process = session::Process::find(process.id()).unwrap();
         meta.save(&dirs).unwrap();
+        let share = session::guest_share_dir("aa11", &dirs);
+        std::fs::create_dir(&share).unwrap();
+        std::fs::write(share.join("ca.pem"), "PEM").unwrap();
         (dirs, process)
+    }
+
+    /// The guest of a running session may not have read its share yet.
+    #[test]
+    fn leftover_guest_shares_are_deleted_but_not_those_of_running_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mut process) = running_session(home.path());
+        let share = session::guest_share_dir("aa11", &dirs);
+
+        remove_leftover_guest_shares(&dirs);
+        let kept_while_running = share.exists();
+        process.kill().unwrap();
+        process.wait().unwrap();
+        remove_leftover_guest_shares(&dirs);
+
+        assert!(kept_while_running);
+        assert!(!share.exists());
+    }
+
+    #[test]
+    fn stop_deletes_the_guest_share_of_a_session_that_was_killed() {
+        let home = tempfile::tempdir().unwrap();
+        let (dirs, mut process) = running_session(home.path());
+        process.kill().unwrap();
+        process.wait().unwrap();
+
+        let error = stop(Some("aa11"), &dirs).unwrap_err().to_string();
+
+        assert_eq!(error, "session aa11 is not running");
+        assert!(!session::guest_share_dir("aa11", &dirs).exists());
     }
 
     /// The share holds copies of your credentials, so you have to know.
@@ -264,8 +320,6 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (dirs, mut process) = running_session(home.path());
         let share = session::guest_share_dir("aa11", &dirs);
-        std::fs::create_dir(&share).unwrap();
-        std::fs::write(share.join("ca.pem"), "PEM").unwrap();
         std::fs::set_permissions(&share, Permissions::from_mode(0o500)).unwrap();
 
         let error = stop(Some("aa11"), &dirs).unwrap_err().to_string();

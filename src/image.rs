@@ -247,7 +247,8 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
         read_only_root: false,
     };
 
-    let vm_handle = vm::Vm::boot(&config)?;
+    let stop = AtomicBool::new(false);
+    let vm_handle = vm::Vm::boot(&config, &stop)?;
 
     // Run proxy until VM completes (generous timeout for package installation)
     let _ = proxy::run(proxy::ProxyConfig {
@@ -255,7 +256,7 @@ fn build_image(dest: &Path, packages: &[String], run_commands: &[String]) -> io:
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &[],                      // no secrets during build
         timeout: Duration::from_secs(600), // 10 min for builds
-        stop: &AtomicBool::new(false),
+        stop: &stop,
         allowlist: crate::host::Allowlist::All, // unrestricted during build
         audit_log: None,
         discover: false,

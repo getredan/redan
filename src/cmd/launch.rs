@@ -229,6 +229,7 @@ fn launch(
     if let Some(loaded) = policy {
         eprintln!("policy: {}", cmd::policy::describe(loaded));
     }
+    cmd::session::remove_leftover_guest_shares(dirs);
     if mode == LaunchMode::Detached {
         cmd::daemon::spawn(&request, dirs)?;
         Ok(0)

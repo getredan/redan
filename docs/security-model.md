@@ -301,7 +301,9 @@ directory per project under `~/.local/state/redan/homes/` (the directory mode
 their own credential files. The network-injected path (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
 keeps the secret host-side and is preferred.
 
-`redan stop` and closing the terminal end the session properly, so the share
-gets deleted then too. If redan crashes or gets a SIGKILL from something other
-than `redan stop`, the share stays in `~/.local/state/redan/sessions/<id>/guest/`
-until you run `redan sessions remove`.
+`redan stop`, closing the terminal, and Ctrl-C while the session starts all end
+the session properly, so the share gets deleted then too. Once the guest runs,
+Ctrl-C goes to the agent. If redan crashes or gets a SIGKILL from something
+other than `redan stop`, the share stays in
+`~/.local/state/redan/sessions/<id>/guest/` until you start the next session, or
+run `redan stop <id>` or `redan sessions remove`.

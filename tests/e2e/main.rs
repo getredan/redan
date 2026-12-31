@@ -172,8 +172,12 @@ impl Sandbox {
     /// go through a shell.
     fn in_terminal(&self, args: &[&str]) -> Command {
         let command_line = format!("'{}' {}", env!("CARGO_BIN_EXE_redan"), args.join(" "));
-        let mut command = self.command("script");
-        command.args(["-q", "-e", "-c", &command_line, "/dev/null"]);
+        let mut command = self.command("env");
+        command
+            // Programs that a shell runs in the background ignore Ctrl-C, and
+            // that may include this test.
+            .args(["--default-signal=INT,QUIT", "script", "-q", "-e"])
+            .args(["-c", &command_line, "/dev/null"]);
         command
     }
 
@@ -504,6 +508,32 @@ fn a_command_that_traps_ctrl_c_keeps_its_exit_status() {
         sandbox.explain(&out)
     );
     assert_eq!(out.status.code(), Some(5), "{}", sandbox.explain(&out));
+}
+
+/// libkrun puts your terminal into raw mode, also when redan reads its input
+/// from a file. A session that hits its timeout is killed, so redan has to put
+/// the terminal back, or you wouldn't see what you type.
+#[test]
+fn your_terminal_works_after_a_timeout_with_input_from_a_file() {
+    let sandbox = Sandbox::new("test");
+
+    let out = sandbox.redan_in_terminal(
+        &[
+            "exec --image test --timeout 2 -c 'echo guest runs; sleep 20' < /dev/null;",
+            "echo status=$?; stty -a",
+        ],
+        "",
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // 137 means that redan had to kill the VM.
+    for expected in ["guest runs", "status=137", " icanon", " echo "] {
+        assert!(
+            stdout.contains(expected),
+            "no {expected:?}\n{}",
+            sandbox.explain(&out)
+        );
+    }
 }
 
 /// `image import --force` checks its source before it removes the image it
