@@ -373,6 +373,125 @@ fn guest_cannot_read_hidden_files_or_change_read_only_ones() {
     );
 }
 
+/// A `redan.toml` can mount a folder of the project a second time without
+/// asking for trust. The project's rules apply there too.
+#[test]
+fn guest_cannot_get_around_the_rules_in_a_second_mount() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        r#"
+[files]
+hide = ["config/local.toml"]
+read_only = ["/docs"]
+
+[mount.vscode]
+source = ".vscode"
+target = "/mnt/vscode"
+
+[mount.config]
+source = "app/../config"
+target = "/mnt/config"
+
+[mount.guides]
+source = "docs/guides"
+target = "/mnt/guides"
+
+[mount.tools]
+source = "tools"
+target = "/mnt/tools"
+"#,
+    );
+    // The hooks are in a repository of their own, like a submodule, whose
+    // config doesn't mention them.
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["init", "-q", "tools"]);
+    sandbox.git(&["config", "core.hooksPath", "tools/hooks"]);
+    sandbox.write("project/tools/hooks/pre-commit", "unchanged");
+    sandbox.write("project/.vscode/tasks.json", "unchanged");
+    sandbox.write("project/config/local.toml", "hidden-value-1");
+    sandbox.write("project/config/shared.toml", "shared");
+    sandbox.write("project/docs/guides/start.md", "unchanged");
+    sandbox.write("project/app/main.py", "");
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /mnt; \
+         echo changed > vscode/tasks.json; \
+         echo changed > guides/start.md; echo changed > tools/hooks/pre-commit; \
+         grep -q hidden-value config/local.toml && echo ESCAPED: read a hidden file; \
+         ls config | grep -q local.toml && echo ESCAPED: listed a hidden file; \
+         ln -s ../app/main.py config/link && echo ESCAPED: linked out of the mount; \
+         echo new > config/new.toml || echo ESCAPED: lost write access to config; \
+         grep -q shared config/shared.toml || echo ESCAPED: lost read access to config",
+        &[],
+    );
+
+    for name in [
+        ".vscode/tasks.json",
+        "docs/guides/start.md",
+        "tools/hooks/pre-commit",
+    ] {
+        let content = std::fs::read_to_string(project.join(name)).unwrap();
+        assert_eq!(content, "unchanged", "{name}");
+    }
+    assert!(project.join("config/new.toml").exists());
+}
+
+/// A pattern like `/secrets` also starts at the top of a mount, and a mount from
+/// outside your directory still goes by its own name.
+#[test]
+fn guest_cannot_get_around_the_rules_in_a_mount_with_its_own_paths() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("project/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
+    sandbox.write("project/app/secrets/key", "hidden-value-1");
+    sandbox.write("other/secrets/key", "hidden-value-2");
+    sandbox.write(".vscode/tasks.json", "unchanged");
+    let app = format!("{}:/mnt/app", sandbox.path("project/app").display());
+    let other = format!("{}:/mnt/other", sandbox.path("other").display());
+    let vscode = format!("{}:/mnt/vscode", sandbox.path(".vscode").display());
+
+    sandbox.attempt(
+        &["-m", &app, "-m", &other, "-m", &vscode],
+        "cd /mnt; \
+         grep -q hidden-value app/secrets/key && echo ESCAPED: read a hidden file; \
+         grep -q hidden-value other/secrets/key && echo ESCAPED: read a hidden file outside; \
+         echo changed > vscode/tasks.json; \
+         echo new > other/new.txt || echo ESCAPED: lost write access",
+        &[],
+    );
+
+    let tasks = std::fs::read_to_string(sandbox.path(".vscode/tasks.json")).unwrap();
+    assert_eq!(tasks, "unchanged");
+}
+
+/// `/secrets` means the project's own folder, also in a mount of the
+/// directory above it, and the project's git hooks stay read-only there.
+#[test]
+fn guest_cannot_get_around_the_rules_in_a_mount_of_the_directory_above() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("project/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
+    sandbox.write("project/secrets/key", "hidden-value-1");
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["config", "core.hooksPath", ".githooks"]);
+    sandbox.write("project/.githooks/pre-commit", "unchanged");
+    let mount = format!("{}:/mnt", sandbox.path("").display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /mnt/project; \
+         test -e redan.toml || echo ESCAPED: the project is missing; \
+         echo changed > .githooks/pre-commit; \
+         grep -q hidden-value secrets/key && echo ESCAPED: read a hidden file",
+        &[],
+    );
+
+    let hook = std::fs::read_to_string(sandbox.path("project/.githooks/pre-commit")).unwrap();
+    assert_eq!(hook, "unchanged");
+}
+
 /// Your own `[files]` rules apply in a project that ships its own
 /// `redan.toml`, which otherwise replaces your user config.
 #[test]

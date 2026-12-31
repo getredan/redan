@@ -456,7 +456,8 @@ fn policy_mounts_the_git_toplevel() {
 }
 
 /// The policy mounts more than the directory you're in, and a pattern like
-/// `/secrets` still has to cover the one in your directory.
+/// `/secrets` still has to cover the one in your directory, and the one at the
+/// top of another mount.
 #[test]
 fn policy_keeps_the_files_rules_of_your_directory() {
     let sandbox = agent_sandbox(AGENT_POLICY);
@@ -466,12 +467,16 @@ fn policy_keeps_the_files_rules_of_your_directory() {
     );
     sandbox.write("project/sub/secrets/key", "hidden-value");
     sandbox.write("project/sub/docs/guide.md", "guide");
+    sandbox.write("project/shared/secrets/key", "hidden-value");
+    sandbox.write("project/shared/notes.md", "notes");
 
     let out = run_test_agent_in(
         "project/sub",
         &sandbox,
-        &[],
+        &["--mount", "../shared:/mnt"],
         "cat secrets/key 2>/dev/null && echo ESCAPED: read a hidden file; \
+         cat /mnt/secrets/key 2>/dev/null && echo ESCAPED: read a hidden file in the other mount; \
+         grep -q notes /mnt/notes.md || echo ESCAPED: cannot read the other mount; \
          echo changed 2>/dev/null >docs/guide.md && echo ESCAPED: changed a read-only file; \
          cat docs/guide.md",
     );

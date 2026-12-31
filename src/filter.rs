@@ -126,10 +126,10 @@ pub fn builtin_read_only() -> Vec<String> {
 }
 
 /// Hide and read-only rules, as gitignore-style patterns relative to the
-/// share's root.
+/// base directory, see [`base_and_root`].
 ///
 /// A pattern without a `/`, or with one only at the end, matches at any
-/// depth. Any other pattern is anchored at the root, and a leading `/` only
+/// depth. Any other pattern is anchored at the base, and a leading `/` only
 /// makes that explicit. `*` doesn't cross a `/`, `**` does, and a pattern also
 /// covers everything below what it matches. A read-only pattern starting
 /// with `!` makes what it matches writable again.
@@ -154,11 +154,58 @@ fn base_glob(pattern: &str) -> String {
     }
 }
 
-/// Rewrite `pattern` for a share that starts further up: `/secrets` written
-/// for the directory `web` becomes `/web/secrets`. A pattern that matches at
-/// any depth, like `.env`, stays the same.
+/// The base directory that the rules' paths start at in a mount of `source`, and
+/// the mount's own path below it.
+///
+/// A mount inside the project goes by the project's paths, so a rule for
+/// `docs/api` works in a mount of `docs` too. Any other mount goes by its own
+/// name, so `.vscode/tasks.json` is protected in a mount of `../.vscode`.
+/// Both paths have to be without links.
 #[must_use]
-pub fn reanchor(pattern: &str, dir: &Path) -> String {
+pub fn base_and_root<'a>(source: &'a Path, project: &'a Path) -> (&'a Path, &'a Path) {
+    if let Ok(root) = source.strip_prefix(project) {
+        return (project, root);
+    }
+    match (source.parent(), source.file_name()) {
+        (Some(parent), Some(name)) => (parent, Path::new(name)),
+        // Only `/` has neither.
+        _ => (source, Path::new("")),
+    }
+}
+
+/// The `[files]` patterns for a mount of `source`, relative to its base, see
+/// [`base_and_root`]. A pattern with a `/`, like `/secrets`, starts at the
+/// project and at the top of the mount.
+#[must_use]
+pub fn patterns_for_mount(patterns: &[String], source: &Path, project: &Path) -> Vec<String> {
+    let (base, root) = base_and_root(source, project);
+    let mut all = reanchor(patterns, root);
+    if let Ok(below) = project.strip_prefix(base) {
+        for pattern in reanchor(patterns, below) {
+            if !all.contains(&pattern) {
+                all.push(pattern);
+            }
+        }
+    }
+    all
+}
+
+/// Rewrite `patterns` that start at `dir` for the directory that `dir` is
+/// relative to. An empty `dir` changes nothing.
+#[must_use]
+pub fn reanchor(patterns: &[String], dir: &Path) -> Vec<String> {
+    if dir == Path::new("") {
+        return patterns.to_vec();
+    }
+    patterns
+        .iter()
+        .map(|pattern| reanchor_pattern(pattern, dir))
+        .collect()
+}
+
+/// `/secrets` for the directory `web` is `/web/secrets` from further up. A
+/// pattern that matches at any depth, like `.env`, stays the same.
+fn reanchor_pattern(pattern: &str, dir: &Path) -> String {
     let glob = base_glob(pattern);
     if glob.starts_with("**/") {
         return pattern.to_string();
@@ -242,13 +289,13 @@ impl Rules {
         })
     }
 
-    /// Whether `path`, relative to the root, is hidden.
+    /// Whether `path`, relative to the base, is hidden.
     #[must_use]
     pub fn hidden(&self, path: &str) -> bool {
         self.hide.is_match(path)
     }
 
-    /// Whether `path`, relative to the root, is read-only.
+    /// Whether `path`, relative to the base, is read-only.
     #[must_use]
     pub fn read_only(&self, path: &str) -> bool {
         self.read_only.is_match(path) && !self.writable.is_match(path)
@@ -265,8 +312,11 @@ impl Rules {
 /// What the filter process needs, sent to it as JSON on stdin.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilterConfig {
-    /// The project directory on the host.
+    /// The mounted directory on the host.
     pub source: PathBuf,
+    /// Where `source` is below the directory that `hide` and `read_only` are
+    /// relative to, see [`base_and_root`]. Empty if it's that directory.
+    pub root: String,
     /// Where the filtered view is mounted, for libkrun to share.
     pub mountpoint: PathBuf,
     pub hide: Vec<String>,
@@ -309,7 +359,12 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
     passthrough
         .import()
         .map_err(|e| format!("cannot serve {}: {e}", config.source.display()))?;
-    let server = Arc::new(Server::new(Filter::new(passthrough, rules, audit_log)));
+    let server = Arc::new(Server::new(Filter::new(
+        passthrough,
+        rules,
+        config.root.clone(),
+        audit_log,
+    )));
 
     let mut session =
         FuseSession::new_with_autounmount(&config.mountpoint, "redan", "", false, true)
@@ -340,7 +395,8 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
     Ok(())
 }
 
-/// A path the kernel knows an inode by, and how many lookups it holds on it.
+/// A path the kernel knows an inode by, as the rules see it, and how many
+/// lookups it holds on it.
 struct Known {
     path: String,
     lookups: u64,
@@ -350,7 +406,8 @@ struct Known {
 pub struct Filter<F> {
     inner: F,
     rules: Rules,
-    /// Inode to path, relative to the root (`""` for the root).
+    /// The mount's own path as the rules see it, see [`FilterConfig::root`].
+    root: String,
     known: RwLock<HashMap<u64, Known>>,
     audit_log: AuditLog,
     /// Paths already in the audit log, so a loop over a hidden dir doesn't
@@ -371,18 +428,20 @@ const fn wants_write(flags: u32) -> bool {
 const SETID: u32 = libc::S_ISUID | libc::S_ISGID;
 
 impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
-    /// Apply `rules` in front of `inner`, logging refusals to `audit_log`.
-    pub fn new(inner: F, rules: Rules, audit_log: AuditLog) -> Self {
+    /// Apply `rules` in front of `inner`, which serves the directory `root`
+    /// as the rules see it, logging refusals to `audit_log`.
+    pub fn new(inner: F, rules: Rules, root: String, audit_log: AuditLog) -> Self {
         let known = HashMap::from([(
             ROOT_ID,
             Known {
-                path: String::new(),
+                path: root.clone(),
                 lookups: 1,
             },
         )]);
         Self {
             inner,
             rules,
+            root,
             known: RwLock::new(known),
             audit_log,
             reported: Mutex::new(HashSet::new()),
@@ -517,7 +576,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
             self.report(path, "symlink", "read_only");
             return Err(err(libc::EACCES));
         }
-        match link_target(path, target) {
+        match link_target(path, target, &self.root) {
             Some(resolved) if !self.rules.hidden(&resolved) && !self.rules.read_only(&resolved) => {
                 Ok(())
             }
@@ -529,10 +588,10 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     }
 }
 
-/// Where a symlink at `path` to `target` points, relative to the root.
-/// `None` for a target that isn't UTF-8, is absolute or climbs out of the
-/// share.
-fn link_target(path: &str, target: &CStr) -> Option<String> {
+/// Where a symlink at `path` to `target` points, relative to the same directory
+/// as `path`. `None` for a target that isn't UTF-8, is absolute or leaves the
+/// mount at `root`.
+fn link_target(path: &str, target: &CStr, root: &str) -> Option<String> {
     let target = target.to_str().ok()?;
     if target.starts_with('/') {
         return None;
@@ -548,7 +607,12 @@ fn link_target(path: &str, target: &CStr) -> Option<String> {
             name => parts.push(name),
         }
     }
-    Some(parts.join("/"))
+    let resolved = parts.join("/");
+    // `Path` compares whole names, so `config2` isn't inside `config`.
+    if !Path::new(&resolved).starts_with(root) {
+        return None;
+    }
+    Some(resolved)
 }
 
 /// Whether `path` is inside a `.git` directory.
@@ -1096,8 +1160,8 @@ mod tests {
     #[test]
     fn a_reanchored_pattern_covers_the_same_path_from_further_up() {
         for dir in ["web", "packages/web", "app/[slug]", "{{name}}", r"a\b*"] {
-            let secrets = reanchor("/secrets/", Path::new(dir));
-            let config = reanchor("config/*.toml", Path::new(dir));
+            let secrets = reanchor_pattern("/secrets/", Path::new(dir));
+            let config = reanchor_pattern("config/*.toml", Path::new(dir));
 
             let rules = rules(&[&secrets, &config], &[]);
 
@@ -1111,7 +1175,61 @@ mod tests {
     #[test]
     fn a_pattern_for_any_depth_stays_the_same() {
         for pattern in [".env", "secrets/", "**/local/key"] {
-            assert_eq!(reanchor(pattern, Path::new("web")), pattern);
+            assert_eq!(reanchor_pattern(pattern, Path::new("web")), pattern);
+        }
+    }
+
+    #[test]
+    fn a_mount_goes_by_the_projects_paths_or_its_own_name() {
+        let project = Path::new("/home/you/app");
+        for (source, base, root) in [
+            ("/home/you/app", "/home/you/app", ""),
+            ("/home/you/app/docs/api", "/home/you/app", "docs/api"),
+            ("/home/you", "/home", "you"),
+            ("/home/you/app2", "/home/you", "app2"),
+            ("/", "/", ""),
+        ] {
+            assert_eq!(
+                base_and_root(Path::new(source), project),
+                (Path::new(base), Path::new(root)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_starts_at_the_project_and_at_the_top_of_a_mount() {
+        let patterns = ["/secrets".to_string(), ".env".to_string()];
+        let project = Path::new("/home/you/app");
+        for (source, expected) in [
+            ("/home/you/app", &["/secrets", ".env"][..]),
+            ("/home/you/app/web", &["/web/secrets", ".env", "/secrets"]),
+            ("/home/you", &["/you/secrets", ".env", "/you/app/secrets"]),
+            ("/srv/data", &["/data/secrets", ".env"]),
+        ] {
+            assert_eq!(
+                patterns_for_mount(&patterns, Path::new(source), project),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_that_leaves_the_mount_has_no_target() {
+        for (target, resolved) in [
+            (c"b.toml", Some("config/b.toml")),
+            (c"../config/b.toml", Some("config/b.toml")),
+            (c"../app/main.py", None),
+            (c"../config2/b.toml", None),
+            (c"../../etc/passwd", None),
+            (c"/etc/passwd", None),
+        ] {
+            assert_eq!(
+                link_target("config/link", target, "config").as_deref(),
+                resolved,
+                "{target:?}"
+            );
         }
     }
 
@@ -1120,7 +1238,7 @@ mod tests {
     #[test]
     fn builtin_patterns_match_at_any_depth() {
         for pattern in BUILTIN_READ_ONLY {
-            assert_eq!(reanchor(pattern, Path::new("web")), *pattern);
+            assert_eq!(reanchor_pattern(pattern, Path::new("web")), *pattern);
         }
     }
 

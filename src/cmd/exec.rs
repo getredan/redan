@@ -40,6 +40,9 @@ pub(crate) enum LogDestination {
 pub(crate) struct LaunchRequest {
     /// The agent profile the session runs, like `claude`, if any.
     pub agent: Option<String>,
+    /// The directory `hide` and `read_only` start at, without links: where you
+    /// started redan, or the whole checkout under an admin policy.
+    pub project: PathBuf,
     pub rootfs: String,
     pub command: String,
     pub interactive: bool,
@@ -228,10 +231,11 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             guest: guest_path,
             read_only,
         } = check_mount(spec)?;
+        let source = std::fs::canonicalize(&host_path)
+            .map_err(|e| Failure::from(format!("error: cannot resolve {host_path}: {e}")))?;
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
         if let Some(cwd) = &cwd
-            && let Ok(source) = std::fs::canonicalize(&host_path)
             && let Ok(below) = cwd.strip_prefix(&source)
             && workdir
                 .as_ref()
@@ -246,14 +250,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         let tag = format!("fs{i}");
         let ro_label = if read_only { " (ro)" } else { "" };
         log::info!("mount: {host_path} -> {guest_path}{ro_label} (tag={tag})");
-        let filter = start_filter(
-            session_id,
-            &tag,
-            &host_path,
-            cfg,
-            Some(&audit_log_path),
-            dirs,
-        )?;
+        let filter = start_filter(session_id, &tag, &source, cfg, Some(&audit_log_path), dirs)?;
         virtiofs_mounts.push((
             tag.clone(),
             filter.mountpoint().to_string_lossy().into_owned(),
@@ -722,7 +719,7 @@ pub(crate) fn collect_secret_specs(
 }
 
 /// Whether `path` is a `.git` directory or inside one. The filter only
-/// protects a `.git` it sees by name, so a mount of the directory itself
+/// protects a `.git` it sees by name, so a mount of one outside the project
 /// would hand the guest its `config` and `hooks`.
 fn in_git_dir(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == ".git")
@@ -823,7 +820,7 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
 fn start_filter(
     session_id: &str,
     tag: &str,
-    host_path: &str,
+    source: &Path,
     cfg: &LaunchRequest,
     audit_log_path: Option<&str>,
     dirs: &Dirs,
@@ -835,19 +832,25 @@ fn start_filter(
             mountpoint.display()
         )));
     }
+    let (base, root) = redan::filter::base_and_root(source, &cfg.project);
     let mut read_only = redan::filter::builtin_read_only();
-    read_only.extend(redan::project::git_read_only(Path::new(host_path)));
+    read_only.extend(redan::project::git_read_only(&cfg.project, base));
+    // A mount can be a repository of its own, like a submodule.
+    if source != cfg.project {
+        read_only.extend(redan::project::git_read_only(source, base));
+    }
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
-    for pattern in &cfg.read_only {
+    for pattern in redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project) {
         if !pattern.starts_with('!') {
-            read_only.push(pattern.clone());
+            read_only.push(pattern);
         }
     }
     let config = FilterConfig {
-        source: host_path.into(),
+        source: source.to_path_buf(),
+        root: root.to_string_lossy().into_owned(),
         mountpoint,
-        hide: cfg.hide.clone(),
+        hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
         read_only,
         audit_log: audit_log_path.map(PathBuf::from),
     };

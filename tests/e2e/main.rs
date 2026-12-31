@@ -801,6 +801,33 @@ fn a_config_that_is_a_broken_link_stops_the_session() {
     }
 }
 
+/// Rules are text, so redan can't match them against such a path.
+#[test]
+fn a_directory_whose_path_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let sandbox = Sandbox::new("test");
+    let dir = sandbox
+        .path("project")
+        .join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    std::fs::create_dir(&dir).unwrap();
+
+    let out = sandbox
+        .command(env!("CARGO_BIN_EXE_redan"))
+        .current_dir(&dir)
+        .args(["exec", "--image", "test", "--command", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("its path isn't valid UTF-8"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.
@@ -1004,7 +1031,9 @@ fn bad_allow_host_flag_is_refused_before_anything_else() {
 fn bad_secret_mount_or_forward_is_refused_before_the_session() {
     let sandbox = Sandbox::new("test");
     let base = "image = \"test\"\ncommand = \"true\"\ntimeout = 60\n";
-    let cases: [(&str, &[&str], &str); 5] = [
+    sandbox.write("project/app/secrets/key", "");
+    sandbox.write("secrets/key", "");
+    let cases: [(&str, &[&str], &str); 7] = [
         (
             "[secrets.NPM_TOKEN]\nvalue = \"npm-token\"\nhosts = [\"*.npmjs.org\"]\n",
             &[],
@@ -1024,6 +1053,16 @@ fn bad_secret_mount_or_forward_is_refused_before_the_session() {
             "",
             &["--mount", "/nonexistent:/x"],
             "mount source does not exist",
+        ),
+        (
+            "[files]\nhide = [\"secrets\"]\n[mount.x]\nsource = \"app/secrets\"\ntarget = \"/x\"\n",
+            &[],
+            "mount source is hidden by a [files] rule: app/secrets",
+        ),
+        (
+            "[files]\nhide = [\"secrets\"]\n",
+            &["--mount", "../secrets:/x"],
+            "mount source is hidden by a [files] rule: ../secrets",
         ),
         (
             "",

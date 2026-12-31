@@ -206,7 +206,17 @@ fn launch(
         .iter()
         .chain(&base.config.network.allow)
         .any(|h| h == redan::host::ALL);
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| Failure::from(format!("cannot resolve the current directory: {e}")))?;
+    if cwd.to_str().is_none() {
+        return Err(Failure::from(format!(
+            "cannot start in {}: its path isn't valid UTF-8",
+            cwd.display()
+        )));
+    }
     let facts = Facts {
+        cwd,
         cli_secrets,
         claude_hosts: if allows_all {
             Vec::new()
@@ -223,6 +233,7 @@ fn launch(
         mut warnings,
     } = plan(base, args, facts, |name| find_image(name, dirs))?;
     cmd::policy::enforce(policy, &mut request, dirs)?;
+    refuse_hidden_mounts(&request)?;
     // The policy may have dropped some forwards, so look at them after it.
     warnings.extend(forward_warnings(&request.forward_specs)?);
     for warning in &warnings {
@@ -246,6 +257,27 @@ fn launch(
         let session_id = redan::session::new_id();
         cmd::exec::run(&request, &session_id, log_destination, dirs)
     }
+}
+
+/// Refuse a mount of a folder that `[files]` hides. The guest would only see an
+/// empty folder there.
+fn refuse_hidden_mounts(request: &cmd::exec::LaunchRequest) -> Result<(), Failure> {
+    for spec in &request.mount_specs {
+        let mount = redan::spec::MountSpec::parse(spec);
+        let source = std::fs::canonicalize(&mount.host)
+            .map_err(|e| Failure::from(format!("cannot resolve {}: {e}", mount.host)))?;
+        let hide = redan::filter::patterns_for_mount(&request.hide, &source, &request.project);
+        let rules = redan::filter::Rules::new(&hide, &[])
+            .map_err(|e| Failure::from(format!("error: [files] has an {e}")))?;
+        let (_, root) = redan::filter::base_and_root(&source, &request.project);
+        if rules.hidden(&root.to_string_lossy()) {
+            return Err(Failure::from(format!(
+                "mount source is hidden by a [files] rule: {}",
+                mount.host
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Warnings about the forwards `specs` that reach a port below 1024, which
@@ -298,6 +330,8 @@ fn find_image(name: &str, dirs: &Dirs) -> Result<ImageLookup, String> {
 /// What a launch reads from this machine, gathered first so [`plan`] can
 /// be a pure function.
 struct Facts {
+    /// The directory you started redan in, without links.
+    cwd: std::path::PathBuf,
     /// Your `--secret` and `--secret-file` specs.
     cli_secrets: Vec<String>,
     /// `allowedDomains` from Claude Code's settings, empty under allow-all.
@@ -437,6 +471,7 @@ fn plan(
 
     let request = cmd::exec::LaunchRequest {
         agent,
+        project: facts.cwd,
         rootfs,
         command,
         interactive,
@@ -655,6 +690,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            cwd: "/home/you/project".into(),
             cli_secrets: Vec::new(),
             claude_hosts: Vec::new(),
             terminal: false,
@@ -759,6 +795,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mount_of_a_hidden_folder_is_refused_however_you_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(project.join("app/secrets/keys")).unwrap();
+        std::fs::create_dir(project.join("docs")).unwrap();
+        std::os::unix::fs::symlink("app/secrets", project.join("link")).unwrap();
+        let refused = |source: &str| {
+            let request = cmd::exec::LaunchRequest {
+                project: project.clone(),
+                hide: vec!["secrets".into()],
+                mount_specs: vec![format!("{}:/mnt", project.join(source).display())],
+                ..cmd::exec::LaunchRequest::default()
+            };
+            refuse_hidden_mounts(&request).is_err()
+        };
+
+        for source in [
+            "app/secrets",
+            "app/secrets/keys",
+            "docs/../app/secrets",
+            "link",
+        ] {
+            assert!(refused(source), "{source}");
+        }
+        assert!(!refused("docs"));
+    }
+
+    #[test]
     fn hosts_from_your_flags_the_config_claude_and_secrets_add_up() {
         let base = Base::plain(config::Config {
             image: Some("i".into()),
@@ -775,7 +839,7 @@ mod tests {
         let facts = Facts {
             claude_hosts: vec!["claude.example".into()],
             cli_secrets: vec!["TOKEN=t:secret.example".into()],
-            terminal: false,
+            ..facts()
         };
 
         let request = plan(base, args, facts, images).unwrap().request;
