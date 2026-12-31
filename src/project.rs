@@ -188,7 +188,7 @@ pub fn git_read_only(mount: &Path) -> Vec<String> {
             continue;
         };
         let suffix = if is_dir { "/" } else { "" };
-        let pattern = format!("/{}{suffix}", inside.display());
+        let pattern = format!("/{}{suffix}", crate::filter::escape_path(inside));
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
         }
@@ -462,6 +462,18 @@ mod tests {
         );
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(git_read_only(outside.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn git_read_only_covers_a_hooks_path_that_looks_like_a_pattern() {
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        std::fs::create_dir_all(repo.path().join("[slug]/hooks")).unwrap();
+        git_config(repo.path(), "core.hooksPath", "[slug]/hooks");
+
+        let rules = crate::filter::Rules::new(&[], &git_read_only(repo.path())).unwrap();
+
+        assert!(rules.read_only("[slug]/hooks/pre-commit"));
     }
 
     /// A clone of a protected repo with an entry in `.gitmodules` passes as

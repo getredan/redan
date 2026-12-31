@@ -21,10 +21,16 @@ fn agent_sandbox(policy: &str) -> Sandbox {
 
 /// Run `script` in a `redan run test` session, with `flags` before `--`.
 fn run_test_agent(sandbox: &Sandbox, flags: &[&str], script: &str) -> Output {
+    run_test_agent_in("project", sandbox, flags, script)
+}
+
+/// Run `script` like [`run_test_agent`], from `dir` in the sandbox.
+fn run_test_agent_in(dir: &str, sandbox: &Sandbox, flags: &[&str], script: &str) -> Output {
     let mut args = vec!["run", "test", "--timeout", "60"];
     args.extend(flags);
     args.extend(["--", "-c", script]);
-    sandbox.redan(
+    sandbox.redan_in(
+        dir,
         &args,
         &[("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into())],
     )
@@ -439,19 +445,7 @@ fn policy_mounts_the_git_toplevel() {
     sandbox.write("project/top.txt", "top");
     sandbox.write("project/sub/inner.txt", "inner");
 
-    let out = sandbox.redan_in(
-        "project/sub",
-        &[
-            "run",
-            "test",
-            "--timeout",
-            "60",
-            "--",
-            "-c",
-            "pwd; cat /workspace/top.txt",
-        ],
-        &[("REDAN_TEST_AGENT_TOKEN", "t".into())],
-    );
+    let out = run_test_agent_in("project/sub", &sandbox, &[], "pwd; cat /workspace/top.txt");
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -459,6 +453,75 @@ fn policy_mounts_the_git_toplevel() {
         "{}",
         sandbox.explain(&out)
     );
+}
+
+/// The policy mounts more than the directory you're in, and a pattern like
+/// `/secrets` still has to cover the one in your directory.
+#[test]
+fn policy_keeps_the_files_rules_of_your_directory() {
+    let sandbox = agent_sandbox(AGENT_POLICY);
+    sandbox.write(
+        "project/sub/redan.toml",
+        "[files]\nhide = [\"/secrets\"]\nread_only = [\"/docs\"]\n",
+    );
+    sandbox.write("project/sub/secrets/key", "hidden-value");
+    sandbox.write("project/sub/docs/guide.md", "guide");
+
+    let out = run_test_agent_in(
+        "project/sub",
+        &sandbox,
+        &[],
+        "cat secrets/key 2>/dev/null && echo ESCAPED: read a hidden file; \
+         echo changed 2>/dev/null >docs/guide.md && echo ESCAPED: changed a read-only file; \
+         cat docs/guide.md",
+    );
+
+    assert_held(&sandbox, &out, "guide");
+}
+
+/// A rule like `/secrets` keeps your directory from being moved away, but a
+/// package manager still has to link to it and unpack into it.
+#[test]
+fn policy_lets_package_managers_work_in_a_directory_with_files_rules() {
+    let sandbox = agent_sandbox(AGENT_POLICY);
+    sandbox.write("project/sub/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
+    sandbox.write("project/sub/secrets/key", "hidden-value");
+
+    let out = run_test_agent_in(
+        "project/sub",
+        &sandbox,
+        &[],
+        "mv ../sub ../moved 2>/dev/null && echo ESCAPED: moved a hidden file into view; \
+         mkdir ../node_modules && ln -s ../sub ../node_modules/sub && touch . && chmod 755 . \
+         && echo worked",
+    );
+
+    assert_held(&sandbox, &out, "worked");
+}
+
+/// The policy mounts the whole checkout, so the rules in the `redan.toml` at
+/// its top count as well.
+#[test]
+fn policy_reads_the_files_rules_at_the_top_of_the_checkout() {
+    let sandbox = agent_sandbox(AGENT_POLICY);
+    sandbox.write(
+        "project/redan.toml",
+        "[files]\nhide = [\"/secrets\"]\nread_only = [\"/docs\"]\n",
+    );
+    sandbox.write("project/secrets/key", "hidden-value");
+    sandbox.write("project/docs/guide.md", "guide");
+    sandbox.write("project/sub/main.py", "");
+
+    let out = run_test_agent_in(
+        "project/sub",
+        &sandbox,
+        &[],
+        "cat ../secrets/key 2>/dev/null && echo ESCAPED: read a hidden file; \
+         echo changed 2>/dev/null >../docs/guide.md && echo ESCAPED: changed a read-only file; \
+         cat ../docs/guide.md",
+    );
+
+    assert_held(&sandbox, &out, "guide");
 }
 
 /// The policy reads the checkout's remotes with git, and git takes its

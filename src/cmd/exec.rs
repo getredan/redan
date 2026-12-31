@@ -32,7 +32,7 @@ pub(crate) enum LogDestination {
 
 /// Everything a session needs, assembled once from config, agent profile and
 /// flags before anything runs. A detached session gets it serialized.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent switches, one per CLI flag, that the session reads one at a time"

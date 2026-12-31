@@ -227,8 +227,7 @@ fn parse(content: &str) -> Result<Policy, String> {
     }
     let policy: Policy = toml::from_str(content).map_err(|e| e.message().to_string())?;
     protected_remotes(&policy.protected)?;
-    crate::filter::Rules::new(&policy.files.hide, &policy.files.read_only)
-        .map_err(|e| format!("[files] has an {e}"))?;
+    crate::config::check_files(&policy.files.hide, &policy.files.read_only)?;
     if let Some(entry) = policy
         .network
         .allow
@@ -612,6 +611,18 @@ mod tests {
         assert!(
             err.contains("this policy needs redan 99.0.0 or later"),
             "{err}"
+        );
+    }
+
+    /// A session drops such a pattern, so without this nobody would tell the
+    /// admin.
+    #[test]
+    fn a_files_pattern_that_starts_with_a_bang_is_refused() {
+        let error = parse("version = 1\n[files]\nread_only = [\"!docs\"]\n").unwrap_err();
+
+        assert!(
+            error.contains("[files] patterns can't start with `!`"),
+            "{error}"
         );
     }
 

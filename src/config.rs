@@ -73,22 +73,39 @@ impl FilesConfig {
     /// Both sets of rules. Every layer's rules apply, since a rule only
     /// takes access away.
     #[must_use]
-    pub fn merge(self, other: Self) -> Self {
-        Self {
-            hide: union(self.hide, other.hide),
-            read_only: union(self.read_only, other.read_only),
-        }
+    pub fn merge(mut self, other: &Self) -> Self {
+        add_missing(&mut self.hide, &other.hide);
+        add_missing(&mut self.read_only, &other.read_only);
+        self
     }
 }
 
-/// `first` with each entry of `more` it doesn't have yet added at the end.
-fn union(mut first: Vec<String>, more: Vec<String>) -> Vec<String> {
-    for entry in more {
-        if !first.contains(&entry) {
-            first.push(entry);
+/// Refuse `[files]` rules that would make a protected path writable or don't
+/// parse.
+///
+/// # Errors
+///
+/// Returns a message naming the pattern.
+pub fn check_files(hide: &[String], read_only: &[String]) -> Result<(), String> {
+    for pattern in hide.iter().chain(read_only) {
+        if pattern.starts_with('!') {
+            return Err(format!(
+                "[files] patterns can't start with `!`, since that would make a path redan keeps \
+                 read-only writable: {pattern:?}"
+            ));
         }
     }
-    first
+    crate::filter::Rules::new(hide, read_only).map_err(|e| format!("[files] has an {e}"))?;
+    Ok(())
+}
+
+/// Add each entry of `more` that `list` doesn't have yet at the end.
+pub fn add_missing(list: &mut Vec<String>, more: &[String]) {
+    for entry in more {
+        if !list.contains(entry) {
+            list.push(entry.clone());
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -162,8 +179,9 @@ impl Config {
 ///   collisions.
 #[must_use]
 pub fn overlay(base: Config, top: Config) -> Config {
-    let allow = union(base.network.allow, top.network.allow);
-    let forward = union(base.network.forward, top.network.forward);
+    let mut network = base.network;
+    add_missing(&mut network.allow, &top.network.allow);
+    add_missing(&mut network.forward, &top.network.forward);
 
     let mut secrets = base.secrets;
     secrets.extend(top.secrets);
@@ -171,7 +189,7 @@ pub fn overlay(base: Config, top: Config) -> Config {
     mount.extend(top.mount);
     let mut env = base.env;
     env.extend(top.env);
-    let files = base.files.merge(top.files);
+    let files = base.files.merge(&top.files);
 
     Config {
         // Scalars: `top` wins when set, else `base` is kept. This deliberately
@@ -185,7 +203,7 @@ pub fn overlay(base: Config, top: Config) -> Config {
         interactive: top.interactive.or(base.interactive),
         audit_log: top.audit_log.or(base.audit_log),
         log_file: top.log_file.or(base.log_file),
-        network: NetworkConfig { allow, forward },
+        network,
         secrets,
         mount,
         env,
@@ -232,34 +250,42 @@ pub fn claude_allowed_domains(project: &Path, home: Option<&Path>) -> ClaudeDoma
     domains
 }
 
-/// Largest settings file redan reads, far above any real one.
-const MAX_CLAUDE_SETTINGS_BYTES: u64 = 1 << 20;
+/// Largest config or settings file redan reads, far above any real one.
+const MAX_FILE_BYTES: usize = 1 << 20;
+
+/// The content of the config or settings file at `path`.
+///
+/// Such a file can come with the repo, and the guest can write the project's
+/// `.claude/`. A FIFO or a link to a device would block or never end before
+/// the session starts, so the file is opened without blocking, and that same
+/// handle has to be a regular file. A check on the path could be raced by
+/// another process.
+fn read_file(path: &Path) -> std::io::Result<String> {
+    use std::io::{Error, Read as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::other("not a regular file"));
+    }
+    let mut content = String::new();
+    file.take(MAX_FILE_BYTES as u64 + 1)
+        .read_to_string(&mut content)?;
+    if content.len() > MAX_FILE_BYTES {
+        return Err(Error::other("larger than 1 MiB"));
+    }
+    Ok(content)
+}
 
 /// Skipped entries in one settings file that get a warning of their own. The
 /// rest are counted, since the guest can fill the project's settings.
 const MAX_SKIP_WARNINGS: usize = 5;
 
 fn read_claude_settings(path: &Path) -> Option<ClaudeDomains> {
-    use std::io::Read as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    // The guest can write the project's `.claude/`, and a FIFO or a link to a
-    // device there would block or never end before the session starts. So
-    // the file is opened without blocking, and that same handle has to be a
-    // regular file, since a check on the path could be raced by a second
-    // session on the project.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut content = String::new();
-    file.take(MAX_CLAUDE_SETTINGS_BYTES)
-        .read_to_string(&mut content)
-        .ok()?;
+    let content = read_file(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&content).ok()?;
     let entries = value
         .get("sandbox")?
@@ -337,11 +363,9 @@ pub struct DiscoveredConfig {
 /// read or doesn't parse, or your user config's `[files]` doesn't.
 pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
     for (path, source) in config_candidates(dirs) {
-        if !path.is_file() {
+        let Some(content) = read_config(&path).map_err(|e| format!("error: {e}"))? else {
             continue;
-        }
-        let content = std::fs::read_to_string(&path)
-            .map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
+        };
         let mut config: Config = toml::from_str(&content)
             .map_err(|e| format!("error: failed to parse {}: {e}", path.display()))?;
         if !config.secrets.is_empty() {
@@ -360,22 +384,49 @@ pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
     Ok(None)
 }
 
+/// The content of the config at `path`, or `None` if there's no such file. A
+/// broken link is an error, since the config it stands for can have rules that
+/// hide something.
+fn read_config(path: &Path) -> Result<Option<String>, String> {
+    if let Err(e) = std::fs::symlink_metadata(path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(None);
+    }
+    let content = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(Some(content))
+}
+
 /// `config` with the `[files]` rules of your user config at `user` added. A
 /// project's `redan.toml` replaces your user config otherwise, and your own
 /// rules must still apply in it.
 fn with_user_files(mut config: Config, user: &Path) -> Result<Config, String> {
+    let user_files = files_rules(user).map_err(|e| format!("error: {e}"))?;
+    config.files = user_files.merge(&config.files);
+    Ok(config)
+}
+
+/// Only the `[files]` rules of the config at `path`, none if there's no such
+/// file. They need no trust, since a rule only takes access away.
+///
+/// # Errors
+///
+/// Returns a message naming the file if it can't be read or parsed, or a rule
+/// in it fails [`check_files`].
+pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
     #[derive(Deserialize)]
-    struct UserFiles {
+    struct OnlyFiles {
         #[serde(default)]
         files: FilesConfig,
     }
-    let Ok(content) = std::fs::read_to_string(user) else {
-        return Ok(config);
+    let Some(content) = read_config(path)? else {
+        return Ok(FilesConfig::default());
     };
-    let user_files: UserFiles = toml::from_str(&content)
-        .map_err(|e| format!("error: failed to parse {}: {e}", user.display()))?;
-    config.files = user_files.files.merge(config.files);
-    Ok(config)
+    let config: OnlyFiles =
+        toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    check_files(&config.files.hide, &config.files.read_only)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(config.files)
 }
 
 /// Warn if a file containing secrets is readable by other users.
@@ -497,6 +548,69 @@ target = "/workspace"
 
         assert_eq!(merged.files.hide, [".env", "*.key"]);
         assert!(merged.image.is_none());
+    }
+
+    #[test]
+    fn a_missing_config_has_no_files_rules() {
+        let home = tempfile::tempdir().unwrap();
+
+        let rules = files_rules(&home.path().join("redan.toml"));
+
+        assert_eq!(rules, Ok(FilesConfig::default()));
+    }
+
+    /// A repository can track a `redan.toml` that links anywhere. A broken link
+    /// can stand for rules that hide something, and reading from a device like
+    /// `/dev/zero` never ends.
+    #[test]
+    fn a_config_that_does_not_link_to_a_file_is_an_error() {
+        for target in ["not-there.toml", "/dev/null"] {
+            let home = tempfile::tempdir().unwrap();
+            let path = home.path().join("redan.toml");
+            std::os::unix::fs::symlink(target, &path).unwrap();
+
+            let error = files_rules(&path).unwrap_err();
+
+            assert!(error.contains("cannot read"), "{error}");
+            assert!(error.contains("redan.toml"), "{error}");
+        }
+    }
+
+    /// Reading only the start of a large config could miss rules at its end.
+    #[test]
+    fn a_config_that_is_too_large_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redan.toml");
+        let mut content = "# a comment\n".repeat(100_000);
+        content.push_str("[files]\nhide = [\"secrets\"]\n");
+        std::fs::write(&path, content).unwrap();
+
+        let error = files_rules(&path).unwrap_err();
+
+        assert!(error.contains("larger than 1 MiB"), "{error}");
+    }
+
+    #[test]
+    fn files_rules_that_cannot_be_used_name_the_file() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redan.toml");
+
+        for (content, error) in [
+            (&b"[files"[..], "failed to parse"),
+            (
+                b"[files]\nhide = [\"a[\"]",
+                "[files] has an invalid pattern",
+            ),
+            (b"[files]\nread_only = [\"!.git\"]", "can't start with `!`"),
+            (b"# \xff", "cannot read"),
+        ] {
+            std::fs::write(&path, content).unwrap();
+
+            let refused = files_rules(&path).unwrap_err();
+
+            assert!(refused.contains(error), "{refused}");
+            assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+        }
     }
 
     #[test]

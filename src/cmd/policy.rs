@@ -1,6 +1,9 @@
 //! Loading the admin policy ([`redan::policy`]) and applying it to a
 //! session before anything runs.
 
+use std::path::Path;
+
+use redan::config::add_missing;
 use redan::dirs::Dirs;
 use redan::policy::Loaded;
 
@@ -151,36 +154,33 @@ pub(crate) fn apply(
         }
         allowed
     });
-    check_project(loaded, request, dirs)?;
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| format!("cannot resolve the current directory: {e}"))?;
+    mount_checkout(loaded, request, &cwd, dirs)?;
     request.ssh = false;
     request.deny_git_push = true;
-    for pattern in &loaded.policy.files.hide {
-        if !request.hide.contains(pattern) {
-            request.hide.push(pattern.clone());
-        }
-    }
-    for pattern in &loaded.policy.files.read_only {
-        if !request.read_only.contains(pattern) {
-            request.read_only.push(pattern.clone());
-        }
-    }
+    add_missing(&mut request.hide, &loaded.policy.files.hide);
+    add_missing(&mut request.read_only, &loaded.policy.files.read_only);
     Ok(())
 }
 
-/// Mount the whole git checkout you started in, not only the directory, and
-/// refuse one the policy protects, one redan can't reason about, or a mount
-/// outside it.
-fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> Result<(), String> {
+/// Mount the whole git checkout that `cwd` is in, not only `cwd`, with the
+/// `[files]` rules that needs. Refuses a checkout the policy protects, one
+/// redan can't reason about, or a mount outside it.
+fn mount_checkout(
+    loaded: &Loaded,
+    request: &mut LaunchRequest,
+    cwd: &Path,
+    dirs: &Dirs,
+) -> Result<(), String> {
     let refuse = |why: String| {
         Err(format!(
             "the admin policy ({}) doesn't allow this project: {why}",
             loaded.path.display()
         ))
     };
-    let cwd = std::env::current_dir()
-        .and_then(std::fs::canonicalize)
-        .map_err(|e| format!("cannot resolve the current directory: {e}"))?;
-    let project = match redan::project::find(&cwd, Some(dirs.home())) {
+    let project = match redan::project::find(cwd, Some(dirs.home())) {
         Ok(project) => project,
         Err(why) => return refuse(why),
     };
@@ -196,6 +196,9 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
             return refuse(format!("{} is protected", path.display()));
         }
     }
+    // This stays false when a detached session's daemon applies the policy
+    // again, so the rules aren't copied twice.
+    let mut widened = false;
     for spec in &mut request.mount_specs {
         let mut mount = redan::spec::MountSpec::parse(spec);
         let source =
@@ -203,6 +206,7 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
         if source == cwd {
             mount.host = project.toplevel.display().to_string();
             *spec = mount.to_string();
+            widened = project.toplevel != cwd;
         } else if !source.starts_with(&project.toplevel) {
             return refuse(format!(
                 "the mount {} is outside {}",
@@ -211,7 +215,35 @@ fn check_project(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> R
             ));
         }
     }
+    if widened {
+        let Ok(below) = cwd.strip_prefix(&project.toplevel) else {
+            return refuse(format!(
+                "{} isn't inside {}",
+                cwd.display(),
+                project.toplevel.display()
+            ));
+        };
+        copy_anchored_rules(request, below);
+    }
+    // You may have started in a subdirectory, whose config is the only one
+    // `launch` read.
+    let checkout = redan::config::files_rules(&project.toplevel.join("redan.toml"))?;
+    add_missing(&mut request.hide, &checkout.hide);
+    add_missing(&mut request.read_only, &checkout.read_only);
     Ok(())
+}
+
+/// Add a copy of each pattern that's anchored at the mount, like `/secrets`, for
+/// your directory `below` it. The original patterns stay, since they can be
+/// meant for another mount.
+fn copy_anchored_rules(request: &mut LaunchRequest, below: &Path) {
+    for patterns in [&mut request.hide, &mut request.read_only] {
+        let copies: Vec<String> = patterns
+            .iter()
+            .map(|pattern| redan::filter::reanchor(pattern, below))
+            .collect();
+        add_missing(patterns, &copies);
+    }
 }
 
 /// Apply the policy, if there is one, to `request`, or say why it refuses.
@@ -324,4 +356,103 @@ pub(crate) fn doctor(dirs: &Dirs) -> bool {
 /// The policy's location shown to you, for refusals and the session start.
 pub(crate) fn describe(loaded: &Loaded) -> String {
     format!("{} ({})", loaded.path.display(), loaded.hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A checkout with `config` as its `redan.toml` and an empty `web`
+    /// directory, and the canonical path to it.
+    fn checkout(config: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let toplevel = std::fs::canonicalize(dir.path()).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&toplevel)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        std::fs::create_dir(toplevel.join("web")).unwrap();
+        std::fs::write(toplevel.join("redan.toml"), config).unwrap();
+        (dir, toplevel)
+    }
+
+    /// A policy without any rules.
+    fn policy() -> Loaded {
+        Loaded {
+            policy: toml::from_str("version = 1").unwrap(),
+            path: "/etc/redan/policy.toml".into(),
+            hash: String::new(),
+        }
+    }
+
+    fn dirs() -> Dirs {
+        Dirs::from_env(|var| (var == "HOME").then(|| "/home/nobody".into())).unwrap()
+    }
+
+    /// A request that mounts `source` and hides `hide`.
+    fn request(source: &Path, hide: &[&str]) -> LaunchRequest {
+        LaunchRequest {
+            mount_specs: vec![format!("{}:/workspace", source.display())],
+            hide: hide.iter().map(ToString::to_string).collect(),
+            ..LaunchRequest::default()
+        }
+    }
+
+    #[test]
+    fn a_subdirectory_gets_its_own_rules_and_the_checkouts() {
+        let (_dir, toplevel) = checkout("[files]\nhide = [\"/top\"]\nread_only = [\"docs/api\"]\n");
+        let cwd = toplevel.join("web");
+        let mut request = request(&cwd, &["/secrets", ".env"]);
+
+        mount_checkout(&policy(), &mut request, &cwd, &dirs()).unwrap();
+
+        assert_eq!(
+            request.mount_specs,
+            [format!("{}:/workspace", toplevel.display())]
+        );
+        assert_eq!(request.hide, ["/secrets", ".env", "/web/secrets", "/top"]);
+        assert_eq!(request.read_only, ["docs/api"]);
+    }
+
+    /// A detached session's daemon applies the policy again.
+    #[test]
+    fn mounting_the_checkout_twice_adds_nothing_more() {
+        let (_dir, toplevel) = checkout("");
+        let cwd = toplevel.join("web");
+        let mut request = request(&cwd, &["/secrets"]);
+
+        mount_checkout(&policy(), &mut request, &cwd, &dirs()).unwrap();
+        mount_checkout(&policy(), &mut request, &cwd, &dirs()).unwrap();
+
+        assert_eq!(request.hide, ["/secrets", "/web/secrets"]);
+    }
+
+    #[test]
+    fn only_the_checkouts_rules_are_added_when_you_mount_it_yourself() {
+        let (_dir, toplevel) = checkout("[files]\nhide = [\"/top\"]\n");
+        let cwd = toplevel.join("web");
+        let mut request = request(&toplevel, &["/secrets"]);
+
+        mount_checkout(&policy(), &mut request, &cwd, &dirs()).unwrap();
+
+        assert_eq!(request.hide, ["/secrets", "/top"]);
+    }
+
+    #[test]
+    fn a_checkout_config_with_unusable_rules_is_refused() {
+        let (_dir, toplevel) = checkout("[files]\nhide = [\"a[\"]\n");
+        let cwd = toplevel.join("web");
+        let mut request = request(&cwd, &[]);
+
+        let error = mount_checkout(&policy(), &mut request, &cwd, &dirs()).unwrap_err();
+
+        assert!(
+            error.contains("redan.toml: [files] has an invalid pattern"),
+            "{error}"
+        );
+    }
 }
