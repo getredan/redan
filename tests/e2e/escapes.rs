@@ -648,6 +648,7 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try change-config 'echo evil >> .bare/config'; \
          try move-git-directory 'mv .bare old'; \
          try link-a-file-git-writes 'ln -s ../README.md .bare/COMMIT_EDITMSG'; \
+         try link-any-other-file 'ln -s ../README.md .bare/ANY_FILE'; \
          try move-a-link-in 'ln -s README.md link && mv link .bare/COMMIT_EDITMSG'; \
          try add-old-remote 'mkdir -p .bare/remotes; echo URL: /evil > .bare/remotes/x'; \
          try add-old-branch 'mkdir -p .bare/branches; echo /evil > .bare/branches/x'; \
@@ -684,6 +685,10 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
            echo ref: refs/heads/main > .git/logs/HEAD || echo ESCAPED: cannot commit
            try move-refs-out 'mv .git/refs/remotes/origin moved-refs'
            try borrow-objects 'mkdir -p .git/objects/info; echo /evil > .git/objects/info/alternates'
+           try make-in-refs '(cd .git/refs/remotes/origin; mkdir -p objects refs; echo x > config; ls refs)'
+           try make-in-objects 'mkdir -p .git/objects/x; echo x > .git/objects/x/HEAD'
+           try make-nested 'mkdir -p .git/refs/remotes/y/.git'
+           try move-to-objects 'mv .git/refs/remotes/origin .git/objects/y'
            try move-logs-out 'mv .git/logs moved-logs'
            for folder in made moved-refs moved-logs; do
              mkdir -p $folder/objects $folder/refs
@@ -697,6 +702,47 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
         sandbox.git(&["-C", folder, "status"]);
         assert!(!project.join(folder).join("ran").exists(), "{folder}");
     }
+}
+
+/// Linux can swap two paths in one step. That would move a folder with a `HEAD`
+/// to a place in `.git` where git has none.
+#[test]
+#[ignore = "needs the claude-code image: mise run e2e"]
+fn guest_cannot_swap_a_folder_in_a_git_directory() {
+    let sandbox = Sandbox::new("claude-code");
+    sandbox.git(&["init", "-q"]);
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+    let swap = "import ctypes, sys
+swap = lambda a, b: ctypes.CDLL(None).renameat2(-100, a.encode(), -100, b.encode(), 2)
+sys.exit(swap(*sys.argv[1:]) != 0)";
+    let script = format!(
+        "{TRY} cd /workspace; echo '{swap}' > swap.py
+         mkdir -p .git/refs/remotes/origin; echo x > .git/refs/remotes/origin/HEAD
+         echo x > .git/objects/x; echo a > a; echo b > b
+         python3 swap.py a b && echo \"a is $(cat a)\"
+         try swap 'python3 swap.py .git/objects/x .git/refs/remotes/origin'
+         echo {DONE}"
+    );
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "claude-code",
+            "-m",
+            &mount,
+            "-c",
+            &script,
+        ],
+        &[],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("a is b") && stdout.contains(DONE) && !stdout.contains("ESCAPED"),
+        "{}",
+        sandbox.explain(&out)
+    );
 }
 
 /// redan knows a bare repository by its `objects` and `refs`. Without them, the

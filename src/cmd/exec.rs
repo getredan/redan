@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use redan::ca::MitmCa;
 use redan::dirs::Dirs;
-use redan::filter::FilterConfig;
+use redan::filter::{BUILTIN_READ_ONLY, FilterConfig};
 use redan::git::GitPaths;
 use redan::proxy;
 use redan::secret::SecretBinding;
@@ -862,13 +862,23 @@ fn start_filter(
         )));
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
-    let files = redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project);
+    let mut read_only: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
+    read_only.extend(redan::filter::patterns_for_paths(
+        &git_paths.protected,
+        base,
+    ));
+    read_only.extend(redan::filter::patterns_for_mount(
+        &cfg.read_only,
+        source,
+        &cfg.project,
+    ));
     let config = FilterConfig {
         source: source.to_path_buf(),
         root: root.to_string_lossy().into_owned(),
         mountpoint,
         hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
-        read_only: redan::filter::read_only_patterns(&files, git_paths, base),
+        read_only,
+        git_dirs: redan::filter::paths_below(&git_paths.git_dirs, base),
         audit_log: audit_log_path.map(PathBuf::from),
     };
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))

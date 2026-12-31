@@ -24,7 +24,9 @@ and are injected into HTTP requests at the network layer.
   new nested `.git` would all run code on your next git command. Outside of git
   directories, `HEAD` is read-only by name. Git takes any folder with one as a
   repository and uses its config, so the guest can't create a repository in your
-  project, not even a bare one. redan refuses a
+  project, not even a bare one. Inside a git directory, the names that would
+  turn a folder like `refs/remotes/origin` into a repository are read-only.
+  redan refuses a
   mount whose source is a `.git` directory or inside one, since the paths in
   there don't have `.git` in them, and the filter's rules for it wouldn't
   match. Files the repository's config includes from the

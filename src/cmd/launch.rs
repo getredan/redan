@@ -270,7 +270,7 @@ fn refuse_hidden_mounts(request: &cmd::exec::LaunchRequest) -> Result<(), Failur
         let source = std::fs::canonicalize(&mount.host)
             .map_err(|e| Failure::from(format!("cannot resolve {}: {e}", mount.host)))?;
         let hide = redan::filter::patterns_for_mount(&request.hide, &source, &request.project);
-        let rules = redan::filter::Rules::new(&hide, &[])
+        let rules = redan::filter::Rules::new(&hide, &[], &[])
             .map_err(|e| Failure::from(format!("error: [files] has an {e}")))?;
         let (_, root) = redan::filter::base_and_root(&source, &request.project);
         if rules.hidden(&root.to_string_lossy()) {

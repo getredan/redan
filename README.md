@@ -323,6 +323,10 @@ of every mount, and each covers everything below it. Mounting `docs` a second
 time under another path doesn't make it writable, and redan refuses to mount
 a hidden folder.
 
+Your rules count inside `.git` too. With `read_only = [".git"]` the guest can't
+commit, and with `*.lock` it can't either, since git writes files like
+`.git/index.lock`. Use `/uv.lock` if you only mean that one.
+
 Hidden files look like they don't exist, even ones you create while the
 session runs. Every layer's rules apply, and redan prints the hidden patterns
 when a session starts, so a missing import in the guest can be traced back to

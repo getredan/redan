@@ -1380,7 +1380,6 @@ fn git_works_in_the_guest_behind_the_project_filter() {
         "project/redan.toml",
         &format!(
             "command = \"sh work.sh\"\n\
-             [files]\nread_only = [\"*.lock\"]\n\
              [mount.clone]\nsource = \"{}\"\ntarget = \"/clone\"\n",
             clone.display()
         ),

@@ -95,7 +95,7 @@ pub fn check_files(hide: &[String], read_only: &[String]) -> Result<(), String> 
             ));
         }
     }
-    crate::filter::Rules::new(hide, read_only).map_err(|e| format!("[files] has an {e}"))?;
+    crate::filter::Rules::new(hide, read_only, &[]).map_err(|e| format!("[files] has an {e}"))?;
     Ok(())
 }
 

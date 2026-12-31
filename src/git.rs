@@ -125,6 +125,7 @@ const GIT_DIR_CONFIG: &[&str] = &[
     "config.worktree",
     "info",
     "modules",
+    "objects/info/alternates",
     "rebase-apply",
     "rebase-merge",
     "remotes",
@@ -450,7 +451,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use crate::filter::{Rules, patterns_for_paths};
+    use crate::filter::{Rules, paths_below, patterns_for_paths};
 
     fn git(dir: &Path, args: &[&str]) {
         text(dir, args).unwrap();
@@ -465,7 +466,9 @@ mod tests {
     /// The rules for using git in `dir`, in a mount whose paths start at `base`.
     fn rules(dir: &Path, base: &Path) -> Rules {
         let base = std::fs::canonicalize(base).unwrap();
-        Rules::new(&[], &patterns_for_paths(&protected(dir), &base)).unwrap()
+        let found = find_paths(&[std::fs::canonicalize(dir).unwrap()]).unwrap();
+        let read_only = patterns_for_paths(&found.protected, &base);
+        Rules::new(&[], &read_only, &paths_below(&found.git_dirs, &base)).unwrap()
     }
 
     /// A repository with `settings` in its config.
@@ -650,7 +653,8 @@ mod tests {
         let app = repo_with(&[("core.hooksPath", hooks_path.to_str().unwrap())]);
 
         let paths = find_paths(&[hooks_path.clone(), app.path().to_path_buf()]).unwrap();
-        let rules = Rules::new(&[], &patterns_for_paths(&paths.protected, &hooks_path)).unwrap();
+        let rules =
+            Rules::new(&[], &patterns_for_paths(&paths.protected, &hooks_path), &[]).unwrap();
 
         assert!(rules.read_only("pre-commit"));
         assert!(!rules.read_only("README.md"));
@@ -857,7 +861,7 @@ mod tests {
             let rules = rules(dir.path(), dir.path());
 
             assert!(rules.read_only("store"));
-            assert!(!rules.read_only("vendor/store/app.git/HEAD"));
+            assert!(!rules.read_only("vendor/store/app.git/index"));
         }
     }
 

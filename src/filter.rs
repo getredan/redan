@@ -32,18 +32,13 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditLog, audit};
-use crate::git::GitPaths;
 
 /// Paths the host runs or reads as configuration without asking.
 ///
 /// A hijacked agent could plant code there that runs as you, so they're
-/// read-only in every session, together with every git directory (see
-/// [`read_only_patterns`]). Each pattern matches at any depth, since the
-/// directory you work in can be anywhere below the mount.
+/// read-only in every session, together with [`GIT_ONLY`]. Each pattern matches
+/// at any depth, since the directory you work in can be anywhere below the mount.
 pub const BUILTIN_READ_ONLY: &[&str] = &[
-    // Git takes a directory with a `HEAD` as a repository and runs the programs
-    // its config names. If the guest can't make a `HEAD`, it can't make one.
-    "HEAD",
     ".envrc*",
     ".devcontainer.json",
     "**/.vscode/tasks.json",
@@ -79,21 +74,49 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     "**/mise/conf.d/",
     "**/.config/mise/",
     "**/.config/mise.toml",
+    // Names another repository, and `git fetch` runs git in there.
+    "**/.git/objects/info/alternates",
 ];
 
-/// What git writes in its directory in daily use. Everything else there decides
-/// what git runs on the host: `config`, `hooks`, `commondir`, `info` and
-/// `worktrees`, and also the todo lists of a rebase or a cherry-pick, whose
-/// `exec` lines run on `--continue`, so those only work on the host. Submodules'
-/// git directories under `modules` are read-only as a whole, since a pattern
-/// can't tell where one of them ends.
-const GIT_WRITES: &[&str] = &[
-    "objects",
-    "refs",
-    "logs",
-    "index",
-    "index.*",
-    "next-index-*",
+/// What belongs to git: everything in a `.git` directory, and a `HEAD` anywhere.
+/// The guest can only write the [`GIT_FILES`], [`GIT_FOLDERS`] and [`GIT_HEADS`]
+/// in there.
+///
+/// Git takes a directory with a `HEAD` file as a repository and runs the
+/// programs its config names. If the guest can't make a `HEAD`, it can't make a
+/// repository.
+const GIT_ONLY: &[&str] = &["**/.git", "**/.git/**", "**/HEAD"];
+
+/// Where git has a `HEAD` in its directory.
+const GIT_HEADS: &[&str] = &[
+    "HEAD",
+    "logs/HEAD",
+    "refs/remotes/**/HEAD",
+    "logs/refs/remotes/**/HEAD",
+];
+
+/// What would turn the folder of one of the [`GIT_HEADS`] into a repository of
+/// its own. Git needs `objects` and `refs` next to the `HEAD`, or a `commondir`
+/// that names a directory with both.
+/// See `is_git_directory` in <https://github.com/git/git/blob/v2.56.1/setup.c>.
+const NEVER_NEXT_TO_HEAD: &[&str] = &[
+    "logs/objects",
+    "logs/commondir",
+    "refs/remotes/**/refs",
+    "refs/remotes/**/commondir",
+    "logs/refs/remotes/**/refs",
+    "logs/refs/remotes/**/commondir",
+];
+
+/// The files and folders git writes right in its directory in daily use, apart
+/// from the folders in [`GIT_FOLDERS`].
+///
+/// Everything else there decides what git runs on the host: `config`, `hooks`,
+/// `commondir`, `info` and `worktrees`, and also the todo lists of a rebase or a
+/// cherry-pick, whose `exec` lines run on `--continue`, so those only work on
+/// the host. Submodules' git directories under `modules` are read-only as a
+/// whole, since a pattern can't tell where one of them ends.
+const GIT_FILES: &[&str] = &[
     "HEAD",
     "ORIG_HEAD",
     "FETCH_HEAD",
@@ -101,6 +124,7 @@ const GIT_WRITES: &[&str] = &[
     "MERGE_MSG",
     "MERGE_MODE",
     "MERGE_RR",
+    "MERGE_AUTOSTASH",
     "AUTO_MERGE",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -108,53 +132,52 @@ const GIT_WRITES: &[&str] = &[
     "COMMIT_EDITMSG",
     "SQUASH_MSG",
     "TAG_EDITMSG",
+    "NOTES_EDITMSG",
+    "EDIT_DESCRIPTION",
+    "ADD_EDIT.patch",
+    "addp-hunk-edit.diff",
+    "index",
+    "index.*",
+    "next-index-*",
     "packed-refs",
     "packed-refs.new",
     "shallow",
-    "rr-cache",
-    "lfs",
     "gc.pid",
     "gc.log",
+    "logs",
+    "logs/HEAD",
+    "lfs",
+    "lfs/lockcache.db",
 ];
 
-/// The read-only patterns for a mount whose rules start at `base`: the built-in
-/// ones, `files` from `[files]`, and what `git` says about the repositories.
-///
-/// The last pattern that matches a path counts, see [`Rules`]. So git can write
-/// its own files even if you have a rule like `*.lock`, and nothing makes git's
-/// config and hooks writable.
-#[must_use]
-pub fn read_only_patterns(files: &[String], git: &GitPaths, base: &Path) -> Vec<String> {
-    let mut patterns: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
-    for pattern in files {
-        // `launch` refuses these, since they'd make a built-in path writable.
-        if !pattern.starts_with('!') {
-            patterns.push(pattern.clone());
-        }
-    }
+/// The folders in which git writes any file. `logs` and `lfs` aren't in here,
+/// since a worktree of a bare repository can have such a name.
+const GIT_FOLDERS: &[&str] = &[
+    "objects",
+    "refs",
+    "logs/refs",
+    "rr-cache",
+    "lfs/objects",
+    "lfs/tmp",
+    "lfs/incomplete",
+    "lfs/cache",
+    "lfs/logs",
+    "lfs/bad",
+];
 
-    patterns.push("**/.git".to_string());
-    let mut git_dirs = vec![PathBuf::from("**/.git")];
-    for git_dir in &git.git_dirs {
-        if let Ok(inside) = git_dir.strip_prefix(base) {
-            git_dirs.push(Path::new("/").join(escape_path(inside)));
+/// What a path inside a git directory starts with, as a glob: one for every
+/// `.git` and one for each of `git_dirs`.
+fn git_prefixes(git_dirs: &[String]) -> Vec<String> {
+    let mut prefixes = vec!["**/.git/".to_string()];
+    for git_dir in git_dirs {
+        if git_dir.is_empty() {
+            // The mount is the git directory itself.
+            prefixes.push(String::new());
+        } else {
+            prefixes.push(format!("{}/", escape_path(Path::new(git_dir))));
         }
     }
-    for git_dir in &git_dirs {
-        for name in GIT_WRITES {
-            let file = git_dir.join(name);
-            patterns.push(format!("!{}", file.display()));
-            // Git writes a file as `<name>.lock` first and then renames it.
-            patterns.push(format!("!{}.lock", file.display()));
-        }
-    }
-    for git_dir in &git_dirs {
-        // It names another repository, and `git fetch` runs git in there.
-        let alternates = git_dir.join("objects/info/alternates");
-        patterns.push(alternates.display().to_string());
-    }
-    patterns.extend(patterns_for_paths(&git.protected, base));
-    patterns
+    prefixes
 }
 
 /// Hide and read-only rules, as gitignore-style patterns relative to the
@@ -163,19 +186,25 @@ pub fn read_only_patterns(files: &[String], git: &GitPaths, base: &Path) -> Vec<
 /// A pattern without a `/`, or with one only at the end, matches at any
 /// depth. Any other pattern is anchored at the base, and a leading `/` only
 /// makes that explicit. `*` doesn't cross a `/`, `**` does, and a pattern also
-/// covers everything below what it matches. A read-only pattern starting
-/// with `!` makes what it matches writable again, unless a later pattern
-/// matches it too.
+/// covers everything below what it matches.
+///
+/// What a read-only pattern matches stays read-only. In a git directory, git's
+/// own files are writable otherwise.
 pub struct Rules {
     hide: GlobSet,
-    /// The globs of all read-only patterns, in the same order.
     read_only: GlobSet,
-    /// For each glob in `read_only`, whether its pattern starts with `!`.
-    exceptions: Vec<bool>,
     /// The directories above each anchored hide or read-only pattern.
     /// Renaming or removing one would move what's below it out of the
     /// rule's reach, and let the guest put its own in place.
     parents: GlobSet,
+    /// What belongs to git, see [`GIT_ONLY`].
+    git_only: GlobSet,
+    /// What git writes, see [`GIT_FILES`] and [`GIT_FOLDERS`].
+    git_files: GlobSet,
+    /// See [`GIT_HEADS`].
+    git_heads: GlobSet,
+    /// The git directories with another name than `.git`, like `.bare`.
+    git_dirs: Vec<String>,
 }
 
 /// The glob a pattern turns into, with the leading `/` and trailing `/`
@@ -272,6 +301,19 @@ pub fn patterns_for_paths(paths: &[PathBuf], base: &Path) -> Vec<String> {
     patterns
 }
 
+/// Absolute `paths` as the rules see them in a mount whose paths start at
+/// `base`. Leaves out what's outside it.
+#[must_use]
+pub fn paths_below(paths: &[PathBuf], base: &Path) -> Vec<String> {
+    let mut below = Vec::new();
+    for path in paths {
+        if let Ok(inside) = path.strip_prefix(base) {
+            below.push(inside.to_string_lossy().into_owned());
+        }
+    }
+    below
+}
+
 /// `path` for use in a pattern. A directory can have a name like `[slug]`,
 /// which would match other names than its own.
 #[must_use]
@@ -318,35 +360,56 @@ fn parents_of(pattern: &str) -> Vec<(&str, String)> {
 }
 
 impl Rules {
-    /// Rules for `hide` and `read_only` patterns.
+    /// Rules for `hide` and `read_only` patterns. The paths in `git_dirs` are git
+    /// directories. One called `.git` doesn't have to be listed.
     ///
     /// # Errors
     ///
     /// Returns a message naming the pattern if one isn't a valid glob.
-    pub fn new(hide: &[String], read_only: &[String]) -> Result<Self, String> {
+    pub fn new(hide: &[String], read_only: &[String], git_dirs: &[String]) -> Result<Self, String> {
         let mut hide_globs = Vec::new();
         let mut read_only_globs = Vec::new();
-        let mut exceptions = Vec::new();
         let mut parent_globs = Vec::new();
         for pattern in hide {
             hide_globs.extend(with_children(pattern));
             parent_globs.extend(parents_of(pattern));
         }
         for pattern in read_only {
-            let exception = pattern.strip_prefix('!');
-            for glob in with_children(exception.unwrap_or(pattern)) {
-                read_only_globs.push(glob);
-                exceptions.push(exception.is_some());
+            read_only_globs.extend(with_children(pattern));
+            parent_globs.extend(parents_of(pattern));
+        }
+        let mut git_only_globs = Vec::new();
+        for glob in GIT_ONLY {
+            git_only_globs.push((*glob, (*glob).to_string()));
+        }
+        let mut git_file_globs = Vec::new();
+        let mut git_head_globs = Vec::new();
+        for prefix in git_prefixes(git_dirs) {
+            for name in GIT_FILES {
+                git_file_globs.push((*name, format!("{prefix}{name}")));
+                // Git writes a file as `<name>.lock` first and then renames it.
+                git_file_globs.push((*name, format!("{prefix}{name}.lock")));
             }
-            if exception.is_none() {
-                parent_globs.extend(parents_of(pattern));
+            for name in GIT_FOLDERS {
+                git_file_globs.push((*name, format!("{prefix}{name}")));
+                git_file_globs.push((*name, format!("{prefix}{name}/**")));
+            }
+            for name in GIT_HEADS {
+                git_head_globs.push((*name, format!("{prefix}{name}")));
+            }
+            for name in NEVER_NEXT_TO_HEAD {
+                read_only_globs.push((*name, format!("{prefix}{name}")));
+                read_only_globs.push((*name, format!("{prefix}{name}/**")));
             }
         }
         Ok(Self {
             hide: glob_set(&hide_globs)?,
             read_only: glob_set(&read_only_globs)?,
-            exceptions,
             parents: glob_set(&parent_globs)?,
+            git_only: glob_set(&git_only_globs)?,
+            git_files: glob_set(&git_file_globs)?,
+            git_heads: glob_set(&git_head_globs)?,
+            git_dirs: git_dirs.to_vec(),
         })
     }
 
@@ -359,21 +422,27 @@ impl Rules {
     /// Whether `path`, relative to the base, is read-only.
     #[must_use]
     pub fn read_only(&self, path: &str) -> bool {
-        self.last_match_is_exception(path) == Some(false)
+        let git_only = self.git_only.is_match(path) && !self.git_writes(path);
+        git_only || self.read_only.is_match(path)
     }
 
-    /// Whether `path` is a file that git writes in its own directory, which is
-    /// all that `!` patterns are for.
+    /// Whether `path` is something git writes in one of its directories.
     fn git_writes(&self, path: &str) -> bool {
-        self.last_match_is_exception(path) == Some(true)
+        let name = path.rsplit('/').next();
+        // A folder like `refs/x` with one of these could be a repository.
+        if name == Some(".git") {
+            return false;
+        }
+        if name == Some("HEAD") {
+            return self.git_heads.is_match(path);
+        }
+        self.git_files.is_match(path)
     }
 
-    /// Whether the last read-only pattern that matches `path` starts with `!`.
-    /// `None` if none matches.
-    fn last_match_is_exception(&self, path: &str) -> Option<bool> {
-        // The matches come in the order of the globs.
-        let last = *self.read_only.matches(path).last()?;
-        self.exceptions.get(last).copied()
+    /// Whether `path` is right in a git directory with another name than `.git`.
+    fn is_top_of_git_dir(&self, path: &str) -> bool {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        self.git_dirs.iter().any(|git_dir| git_dir == parent)
     }
 
     /// Whether `path` mustn't be created, removed or renamed: it's
@@ -396,6 +465,8 @@ pub struct FilterConfig {
     pub mountpoint: PathBuf,
     pub hide: Vec<String>,
     pub read_only: Vec<String>,
+    /// The git directories in the mount, relative to the same directory.
+    pub git_dirs: Vec<String>,
     /// The session's audit log, for `fs_deny` events.
     pub audit_log: Option<PathBuf>,
 }
@@ -415,7 +486,7 @@ const THREADS: usize = 4;
 /// Returns a message if the rules are invalid, the audit log can't be
 /// opened, or the source can't be served or mounted.
 pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> {
-    let rules = Rules::new(&config.hide, &config.read_only)?;
+    let rules = Rules::new(&config.hide, &config.read_only, &config.git_dirs)?;
     let audit_log = match &config.audit_log {
         Some(path) => Some(
             crate::audit::open(path)
@@ -645,10 +716,10 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     /// Refuse a symlink at `path` to `target` that a host tool following it
     /// could use to read or write somewhere the rules protect: an absolute
     /// target, one that climbs out of the share, or one that names a hidden
-    /// or read-only path. Git never makes links in a git directory, so none go
+    /// or read-only path. Git never makes links in its directory, so none go
     /// there.
     fn check_symlink(&self, path: &str, target: &CStr) -> io::Result<()> {
-        if self.rules.git_writes(path) {
+        if self.rules.git_writes(path) || self.rules.is_top_of_git_dir(path) {
             self.report(path, "symlink", "read_only");
             return Err(err(libc::EACCES));
         }
@@ -838,20 +909,27 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         let new = self.child(newdir, newname)?;
         self.check_write(&old, "rename")?;
         self.check_write(&new, "rename")?;
-        // Whatever is in a git directory has to have been made there, so a link
+        // Whatever git writes has to have been made in its directory, so a link
         // or another name for a project file can't take a path host git writes,
-        // like `COMMIT_EDITMSG`. And it has to stay there, since a folder like
-        // `refs/remotes/origin` brings a `HEAD` with it.
+        // like `COMMIT_EDITMSG`. Git never swaps two of its files.
         let (from_git, to_git) = (self.rules.git_writes(&old), self.rules.git_writes(&new));
-        if from_git != to_git {
+        let swap = flags & libc::RENAME_EXCHANGE != 0;
+        if from_git != to_git || (from_git && swap) {
             let git_path = if from_git { &old } else { &new };
             self.report(git_path, "rename", "read_only");
             return Err(err(libc::EACCES));
         }
-        // A moved symlink resolves from its new place.
         if let Ok(entry) = self.inner.lookup(ctx, olddir, oldname) {
-            let is_link = entry.attr.st_mode & libc::S_IFMT == libc::S_IFLNK;
-            let target = if is_link {
+            let file_type = entry.attr.st_mode & libc::S_IFMT;
+            // A folder like `refs/remotes/origin` would bring its `HEAD` along.
+            // Git only moves single files.
+            if from_git && file_type == libc::S_IFDIR {
+                self.inner.forget(ctx, entry.inode, 1);
+                self.report(&old, "rename", "read_only");
+                return Err(err(libc::EACCES));
+            }
+            // A moved symlink resolves from its new place.
+            let target = if file_type == libc::S_IFLNK {
                 Some(self.inner.readlink(ctx, entry.inode))
             } else {
                 None
@@ -1205,7 +1283,7 @@ mod tests {
     fn rules(hide: &[&str], read_only: &[&str]) -> Rules {
         let hide: Vec<String> = hide.iter().map(ToString::to_string).collect();
         let read_only: Vec<String> = read_only.iter().map(ToString::to_string).collect();
-        Rules::new(&hide, &read_only).unwrap()
+        Rules::new(&hide, &read_only, &[]).unwrap()
     }
 
     #[test]
@@ -1323,11 +1401,11 @@ mod tests {
 
     #[test]
     fn the_directories_above_a_read_only_path_are_fixed_but_writable() {
-        let rules = rules(&[], &["**/.claude/settings*.json", "/.git/hooks"]);
+        let rules = rules(&[], &["**/.claude/settings*.json", "/ci/hooks"]);
         assert!(rules.read_only(".claude/settings.local.json"));
         assert!(rules.read_only("app/.claude/settings.json"));
-        assert!(rules.read_only(".git/hooks/pre-commit"));
-        for path in [".claude", "app/.claude", ".git"] {
+        assert!(rules.read_only("ci/hooks/pre-commit"));
+        for path in [".claude", "app/.claude", "ci"] {
             assert!(rules.fixed(path) && !rules.read_only(path), "{path}");
         }
         assert!(!rules.fixed(".claude/commands"));
@@ -1336,11 +1414,7 @@ mod tests {
 
     #[test]
     fn builtin_list_covers_what_the_host_runs() {
-        let rules = Rules::new(
-            &[],
-            &read_only_patterns(&[], &GitPaths::default(), Path::new("/project")),
-        )
-        .unwrap();
+        let rules = rules(&[], BUILTIN_READ_ONLY);
         for path in [
             ".git/hooks/pre-commit",
             ".git/config",
@@ -1354,6 +1428,7 @@ mod tests {
             ".git/rebase-merge/git-rebase-todo",
             ".git/sequencer/todo",
             ".git/config.lock",
+            "vendor/lib/.git/objects/info/alternates",
             ".devcontainer.json",
             ".vscode/mcp.json",
             ".cursor/mcp.json",
@@ -1418,95 +1493,127 @@ mod tests {
     }
 
     #[test]
-    fn a_bang_pattern_makes_part_of_a_read_only_path_writable() {
+    fn a_bang_pattern_makes_nothing_writable() {
         let rules = rules(&[], &["/build/", "!/build/cache"]);
         assert!(rules.read_only("build/out.txt"));
-        assert!(!rules.read_only("build/cache/x"));
+        assert!(rules.read_only("build/cache/x"));
         assert!(rules.read_only("build"));
     }
 
-    /// The rules in a mount of `/project` with the git directory `git_dir`,
-    /// hooks in `.bare/lfs/hooks`, and `files` from `[files]`.
-    fn rules_with_git(git_dir: &str, files: &[&str]) -> Rules {
-        let git = GitPaths {
-            protected: vec!["/project/.bare/lfs/hooks".into()],
-            git_dirs: vec![git_dir.into()],
-        };
-        let files: Vec<String> = files.iter().map(ToString::to_string).collect();
-        Rules::new(
-            &[],
-            &read_only_patterns(&files, &git, Path::new("/project")),
-        )
-        .unwrap()
+    fn rules_with_git(git_dir: &str, read_only: &[&str]) -> Rules {
+        let read_only: Vec<String> = read_only.iter().map(ToString::to_string).collect();
+        Rules::new(&[], &read_only, &[git_dir.to_string()]).unwrap()
     }
 
     #[test]
     fn a_git_directory_can_have_another_name() {
-        // `/project` is a mount of a bare repository itself.
+        // An empty path is a mount of a bare repository itself.
         for (git_dir, prefix) in [
-            ("/project/.bare", ".bare/"),
-            ("/project/a/[x].git", "a/[x].git/"),
-            ("/project", ""),
-            ("/elsewhere", "sub/.git/"),
+            (".bare", ".bare/"),
+            ("a/[x].git", "a/[x].git/"),
+            ("", ""),
+            ("elsewhere", "sub/.git/"),
         ] {
             let rules = rules_with_git(git_dir, &[]);
             for name in [
                 "HEAD",
+                "HEAD.lock",
                 "COMMIT_EDITMSG",
-                "refs/heads/x",
+                "refs/remotes/origin/HEAD",
+                "logs",
                 "logs/HEAD",
-                "index.lock",
+                "lfs/objects/x",
+            ] {
+                let path = format!("{prefix}{name}");
+                assert!(rules.git_writes(&path) && !rules.read_only(&path), "{path}");
+            }
+        }
+    }
+
+    /// A worktree can be right inside a bare repository and have any name.
+    #[test]
+    fn a_worktree_can_be_called_like_a_folder_of_git() {
+        let rules = rules_with_git(".bare", &[".envrc"]);
+        for name in ["main", "logs", "lfs"] {
+            let worktree = format!(".bare/{name}");
+            for path in [".git", ".envrc", "evil/HEAD"] {
+                assert!(
+                    rules.read_only(&format!("{worktree}/{path}")),
+                    "{worktree}/{path}"
+                );
+            }
+            assert!(
+                !rules.read_only(&format!("{worktree}/src/main.rs")),
+                "{worktree}"
+            );
+        }
+    }
+
+    /// Only the file counts for git. A folder can hold a checkout of `HEAD`.
+    #[test]
+    fn a_head_is_read_only_outside_of_git_directories() {
+        let rules = rules_with_git(".bare", &[]);
+        for path in ["HEAD", "docs/HEAD", ".bare/main/HEAD", "x.git/HEAD"] {
+            assert!(rules.read_only(path) && rules.fixed(path), "{path}");
+        }
+        assert!(!rules.read_only("HEAD.md") && !rules.read_only("postgres/HEAD/src/x.c"));
+        // `index.*` is for files.
+        assert!(rules_with_git("", &[]).read_only("index.d/HEAD"));
+    }
+
+    /// Git has a `HEAD` for each remote. With a `refs` next to it, the folder
+    /// would be a repository.
+    #[test]
+    fn no_folder_of_git_can_become_a_repository() {
+        for (git_dir, prefix) in [(".bare", ".bare/"), ("", ""), ("elsewhere", "a/.git/")] {
+            let rules = rules_with_git(git_dir, &[]);
+            for name in [
+                "logs/objects",
+                "logs/commondir",
+                "refs/remotes/x/refs",
+                "refs/remotes/x/refs/heads",
+                "refs/remotes/x/y/commondir",
+                "logs/refs/remotes/x/refs",
+                "refs/heads/HEAD",
+                "objects/x/HEAD",
+                "lfs/tmp/HEAD",
+                "rr-cache/HEAD",
+                "refs/heads/x/.git",
+                "objects/.git",
+            ] {
+                let path = format!("{prefix}{name}");
+                assert!(rules.read_only(&path), "{path}");
+            }
+            // Branches can have such names.
+            for name in [
+                "refs/heads/docs/refs",
+                "refs/heads/objects/x",
+                "refs/heads/commondir",
             ] {
                 assert!(
                     rules.git_writes(&format!("{prefix}{name}")),
                     "{prefix}{name}"
                 );
             }
-            assert!(
-                rules.read_only(&format!("{prefix}objects/info/alternates")),
-                "{prefix}"
-            );
         }
     }
 
-    /// Worktrees can be right inside a bare repository.
     #[test]
-    fn only_the_names_git_uses_are_git_files() {
-        let rules = rules_with_git("/project/.bare", &[]);
-        for path in [
-            ".bare",
-            ".bare/main",
-            ".bare/main/refs/x",
-            ".bare2/refs/x",
-            "sub/.bare/refs/x",
+    fn your_rules_count_in_git_directories_too() {
+        for (pattern, path) in [
+            (".git", ".git/refs/heads/main"),
+            (".bare", ".bare/refs/heads/main"),
+            ("/.bare/refs/heads/main", ".bare/refs/heads/main"),
+            ("*.lock", ".git/index.lock"),
         ] {
-            assert!(!rules.git_writes(path) && !rules.read_only(path), "{path}");
+            let rules = rules_with_git(".bare", &[pattern]);
+            assert!(rules.read_only(path), "{pattern}: {path}");
         }
-    }
-
-    #[test]
-    fn a_head_is_read_only_outside_of_git_directories() {
-        let rules = rules_with_git("/project/.bare", &[]);
-        for path in ["HEAD", "docs/HEAD", ".bare/main/HEAD", "x.git/HEAD"] {
-            assert!(rules.read_only(path) && rules.fixed(path), "{path}");
-        }
-        assert!(!rules.read_only("HEAD.md"));
-    }
-
-    #[test]
-    fn your_rules_dont_stop_git_and_git_doesnt_open_its_hooks() {
-        let rules = rules_with_git("/project/.bare", &["*.lock", "lfs", "!.envrc"]);
-        assert!(rules.read_only("uv.lock") && rules.read_only("docs/lfs"));
-        assert!(rules.read_only(".envrc"));
-        for path in [".git/index.lock", ".bare/index.lock", ".bare/lfs/objects/x"] {
-            assert!(rules.git_writes(path), "{path}");
-        }
-        assert!(rules.read_only(".bare/lfs/hooks/pre-commit"));
     }
 
     #[test]
     fn an_invalid_pattern_is_named_in_the_error() {
-        let err = Rules::new(&["[".into()], &[]).err().unwrap();
+        let err = Rules::new(&["[".into()], &[], &[]).err().unwrap();
         assert!(err.starts_with("invalid pattern \"[\": "), "{err}");
     }
 
