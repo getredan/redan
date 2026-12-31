@@ -400,7 +400,9 @@ pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
         #[serde(default)]
         files: FilesConfig,
     }
-    if !path.is_file() {
+    if let Err(e) = std::fs::symlink_metadata(path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
         return Ok(FilesConfig::default());
     }
     let content = std::fs::read_to_string(path)
@@ -540,6 +542,19 @@ target = "/workspace"
         let rules = files_rules(&home.path().join("redan.toml"));
 
         assert_eq!(rules, Ok(FilesConfig::default()));
+    }
+
+    /// Its rules may be the ones that hide something, so it isn't the same as
+    /// having no config.
+    #[test]
+    fn a_config_that_is_a_broken_link_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("redan.toml");
+        std::os::unix::fs::symlink("not-there.toml", &path).unwrap();
+
+        let error = files_rules(&path).unwrap_err();
+
+        assert!(error.contains("cannot read"), "{error}");
     }
 
     #[test]

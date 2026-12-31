@@ -197,7 +197,7 @@ fn mount_checkout(
         }
     }
     // This stays false when a detached session's daemon applies the policy
-    // again, so the rules aren't moved twice.
+    // again, so the rules aren't copied twice.
     let mut widened = false;
     for spec in &mut request.mount_specs {
         let mut mount = redan::spec::MountSpec::parse(spec);
@@ -223,20 +223,20 @@ fn mount_checkout(
                 project.toplevel.display()
             ));
         };
-        widen_files_rules(request, below, &project.toplevel)?;
+        copy_anchored_rules(request, below);
     }
+    // You may have started in a subdirectory, whose config is the only one
+    // `launch` read.
+    let checkout = redan::config::files_rules(&project.toplevel.join("redan.toml"))?;
+    add_missing(&mut request.hide, &checkout.hide);
+    add_missing(&mut request.read_only, &checkout.read_only);
     Ok(())
 }
 
-/// Add the `[files]` rules a mount of the whole checkout at `toplevel` needs.
-/// `/secrets` only matches at its top, so your directory `below` it gets a
-/// copy of such patterns, and the checkout's own `redan.toml` counts too. The
-/// original patterns stay, since they can be meant for another mount.
-fn widen_files_rules(
-    request: &mut LaunchRequest,
-    below: &Path,
-    toplevel: &Path,
-) -> Result<(), String> {
+/// Add a copy of each pattern that's anchored at the mount, like `/secrets`, for
+/// your directory `below` it. The original patterns stay, since they can be
+/// meant for another mount.
+fn copy_anchored_rules(request: &mut LaunchRequest, below: &Path) {
     for patterns in [&mut request.hide, &mut request.read_only] {
         let copies: Vec<String> = patterns
             .iter()
@@ -244,10 +244,6 @@ fn widen_files_rules(
             .collect();
         add_missing(patterns, &copies);
     }
-    let checkout = redan::config::files_rules(&toplevel.join("redan.toml"))?;
-    add_missing(&mut request.hide, &checkout.hide);
-    add_missing(&mut request.read_only, &checkout.read_only);
-    Ok(())
 }
 
 /// Apply the policy, if there is one, to `request`, or say why it refuses.
@@ -436,14 +432,14 @@ mod tests {
     }
 
     #[test]
-    fn rules_stay_as_they_are_when_your_directory_is_not_mounted() {
+    fn only_the_checkouts_rules_are_added_when_you_mount_it_yourself() {
         let (_dir, toplevel) = checkout("[files]\nhide = [\"/top\"]\n");
         let cwd = toplevel.join("web");
         let mut request = request(&toplevel, &["/secrets"]);
 
         mount_checkout(&policy(), &mut request, &cwd, &dirs()).unwrap();
 
-        assert_eq!(request.hide, ["/secrets"]);
+        assert_eq!(request.hide, ["/secrets", "/top"]);
     }
 
     #[test]

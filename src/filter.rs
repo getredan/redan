@@ -71,7 +71,8 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     ".mise.toml",
     ".mise.*.toml",
     "**/.mise/",
-    "**/mise/config.toml",
+    "**/mise/config*.toml",
+    "**/mise/conf.d/",
     "**/.config/mise/",
     "**/.config/mise.toml",
 ];
@@ -465,11 +466,12 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
         Ok(())
     }
 
-    /// Refuse to create `path` as a directory. Creating a directory above a
-    /// read-only path is fine, since what goes in it stays read-only.
-    fn check_mkdir(&self, path: &str) -> io::Result<()> {
+    /// Like [`Self::check_write`], for an `op` that leaves `path` where it is:
+    /// creating a directory or changing attributes. That's fine for a directory
+    /// above a read-only path, since what's in it stays read-only.
+    fn check_in_place(&self, path: &str, op: &str) -> io::Result<()> {
         if self.rules.hidden(path) || self.rules.read_only(path) {
-            return self.check_write(path, "mkdir");
+            return self.check_write(path, op);
         }
         Ok(())
     }
@@ -509,14 +511,14 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     /// Refuse a symlink at `path` to `target` that a host tool following it
     /// could use to read or write somewhere the rules protect: an absolute
     /// target, one that climbs out of the share, or one that names a hidden
-    /// or fixed path. Git never makes links inside `.git`, so none go there.
+    /// or read-only path. Git never makes links inside `.git`, so none go there.
     fn check_symlink(&self, path: &str, target: &CStr) -> io::Result<()> {
         if in_git_dir(path) {
             self.report(path, "symlink", "read_only");
             return Err(err(libc::EACCES));
         }
         match link_target(path, target) {
-            Some(resolved) if !self.rules.hidden(&resolved) && !self.rules.fixed(&resolved) => {
+            Some(resolved) if !self.rules.hidden(&resolved) && !self.rules.read_only(&resolved) => {
                 Ok(())
             }
             _ => {
@@ -613,7 +615,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         valid: SetattrValid,
     ) -> io::Result<(stat64, Duration)> {
         let path = self.path(inode)?;
-        self.check_write(&path, "setattr")?;
+        self.check_in_place(&path, "setattr")?;
         attr.st_mode &= !SETID;
         self.inner.setattr(ctx, inode, attr, handle, valid)
     }
@@ -674,7 +676,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         umask: u32,
     ) -> io::Result<Entry> {
         let path = self.child(parent, name)?;
-        self.check_mkdir(&path)?;
+        self.check_in_place(&path, "mkdir")?;
         let entry = self.inner.mkdir(ctx, parent, name, mode & !SETID, umask)?;
         self.remember(entry.inode, path);
         Ok(entry)
@@ -870,7 +872,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
         value: &[u8],
         flags: u32,
     ) -> io::Result<()> {
-        self.check_write(&self.path(inode)?, "setxattr")?;
+        self.check_in_place(&self.path(inode)?, "setxattr")?;
         self.inner.setxattr(ctx, inode, name, value, flags)
     }
 
@@ -889,7 +891,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
     }
 
     fn removexattr(&self, ctx: &Context, inode: u64, name: &CStr) -> io::Result<()> {
-        self.check_write(&self.path(inode)?, "removexattr")?;
+        self.check_in_place(&self.path(inode)?, "removexattr")?;
         self.inner.removexattr(ctx, inode, name)
     }
 
@@ -1171,6 +1173,8 @@ mod tests {
             "lefthook.yml",
             "mise/config.toml",
             "web/mise/config.toml",
+            "mise/config.local.toml",
+            "mise/conf.d/tools.toml",
             ".mise/config.toml",
             ".envrc",
             "web/.envrc",

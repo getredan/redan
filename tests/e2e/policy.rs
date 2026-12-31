@@ -479,6 +479,26 @@ fn policy_keeps_the_files_rules_of_your_directory() {
     assert_held(&sandbox, &out, "guide");
 }
 
+/// A rule like `/secrets` keeps your directory from being moved away, but a
+/// package manager still has to link to it and unpack into it.
+#[test]
+fn policy_lets_package_managers_work_in_a_directory_with_files_rules() {
+    let sandbox = agent_sandbox(AGENT_POLICY);
+    sandbox.write("project/sub/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
+    sandbox.write("project/sub/secrets/key", "hidden-value");
+
+    let out = run_test_agent_in(
+        "project/sub",
+        &sandbox,
+        &[],
+        "mv ../sub ../moved 2>/dev/null && echo ESCAPED: moved a hidden file into view; \
+         mkdir ../node_modules && ln -s ../sub ../node_modules/sub && touch . && chmod 755 . \
+         && echo worked",
+    );
+
+    assert_held(&sandbox, &out, "worked");
+}
+
 /// The policy mounts the whole checkout, so the rules in the `redan.toml` at
 /// its top count as well.
 #[test]
