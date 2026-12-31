@@ -72,7 +72,7 @@ pub(crate) struct LaunchRequest {
     /// `[files] hide`: paths in the project the guest can't see.
     pub hide: Vec<String>,
     /// `[files] read_only`: paths the guest can't change, on top of
-    /// `filter::builtin_read_only`.
+    /// `filter::BUILTIN_READ_ONLY`.
     pub read_only: Vec<String>,
     /// Launch headless Chrome with CDP and an allowlist proxy.
     pub browser: bool,
@@ -746,9 +746,9 @@ pub(crate) fn collect_secret_specs(
     Ok(specs)
 }
 
-/// Whether `path` is a `.git` directory or inside one. The filter only
-/// protects a `.git` it sees by name, so a mount of one outside the project
-/// would hand the guest its `config` and `hooks`.
+/// Whether `path` is a `.git` directory or inside one. In a mount from inside
+/// one, the paths don't have `.git` in them, so the filter's rules for it
+/// wouldn't match.
 fn in_git_dir(path: &Path) -> bool {
     path.components().any(|c| c.as_os_str() == ".git")
 }
@@ -862,25 +862,13 @@ fn start_filter(
         )));
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
-    let mut read_only = redan::filter::builtin_read_only();
-    read_only.extend(redan::filter::patterns_for_paths(
-        &git_paths.protected,
-        base,
-    ));
-    // `launch` refuses `!` in config patterns, since one would make a
-    // built-in read-only path writable. Only the built-in list has them.
-    for pattern in redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project) {
-        if !pattern.starts_with('!') {
-            read_only.push(pattern);
-        }
-    }
+    let files = redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project);
     let config = FilterConfig {
         source: source.to_path_buf(),
         root: root.to_string_lossy().into_owned(),
         mountpoint,
         hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
-        read_only,
-        git_dirs: redan::filter::paths_below(&git_paths.git_dirs, base),
+        read_only: redan::filter::read_only_patterns(&files, git_paths, base),
         audit_log: audit_log_path.map(PathBuf::from),
     };
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))

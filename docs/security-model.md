@@ -16,7 +16,7 @@ and are injected into HTTP requests at the network layer.
   project share goes through a FUSE filter on the host
   (`redan fuse-filter`), and libkrun shares the filter's mount instead of
   the directory. The filter checks each lookup, create, rename and link
-  against a built-in read-only list (`filter::builtin_read_only`), so it
+  against a built-in read-only list (`filter::BUILTIN_READ_ONLY`), so it
   also refuses paths that don't exist yet, renames of the directories above
   them, and setuid bits. Every `.git` directory is read-only except for
   what git writes there in daily use (objects, refs, the index, `HEAD` and
@@ -25,8 +25,9 @@ and are injected into HTTP requests at the network layer.
   directories, `HEAD` is read-only by name. Git takes any folder with one as a
   repository and uses its config, so the guest can't create a repository in your
   project, not even a bare one. redan refuses a
-  mount whose source is a `.git` directory or inside one, since the filter
-  only knows `.git` by name. Files the repository's config includes from the
+  mount whose source is a `.git` directory or inside one, since the paths in
+  there don't have `.git` in them, and the filter's rules for it wouldn't
+  match. Files the repository's config includes from the
   working tree, and the directory `core.hooksPath` points at, are read-only
   as well, from what host git reports when the session starts. That includes
   ones that don't exist yet, every link on the way there, config behind an

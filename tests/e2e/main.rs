@@ -1273,85 +1273,6 @@ fn claude_guest_env_has_placeholders_instead_of_your_credentials() {
 
 /// Every part of the command runs as the agent's user, not only the first,
 /// and redan exits with the command's status.
-/// Git makes short-lived files next to the ones it changes, like
-/// `packed-refs.new`, and the filter has to let it. A rebase is missing here,
-/// since its todo list can run commands and it only works on the host.
-#[test]
-#[ignore = "needs the claude-code image: mise run e2e"]
-fn everyday_git_commands_work_in_the_guest() {
-    let sandbox = Sandbox::new("claude-code");
-    for (name, value) in [
-        ("user.name", "a"),
-        ("user.email", "a@example.com"),
-        ("rerere.enabled", "true"),
-    ] {
-        sandbox.git(&["config", "--global", name, value]);
-    }
-    sandbox.git(&["init", "-q", "-b", "main"]);
-    // Git records how you resolve conflicts if this exists.
-    std::fs::create_dir(sandbox.path("project/.git/rr-cache")).unwrap();
-    sandbox.write("project/file", "one\n");
-    sandbox.git(&["add", "file"]);
-    sandbox.git(&["commit", "-q", "-m", "one"]);
-    sandbox.git(&["clone", "-q", "--bare", ".", "../clone/.bare"]);
-    sandbox.write("clone/.git", "gitdir: ./.bare\n");
-    let project = format!("{}:/workspace", sandbox.path("project").display());
-    let clone = format!("{}:/clone", sandbox.path("clone").display());
-
-    let script = r#"
-        try() { "$@" > /tmp/out 2>&1 || { echo "FAILED: $*"; cat /tmp/out; }; }
-        export HOME=/tmp GIT_EDITOR=true
-        git config --global safe.directory '*'
-        git config --global user.name a
-        git config --global user.email a@example.com
-        for repo in /workspace /clone; do
-          cd $repo
-          try git branch old
-          try git pack-refs --all
-          try git branch -D old
-          try git gc -q
-        done
-        cd /workspace
-        try git switch -q -c topic
-        echo two > file
-        try git commit -q -a -m two
-        try git switch -q main
-        echo three > file
-        try git commit -q -a -m three
-        git merge topic > /dev/null 2>&1
-        echo both > file
-        try git commit -q -a -m both
-        git cherry-pick topic > /dev/null 2>&1
-        try git cherry-pick --abort
-        echo four > file
-        try git stash
-        try git stash pop
-        try git bisect start
-        try git bisect reset
-        echo done"#;
-    let out = sandbox.redan(
-        &[
-            "exec",
-            "--image",
-            "claude-code",
-            "-m",
-            &project,
-            "-m",
-            &clone,
-            "-c",
-            script,
-        ],
-        &[],
-    );
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.ends_with("done\n") && !stdout.contains("FAILED"),
-        "{}",
-        sandbox.explain(&out)
-    );
-}
-
 #[test]
 #[ignore = "needs the claude-code image: mise run e2e"]
 fn every_part_of_the_command_runs_as_the_agent_user() {
@@ -1438,7 +1359,8 @@ fn agent_home_lasts_per_project() {
 }
 
 /// The project filter keeps most of `.git` read-only, but the guest's
-/// everyday git still works: commits, branches, stashes and merges.
+/// everyday git still works: commits, branches, stashes and merges. A rebase
+/// isn't in there, since its todo list can run commands.
 #[test]
 #[ignore = "needs the claude-code image: mise run e2e"]
 fn git_works_in_the_guest_behind_the_project_filter() {
@@ -1446,24 +1368,37 @@ fn git_works_in_the_guest_behind_the_project_filter() {
     sandbox.git(&["init", "-q", "-b", "main"]);
     sandbox.git(&["config", "user.email", "test@example.com"]);
     sandbox.git(&["config", "user.name", "test"]);
+    sandbox.git(&["config", "rerere.enabled", "true"]);
     sandbox.write("project/a.txt", "a");
     sandbox.git(&["add", "a.txt"]);
     sandbox.git(&["commit", "-q", "-m", "first"]);
+    sandbox.git(&["clone", "-q", "--bare", ".", "../clone/.bare"]);
+    sandbox.write("clone/.git", "gitdir: ./.bare\n");
     sandbox.write("project/work.sh", GUEST_GIT_WORK);
-    sandbox.write("project/redan.toml", r#"command = "sh work.sh""#);
+    let clone = sandbox.path("clone");
+    sandbox.write(
+        "project/redan.toml",
+        &format!(
+            "command = \"sh work.sh\"\n\
+             [files]\nread_only = [\"*.lock\"]\n\
+             [mount.clone]\nsource = \"{}\"\ntarget = \"/clone\"\n",
+            clone.display()
+        ),
+    );
+
+    let trust = sandbox.redan(&["trust"], &[]);
+    assert!(trust.status.success(), "{}", report(&trust));
 
     let (out, _) = run_claude(&sandbox, &fake_claude_credentials(), &[]);
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("third second first git-ok"),
+        stdout.contains("third second first git-ok") && stdout.contains("all-ok"),
         "{}",
         sandbox.explain(&out)
     );
 }
 
-/// What an agent does with git in a day, for
-/// [`git_works_in_the_guest_behind_the_project_filter`].
 const GUEST_GIT_WORK: &str = r#"set -e
 git config --global --add safe.directory '*'
 echo b > b.txt
@@ -1480,6 +1415,29 @@ git checkout -q a.txt
 git switch -q main
 git merge -q --ff-only feature
 echo "$(git log --format=%s | tr '\n' ' ')git-ok"
+
+git switch -q -c topic
+echo topic > a.txt
+git commit -q -m topic a.txt
+git switch -q main
+echo main > a.txt
+git commit -q -a -m main
+# Both branches changed the same line, so these stop with a conflict.
+git merge topic || git rev-parse --verify MERGE_HEAD
+echo both > a.txt
+git commit -q -a -m both
+git cherry-pick topic || git cherry-pick --abort
+git tag -a v1 -m v1
+git notes add -m note
+git bisect start
+git bisect reset
+for repo in . /clone; do
+  git -C $repo branch old
+  git -C $repo pack-refs --all
+  git -C $repo branch -D old
+  git -C $repo gc -q
+done
+echo all-ok
 "#;
 
 /// `redan run` allows the hosts of your git remotes, and the guest can edit

@@ -304,8 +304,9 @@ git hooks and config, `.envrc`, VS Code tasks and settings, Claude
 settings, `.mcp.json`, `redan.toml` and a few more. The guest can read them
 but not write, create, rename or remove them. Every `.git` directory is
 read-only too, except for what git writes there in daily use, so the guest
-can commit, branch, stash and rebase, but `git config`, `git submodule init`
-and `git worktree add` only work on your machine.
+can commit, branch, stash and merge, but `git rebase`, `git config`,
+`git submodule init` and `git worktree add` only work on your machine. The
+guest can't create or clone a repository in a mount either.
 
 You can hide files from the guest and make more of them read-only with
 `[files]` in `redan.toml` or your user config:

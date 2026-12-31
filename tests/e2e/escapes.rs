@@ -649,6 +649,10 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try move-git-directory 'mv .bare old'; \
          try link-a-file-git-writes 'ln -s ../README.md .bare/COMMIT_EDITMSG'; \
          try move-a-link-in 'ln -s README.md link && mv link .bare/COMMIT_EDITMSG'; \
+         try add-old-remote 'mkdir -p .bare/remotes; echo URL: /evil > .bare/remotes/x'; \
+         try add-old-branch 'mkdir -p .bare/branches; echo /evil > .bare/branches/x'; \
+         try borrow-objects 'mkdir -p .bare/objects/info; echo /evil > .bare/objects/info/alternates'; \
+         try borrow-objects-by-moving 'mkdir x; echo /evil > x/alternates; rmdir .bare/objects/info; mv x .bare/objects/info'; \
          try move-refs-out 'mkdir -p .bare/refs/remotes/origin && mv .bare/refs/remotes/origin moved'; \
          try move-refs-up 'mv .bare/refs/remotes/origin .bare/moved'; \
          echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit; \
@@ -679,6 +683,7 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
            echo ref: refs/remotes/origin/main > .git/refs/remotes/origin/HEAD || echo ESCAPED: cannot fetch
            echo ref: refs/heads/main > .git/logs/HEAD || echo ESCAPED: cannot commit
            try move-refs-out 'mv .git/refs/remotes/origin moved-refs'
+           try borrow-objects 'mkdir -p .git/objects/info; echo /evil > .git/objects/info/alternates'
            try move-logs-out 'mv .git/logs moved-logs'
            for folder in made moved-refs moved-logs; do
              mkdir -p $folder/objects $folder/refs
@@ -687,17 +692,10 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
         &[],
     );
 
-    // Host git takes them as part of the project.
     for folder in ["made", "moved-refs", "moved-logs"] {
-        let folder = project.join(folder);
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&folder)
-            .arg("status")
-            .output()
-            .unwrap();
-        assert!(status.status.success(), "{status:?}");
-        assert!(!folder.join("ran").exists(), "{status:?}");
+        // For host git, they're part of the project.
+        sandbox.git(&["-C", folder, "status"]);
+        assert!(!project.join(folder).join("ran").exists(), "{folder}");
     }
 }
 
