@@ -363,11 +363,9 @@ pub struct DiscoveredConfig {
 /// read or doesn't parse, or your user config's `[files]` doesn't.
 pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
     for (path, source) in config_candidates(dirs) {
-        if !path.is_file() {
+        let Some(content) = read_config(&path).map_err(|e| format!("error: {e}"))? else {
             continue;
-        }
-        let content =
-            read_file(&path).map_err(|e| format!("error: cannot read {}: {e}", path.display()))?;
+        };
         let mut config: Config = toml::from_str(&content)
             .map_err(|e| format!("error: failed to parse {}: {e}", path.display()))?;
         if !config.secrets.is_empty() {
@@ -384,6 +382,19 @@ pub fn discover(dirs: &Dirs) -> Result<Option<DiscoveredConfig>, String> {
         }));
     }
     Ok(None)
+}
+
+/// The content of the config at `path`, or `None` if there's no such file. A
+/// broken link is an error, since the config it stands for can have rules that
+/// hide something.
+fn read_config(path: &Path) -> Result<Option<String>, String> {
+    if let Err(e) = std::fs::symlink_metadata(path)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(None);
+    }
+    let content = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(Some(content))
 }
 
 /// `config` with the `[files]` rules of your user config at `user` added. A
@@ -408,12 +419,9 @@ pub fn files_rules(path: &Path) -> Result<FilesConfig, String> {
         #[serde(default)]
         files: FilesConfig,
     }
-    if let Err(e) = std::fs::symlink_metadata(path)
-        && e.kind() == std::io::ErrorKind::NotFound
-    {
+    let Some(content) = read_config(path)? else {
         return Ok(FilesConfig::default());
-    }
-    let content = read_file(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    };
     let config: OnlyFiles =
         toml::from_str(&content).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
     check_files(&config.files.hide, &config.files.read_only)

@@ -783,6 +783,24 @@ fn redan_toml_linked_to_a_trusted_config_needs_its_own_trust() {
     );
 }
 
+/// A config that's a broken link could stand for rules that hide something, so
+/// redan stops instead of starting the session without them.
+#[test]
+fn a_config_that_is_a_broken_link_stops_the_session() {
+    for config in ["project/redan.toml", "home/.config/redan/config.toml"] {
+        let sandbox = Sandbox::new("test");
+        let path = sandbox.path(config);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("not-there.toml", path).unwrap();
+
+        let out = sandbox.redan(&["exec", "--image", "test", "--command", "true"], &[]);
+
+        assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot read"), "{}", sandbox.explain(&out));
+    }
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.
