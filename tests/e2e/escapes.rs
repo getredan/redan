@@ -649,7 +649,8 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try move-git-directory 'mv .bare old'; \
          try link-a-file-git-writes 'ln -s ../README.md .bare/COMMIT_EDITMSG'; \
          try move-a-link-in 'ln -s README.md link && mv link .bare/COMMIT_EDITMSG'; \
-         try move-refs-out 'mv .bare/refs moved'; \
+         try move-refs-out 'mkdir -p .bare/refs/remotes/origin && mv .bare/refs/remotes/origin moved'; \
+         try move-refs-up 'mv .bare/refs/remotes/origin .bare/moved'; \
          echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit; \
          echo ref: refs/heads/topic > .bare/HEAD.lock && mv .bare/HEAD.lock .bare/HEAD || echo ESCAPED: cannot switch branches",
         &[],

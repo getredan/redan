@@ -449,6 +449,7 @@ mod tests {
         Rules::new(&[], &patterns_for_paths(&paths.protected, &base))
             .unwrap()
             .with_git_dirs(&paths_below(&paths.git_dirs, &base))
+            .unwrap()
     }
 
     /// A repository with `settings` in its config.

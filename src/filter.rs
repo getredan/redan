@@ -107,12 +107,18 @@ const GIT_WRITES: &[&str] = &[
     "index.*",
     "HEAD.lock",
     "*_HEAD.lock",
+    "MERGE_MSG.lock",
+    "MERGE_RR.lock",
+    "AUTO_MERGE.lock",
     "packed-refs.lock",
+    "packed-refs.new",
     "shallow.lock",
     "rr-cache",
     "lfs",
     "gc.pid",
+    "gc.pid.lock",
     "gc.log",
+    "gc.log.lock",
 ];
 
 /// What decides in a git directory which programs git runs, apart from its
@@ -156,8 +162,8 @@ pub struct Rules {
     /// Renaming or removing one would move what's below it out of the
     /// rule's reach, and let the guest put its own in place.
     parents: GlobSet,
-    /// The git directories with another name than `.git`, like `.bare`.
-    git_dirs: Vec<String>,
+    /// What git writes in a git directory with another name than `.git`.
+    git_files: GlobSet,
 }
 
 /// The glob a pattern turns into, with the leading `/` and trailing `/`
@@ -340,16 +346,30 @@ impl Rules {
             read_only: glob_set(&read_only_globs)?,
             writable: glob_set(&writable_globs)?,
             parents: glob_set(&parent_globs)?,
-            git_dirs: Vec::new(),
+            git_files: GlobSet::empty(),
         })
     }
 
     /// The same rules in a mount with `git_dirs`, relative to the base. One
     /// called `.git` doesn't have to be listed.
-    #[must_use]
-    pub fn with_git_dirs(mut self, git_dirs: &[String]) -> Self {
-        self.git_dirs = git_dirs.to_vec();
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if a name is too long for a glob.
+    pub fn with_git_dirs(mut self, git_dirs: &[String]) -> Result<Self, String> {
+        let mut patterns = Vec::new();
+        for git_dir in git_dirs {
+            for name in GIT_WRITES {
+                let git_dir = escape_path(Path::new(git_dir));
+                patterns.push(format!("{git_dir}/{name}"));
+            }
+        }
+        let mut globs = Vec::new();
+        for pattern in &patterns {
+            globs.extend(with_children(pattern));
+        }
+        self.git_files = glob_set(&globs)?;
+        Ok(self)
     }
 
     /// Whether `path`, relative to the base, is hidden.
@@ -369,28 +389,13 @@ impl Rules {
         path.split('/').next_back() == Some("HEAD") && !self.in_git_dir(path)
     }
 
-    /// Whether `path` is in a git directory and belongs to git.
+    /// Whether `path` is in a git directory and belongs to git. The worktrees of
+    /// a bare repository can be right inside it, and those don't.
     fn in_git_dir(&self, path: &str) -> bool {
-        let Some(parent) = Path::new(path).parent() else {
-            return false;
-        };
-        if parent.iter().any(|name| name == ".git") {
-            return true;
-        }
-        for git_dir in &self.git_dirs {
-            let Ok(inside) = parent.strip_prefix(git_dir) else {
-                continue;
-            };
-            let Some(folder) = inside.iter().next() else {
-                return true;
-            };
-            // Any other folder can be a worktree of a bare repository.
-            let mut git_names = GIT_WRITES.iter().chain(GIT_DIR_CONFIG);
-            if git_names.any(|name| folder == *name) {
-                return true;
-            }
-        }
-        false
+        let in_dot_git = Path::new(path)
+            .parent()
+            .is_some_and(|parent| parent.iter().any(|name| name == ".git"));
+        in_dot_git || self.git_files.is_match(path)
     }
 
     /// Whether `path` mustn't be created, removed or renamed: it's
@@ -434,7 +439,7 @@ const THREADS: usize = 4;
 /// Returns a message if the rules are invalid, the audit log can't be
 /// opened, or the source can't be served or mounted.
 pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> {
-    let rules = Rules::new(&config.hide, &config.read_only)?.with_git_dirs(&config.git_dirs);
+    let rules = Rules::new(&config.hide, &config.read_only)?.with_git_dirs(&config.git_dirs)?;
     let audit_log = match &config.audit_log {
         Some(path) => Some(
             crate::audit::open(path)
@@ -1414,6 +1419,8 @@ mod tests {
             ".git/COMMIT_EDITMSG",
             ".git/index.stash.123",
             ".git/MERGE_HEAD.lock",
+            ".git/MERGE_RR.lock",
+            ".git/packed-refs.new",
             "vendor/x/.git/refs/heads/main",
             ".claude/commands/x.md",
         ] {
@@ -1447,38 +1454,35 @@ mod tests {
         assert!(!rules.in_git_dir("src/x"));
     }
 
-    /// Worktrees can be right inside a bare repository, and what's in them
-    /// isn't git's.
     #[test]
     fn a_git_directory_can_have_another_name() {
         // An empty path is a mount of the repository itself.
-        for (git_dir, prefix) in [(".bare", ".bare/"), ("a/app.git", "a/app.git/"), ("", "")] {
-            let rules = rules(&[], &[]).with_git_dirs(&[git_dir.to_string()]);
-            for path in [
-                "HEAD",
-                "COMMIT_EDITMSG",
-                "refs/heads/x",
-                "logs/HEAD",
-                "worktrees/x/index",
-            ] {
+        for (git_dir, prefix) in [(".bare", ".bare/"), ("a/[x].git", "a/[x].git/"), ("", "")] {
+            let rules = rules(&[], &[])
+                .with_git_dirs(&[git_dir.to_string()])
+                .unwrap();
+            for name in ["HEAD", "COMMIT_EDITMSG", "refs/heads/x", "logs/HEAD"] {
                 assert!(
-                    rules.in_git_dir(&format!("{prefix}{path}")),
-                    "{prefix}{path}"
+                    rules.in_git_dir(&format!("{prefix}{name}")),
+                    "{prefix}{name}"
                 );
             }
-            assert!(
-                !rules.in_git_dir(&format!("{prefix}main/README.md")),
-                "{prefix}"
-            );
+            // Those can be worktrees.
+            for name in ["main", "main/README.md", "main/refs/x"] {
+                assert!(
+                    !rules.in_git_dir(&format!("{prefix}{name}")),
+                    "{prefix}{name}"
+                );
+            }
             assert!(!rules.in_git_dir(git_dir));
         }
-        let rules = rules(&[], &[]).with_git_dirs(&[".bare".to_string()]);
-        assert!(!rules.in_git_dir(".bare2/x") && !rules.in_git_dir("sub/.bare/x"));
+        let rules = rules(&[], &[]).with_git_dirs(&[".bare".into()]).unwrap();
+        assert!(!rules.in_git_dir(".bare2/HEAD") && !rules.in_git_dir("sub/.bare/HEAD"));
     }
 
     #[test]
     fn a_head_is_read_only_outside_of_git_directories() {
-        let rules = rules(&[], &[]).with_git_dirs(&["app.git".to_string()]);
+        let rules = rules(&[], &[]).with_git_dirs(&["app.git".into()]).unwrap();
         for path in ["HEAD", "docs/HEAD", "app.git/main/HEAD", "x.git/HEAD"] {
             assert!(rules.read_only(path) && rules.fixed(path), "{path}");
         }
