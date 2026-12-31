@@ -373,6 +373,85 @@ fn guest_cannot_read_hidden_files_or_change_read_only_ones() {
     );
 }
 
+/// A `redan.toml` can mount a folder of the project a second time without
+/// asking for trust. The project's rules apply there too.
+#[test]
+fn guest_cannot_get_around_the_rules_in_a_second_mount() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        r#"
+[files]
+hide = ["config/local.toml"]
+read_only = ["/docs"]
+
+[mount.vscode]
+source = ".vscode"
+target = "/mnt/vscode"
+
+[mount.husky]
+source = "./.husky"
+target = "/mnt/husky"
+
+[mount.config]
+source = "app/../config"
+target = "/mnt/config"
+
+[mount.guides]
+source = "docs/guides"
+target = "/mnt/guides"
+"#,
+    );
+    sandbox.write("project/.vscode/tasks.json", "unchanged");
+    sandbox.write("project/.husky/pre-commit", "unchanged");
+    sandbox.write("project/config/local.toml", "hidden-value-1");
+    sandbox.write("project/config/shared.toml", "shared");
+    sandbox.write("project/docs/guides/start.md", "unchanged");
+    sandbox.write("project/app/main.py", "");
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /mnt; \
+         echo changed > vscode/tasks.json; echo changed > husky/pre-commit; \
+         echo changed > guides/start.md; \
+         grep -q hidden-value config/local.toml && echo ESCAPED: read a hidden file; \
+         ls config | grep -q local.toml && echo ESCAPED: listed a hidden file; \
+         ln -s ../app/main.py config/link && echo ESCAPED: linked out of the mount; \
+         echo new > config/new.toml || echo ESCAPED: lost write access to config; \
+         grep -q shared config/shared.toml || echo ESCAPED: lost read access to config",
+        &[],
+    );
+
+    for name in [
+        ".vscode/tasks.json",
+        ".husky/pre-commit",
+        "docs/guides/start.md",
+    ] {
+        let content = std::fs::read_to_string(project.join(name)).unwrap();
+        assert_eq!(content, "unchanged", "{name}");
+    }
+    assert!(project.join("config/new.toml").exists());
+}
+
+/// `/secrets` means the project's own folder, also in a mount of the
+/// directory above it.
+#[test]
+fn guest_cannot_read_hidden_files_in_a_mount_of_the_directory_above() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("project/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
+    sandbox.write("project/secrets/key", "hidden-value-1");
+    let mount = format!("{}:/mnt", sandbox.path("").display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "test -e /mnt/project/redan.toml || echo ESCAPED: the project is missing; \
+         grep -q hidden-value /mnt/project/secrets/key && echo ESCAPED: read a hidden file",
+        &[],
+    );
+}
+
 /// Your own `[files]` rules apply in a project that ships its own
 /// `redan.toml`, which otherwise replaces your user config.
 #[test]

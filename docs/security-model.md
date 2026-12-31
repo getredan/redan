@@ -27,8 +27,10 @@ and are injected into HTTP requests at the network layer.
   working tree, and the directory `core.hooksPath` points at, are read-only
   as well, from what host git reports when the session starts. Nothing
   made outside a `.git` directory can be moved or linked into one. Symlinks
-  that point out of the project or at a protected path, FIFOs and device
-  files are refused. Each refusal is an `fs_deny` audit event. If the filter
+  that point out of the mount or at a protected path, FIFOs and device
+  files are refused. A second mount of a folder in the project goes by the
+  same paths, so `.vscode/tasks.json` stays read-only in a mount of `.vscode`.
+  Each refusal is an `fs_deny` audit event. If the filter
   dies, the guest gets `ENOTCONN`, not the unfiltered directory.
 - **Loosening an admin policy**: `/etc/redan/policy.toml` only narrows.
   redan reads it with sudo's checks (root-owned and not group- or

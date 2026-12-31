@@ -801,6 +801,32 @@ fn a_config_that_is_a_broken_link_stops_the_session() {
     }
 }
 
+/// Hiding a folder and mounting it contradict each other, so redan says so
+/// instead of giving the guest an empty folder.
+#[test]
+fn mounting_a_hidden_folder_is_refused() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "[files]\nhide = [\"secrets\"]\n\n[mount.x]\nsource = \"app/secrets\"\ntarget = \"/mnt\"\n",
+    );
+    sandbox.write("project/app/secrets/key", "hidden-value-1");
+
+    for detach in [&[][..], &["--detach"]] {
+        let mut args = vec!["exec", "--image", "test", "--command", "true"];
+        args.extend(detach);
+        let out = sandbox.redan(&args, &[]);
+
+        assert_eq!(out.status.code(), Some(1), "{}", sandbox.explain(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("mount source is hidden by a [files] rule: app/secrets"),
+            "{}",
+            sandbox.explain(&out)
+        );
+    }
+}
+
 /// In a terminal, redan shows what a project's `redan.toml` wants and asks
 /// before acting on it, the way you'd meet it after cloning a repo. No leaves
 /// it untrusted, yes runs it and remembers the answer.

@@ -155,18 +155,16 @@ pub fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
 /// `include.path = ../shared.gitconfig`, and the directory `core.hooksPath`
 /// points at, which is relative to the toplevel even when it's set in your
 /// global config. Without them the guest could change what host git runs,
-/// around the read-only `.git`. The patterns are anchored at `mount`, and
-/// there are none if it isn't in a repository.
+/// around the read-only `.git`. The patterns are anchored at `base`, which is
+/// `mount` or a directory above it, and there are none if `mount` isn't in a
+/// repository. Both paths have to be without links.
 #[must_use]
-pub fn git_read_only(mount: &Path) -> Vec<String> {
-    let Ok(mount) = std::fs::canonicalize(mount) else {
-        return Vec::new();
-    };
-    let Ok(toplevel) = git(&mount, &["rev-parse", "--show-toplevel"]) else {
+pub fn git_read_only(mount: &Path, base: &Path) -> Vec<String> {
+    let Ok(toplevel) = git(mount, &["rev-parse", "--show-toplevel"]) else {
         return Vec::new();
     };
     let toplevel = PathBuf::from(toplevel.trim());
-    let config = git(&mount, &["config", "--list", "--show-origin"]).unwrap_or_default();
+    let config = git(mount, &["config", "--list", "--show-origin"]).unwrap_or_default();
     let mut paths: Vec<(PathBuf, bool)> = Vec::new();
     for line in config.lines() {
         let Some((origin, entry)) = line.split_once('\t') else {
@@ -184,7 +182,7 @@ pub fn git_read_only(mount: &Path) -> Vec<String> {
         let Ok(path) = std::fs::canonicalize(&path) else {
             continue;
         };
-        let Ok(inside) = path.strip_prefix(&mount) else {
+        let Ok(inside) = path.strip_prefix(base) else {
             continue;
         };
         let suffix = if is_dir { "/" } else { "" };
@@ -446,7 +444,7 @@ mod tests {
             assert!(status.success());
         }
 
-        let patterns = git_read_only(repo.path());
+        let patterns = git_read_only(repo.path(), repo.path());
 
         assert!(
             patterns.contains(&"/shared.gitconfig".to_string()),
@@ -461,7 +459,10 @@ mod tests {
             "{patterns:?}"
         );
         let outside = tempfile::tempdir().unwrap();
-        assert_eq!(git_read_only(outside.path()), Vec::<String>::new());
+        assert_eq!(
+            git_read_only(outside.path(), outside.path()),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -471,9 +472,26 @@ mod tests {
         std::fs::create_dir_all(repo.path().join("[slug]/hooks")).unwrap();
         git_config(repo.path(), "core.hooksPath", "[slug]/hooks");
 
-        let rules = crate::filter::Rules::new(&[], &git_read_only(repo.path())).unwrap();
+        let patterns = git_read_only(repo.path(), repo.path());
+        let rules = crate::filter::Rules::new(&[], &patterns).unwrap();
 
         assert!(rules.read_only("[slug]/hooks/pre-commit"));
+    }
+
+    #[test]
+    fn git_read_only_covers_a_mount_of_the_hooks_path_itself() {
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        let hooks = repo.path().join(".githooks");
+        std::fs::create_dir(&hooks).unwrap();
+        git_config(repo.path(), "core.hooksPath", ".githooks");
+
+        let patterns = git_read_only(&hooks, repo.path());
+
+        assert!(
+            patterns.contains(&"/.githooks/".to_string()),
+            "{patterns:?}"
+        );
     }
 
     /// A clone of a protected repo with an entry in `.gitmodules` passes as

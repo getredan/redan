@@ -40,6 +40,9 @@ pub(crate) enum LogDestination {
 pub(crate) struct LaunchRequest {
     /// The agent profile the session runs, like `claude`, if any.
     pub agent: Option<String>,
+    /// The directory `hide` and `read_only` are relative to: where you
+    /// started redan, or the whole checkout under an admin policy.
+    pub project: PathBuf,
     pub rootfs: String,
     pub command: String,
     pub interactive: bool,
@@ -835,19 +838,29 @@ fn start_filter(
             mountpoint.display()
         )));
     }
+    let source = std::fs::canonicalize(host_path)
+        .map_err(|e| Failure::from(format!("error: cannot resolve {host_path}: {e}")))?;
+    // The rules are for paths in the project, also in a mount of a folder
+    // inside it. In any other mount they're for paths in that mount.
+    let base = if source.starts_with(&cfg.project) {
+        cfg.project.clone()
+    } else {
+        source.clone()
+    };
     let mut read_only = redan::filter::builtin_read_only();
-    read_only.extend(redan::project::git_read_only(Path::new(host_path)));
+    read_only.extend(redan::project::git_read_only(&source, &base));
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
-    for pattern in &cfg.read_only {
+    for pattern in redan::filter::reanchor(&cfg.read_only, &cfg.project, &base) {
         if !pattern.starts_with('!') {
-            read_only.push(pattern.clone());
+            read_only.push(pattern);
         }
     }
     let config = FilterConfig {
-        source: host_path.into(),
+        hide: redan::filter::reanchor(&cfg.hide, &cfg.project, &base),
+        source,
+        base,
         mountpoint,
-        hide: cfg.hide.clone(),
         read_only,
         audit_log: audit_log_path.map(PathBuf::from),
     };

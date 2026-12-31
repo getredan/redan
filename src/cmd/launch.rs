@@ -206,7 +206,11 @@ fn launch(
         .iter()
         .chain(&base.config.network.allow)
         .any(|h| h == redan::host::ALL);
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|e| Failure::from(format!("cannot resolve the current directory: {e}")))?;
     let facts = Facts {
+        cwd,
         cli_secrets,
         claude_hosts: if allows_all {
             Vec::new()
@@ -223,6 +227,7 @@ fn launch(
         mut warnings,
     } = plan(base, args, facts, |name| find_image(name, dirs))?;
     cmd::policy::enforce(policy, &mut request, dirs)?;
+    refuse_hidden_mounts(&request)?;
     // The policy may have dropped some forwards, so look at them after it.
     warnings.extend(forward_warnings(&request.forward_specs)?);
     for warning in &warnings {
@@ -246,6 +251,26 @@ fn launch(
         let session_id = redan::session::new_id();
         cmd::exec::run(&request, &session_id, log_destination, dirs)
     }
+}
+
+/// Refuse a mount of a folder that `[files]` hides. The guest would only see an
+/// empty folder there.
+fn refuse_hidden_mounts(request: &cmd::exec::LaunchRequest) -> Result<(), Failure> {
+    let rules = redan::filter::Rules::new(&request.hide, &[])
+        .map_err(|e| Failure::from(format!("error: [files] has an {e}")))?;
+    for spec in &request.mount_specs {
+        let mount = redan::spec::MountSpec::parse(spec);
+        if let Ok(source) = std::fs::canonicalize(&mount.host)
+            && let Ok(inside) = source.strip_prefix(&request.project)
+            && rules.hidden(&inside.to_string_lossy())
+        {
+            return Err(Failure::from(format!(
+                "mount source is hidden by a [files] rule: {}",
+                mount.host
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Warnings about the forwards `specs` that reach a port below 1024, which
@@ -298,6 +323,8 @@ fn find_image(name: &str, dirs: &Dirs) -> Result<ImageLookup, String> {
 /// What a launch reads from this machine, gathered first so [`plan`] can
 /// be a pure function.
 struct Facts {
+    /// The directory you started redan in, without links.
+    cwd: std::path::PathBuf,
     /// Your `--secret` and `--secret-file` specs.
     cli_secrets: Vec<String>,
     /// `allowedDomains` from Claude Code's settings, empty under allow-all.
@@ -437,6 +464,7 @@ fn plan(
 
     let request = cmd::exec::LaunchRequest {
         agent,
+        project: facts.cwd,
         rootfs,
         command,
         interactive,
@@ -655,6 +683,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            cwd: "/home/you/project".into(),
             cli_secrets: Vec::new(),
             claude_hosts: Vec::new(),
             terminal: false,
@@ -773,6 +802,7 @@ mod tests {
             ..ExecArgs::default()
         };
         let facts = Facts {
+            cwd: "/home/you/project".into(),
             claude_hosts: vec!["claude.example".into()],
             cli_secrets: vec!["TOKEN=t:secret.example".into()],
             terminal: false,
