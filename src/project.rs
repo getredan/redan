@@ -183,6 +183,11 @@ pub fn git_read_only(dir: &Path, base: &Path) -> Vec<String> {
         let Ok(path) = std::fs::canonicalize(&path) else {
             continue;
         };
+        // `core.hooksPath =` turns hooks off, and would stand for the whole
+        // repository here.
+        if path == toplevel {
+            continue;
+        }
         let Ok(inside) = path.strip_prefix(base) else {
             continue;
         };
@@ -493,6 +498,21 @@ mod tests {
             patterns.contains(&"/.githooks/".to_string()),
             "{patterns:?}"
         );
+    }
+
+    /// `core.hooksPath =` turns hooks off, and must not make the whole
+    /// repository read-only.
+    #[test]
+    fn git_read_only_ignores_an_empty_hooks_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        git_init(&repo);
+        git_config(&repo, "core.hooksPath", "");
+
+        let patterns = git_read_only(&repo, dir.path());
+
+        assert!(!patterns.contains(&"/app/".to_string()), "{patterns:?}");
     }
 
     /// A clone of a protected repo with an entry in `.gitmodules` passes as

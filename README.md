@@ -317,12 +317,10 @@ read_only = ["docs/"]
 ```
 
 The patterns work like `.gitignore`: one without a `/` matches at any
-depth, one with a `/` starts at the directory you run redan in, and each
-covers everything below it. They apply in every mount, so mounting `docs` a
-second time under another path doesn't make it writable, and redan refuses to
-mount a hidden folder. If you mount the directory above yours, `/secrets`
-still means the one in your directory. In a mount from anywhere else, a
-pattern with a `/` starts at the top of that mount.
+depth, one with a `/` starts at the directory you run redan in and at the top
+of every mount, and each covers everything below it. Mounting `docs` a second
+time under another path doesn't make it writable, and redan refuses to mount
+a hidden folder.
 
 Hidden files look like they don't exist, even ones you create while the
 session runs. Every layer's rules apply, and redan prints the hidden patterns
@@ -412,9 +410,9 @@ With a policy in place:
 - the session mounts the git checkout you're in as a whole, and starts the
   guest in your directory inside it
 - in a subdirectory, the `[files]` rules in the checkout's top-level
-  `redan.toml` apply too, and `/secrets` in your directory's config still
-  means the one in your directory. A `redan.toml` in any other directory
-  doesn't count
+  `redan.toml` apply too, and a pattern like `/secrets` from your own config
+  covers the one in your directory as well as the one at the top. A
+  `redan.toml` in any other directory doesn't count
 - redan refuses to start outside a repository, in a repository at your home
   or `/`, in a worktree, in a directory that holds another checkout, and in a
   repository whose remote (any of them, as `host/path`, its submodules'

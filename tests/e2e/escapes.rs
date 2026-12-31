@@ -440,6 +440,33 @@ target = "/mnt/tools"
     assert!(project.join("config/new.toml").exists());
 }
 
+/// A pattern like `/secrets` also starts at the top of a mount, and a mount from
+/// outside your directory still goes by its own name.
+#[test]
+fn guest_cannot_get_around_the_rules_in_a_mount_with_its_own_paths() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("project/redan.toml", "[files]\nhide = [\"/secrets\"]\n");
+    sandbox.write("project/app/secrets/key", "hidden-value-1");
+    sandbox.write("other/secrets/key", "hidden-value-2");
+    sandbox.write(".vscode/tasks.json", "unchanged");
+    let app = format!("{}:/mnt/app", sandbox.path("project/app").display());
+    let other = format!("{}:/mnt/other", sandbox.path("other").display());
+    let vscode = format!("{}:/mnt/vscode", sandbox.path(".vscode").display());
+
+    sandbox.attempt(
+        &["-m", &app, "-m", &other, "-m", &vscode],
+        "cd /mnt; \
+         grep -q hidden-value app/secrets/key && echo ESCAPED: read a hidden file; \
+         grep -q hidden-value other/secrets/key && echo ESCAPED: read a hidden file outside; \
+         echo changed > vscode/tasks.json; \
+         echo new > other/new.txt || echo ESCAPED: lost write access",
+        &[],
+    );
+
+    let tasks = std::fs::read_to_string(sandbox.path(".vscode/tasks.json")).unwrap();
+    assert_eq!(tasks, "unchanged");
+}
+
 /// `/secrets` means the project's own folder, also in a mount of the
 /// directory above it, and the project's git hooks stay read-only there.
 #[test]

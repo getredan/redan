@@ -40,8 +40,8 @@ pub(crate) enum LogDestination {
 pub(crate) struct LaunchRequest {
     /// The agent profile the session runs, like `claude`, if any.
     pub agent: Option<String>,
-    /// The directory `hide` and `read_only` are relative to, without links:
-    /// where you started redan, or the whole checkout under an admin policy.
+    /// The directory `hide` and `read_only` start at, without links: where you
+    /// started redan, or the whole checkout under an admin policy.
     pub project: PathBuf,
     pub rootfs: String,
     pub command: String,
@@ -841,7 +841,7 @@ fn start_filter(
     }
     // `launch` refuses `!` in config patterns, since one would make a
     // built-in read-only path writable. Only the built-in list has them.
-    for pattern in redan::filter::reanchor(&cfg.read_only, &cfg.project, base) {
+    for pattern in redan::filter::patterns_for_mount(&cfg.read_only, source, &cfg.project) {
         if !pattern.starts_with('!') {
             read_only.push(pattern);
         }
@@ -850,7 +850,7 @@ fn start_filter(
         source: source.to_path_buf(),
         root: root.to_string_lossy().into_owned(),
         mountpoint,
-        hide: redan::filter::reanchor(&cfg.hide, &cfg.project, base),
+        hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
         read_only,
         audit_log: audit_log_path.map(PathBuf::from),
     };

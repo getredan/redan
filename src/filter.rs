@@ -154,32 +154,53 @@ fn base_glob(pattern: &str) -> String {
     }
 }
 
-/// The directory that patterns for `project` are relative to in a mount of
-/// `source`, and where the mount is below it.
+/// The base directory that the rules' paths start at in a mount of `source`, and
+/// the mount's own path below it.
 ///
 /// A mount inside the project goes by the project's paths, so a rule for
 /// `docs/api` works in a mount of `docs` too. Any other mount goes by its own
-/// paths, and [`reanchor`] rewrites the patterns if the project is below it.
+/// name, so `.vscode/tasks.json` is protected in a mount of `../.vscode`.
 /// Both paths have to be without links.
 #[must_use]
 pub fn base_and_root<'a>(source: &'a Path, project: &'a Path) -> (&'a Path, &'a Path) {
-    match source.strip_prefix(project) {
-        Ok(root) => (project, root),
-        Err(_) => (source, Path::new("")),
+    if let Ok(root) = source.strip_prefix(project) {
+        return (project, root);
+    }
+    match (source.parent(), source.file_name()) {
+        (Some(parent), Some(name)) => (parent, Path::new(name)),
+        // Only `/` has neither.
+        _ => (source, Path::new("")),
     }
 }
 
-/// Rewrite `patterns` that are relative to `project` for a `base` above it.
-/// For any other `base` they stay the same.
+/// The `[files]` patterns for a mount of `source`, relative to its base, see
+/// [`base_and_root`]. A pattern with a `/`, like `/secrets`, starts at the
+/// project and at the top of the mount.
 #[must_use]
-pub fn reanchor(patterns: &[String], project: &Path, base: &Path) -> Vec<String> {
-    match project.strip_prefix(base) {
-        Ok(below) if below != Path::new("") => patterns
-            .iter()
-            .map(|pattern| reanchor_pattern(pattern, below))
-            .collect(),
-        _ => patterns.to_vec(),
+pub fn patterns_for_mount(patterns: &[String], source: &Path, project: &Path) -> Vec<String> {
+    let (base, root) = base_and_root(source, project);
+    let mut all = reanchor(patterns, root);
+    if let Ok(below) = project.strip_prefix(base) {
+        for pattern in reanchor(patterns, below) {
+            if !all.contains(&pattern) {
+                all.push(pattern);
+            }
+        }
     }
+    all
+}
+
+/// Rewrite `patterns` that start at `dir` for the directory that `dir` is
+/// relative to. An empty `dir` changes nothing.
+#[must_use]
+pub fn reanchor(patterns: &[String], dir: &Path) -> Vec<String> {
+    if dir == Path::new("") {
+        return patterns.to_vec();
+    }
+    patterns
+        .iter()
+        .map(|pattern| reanchor_pattern(pattern, dir))
+        .collect()
 }
 
 /// `/secrets` for the directory `web` is `/web/secrets` from further up. A
@@ -1159,28 +1180,36 @@ mod tests {
     }
 
     #[test]
-    fn patterns_only_change_for_a_base_above_the_project() {
-        let patterns = ["/secrets".to_string(), ".env".to_string()];
-        let project = Path::new("/home/you/app/web");
-        let seen_from = |base: &str| reanchor(&patterns, project, Path::new(base));
-
-        assert_eq!(seen_from("/home/you/app"), ["/web/secrets", ".env"]);
-        assert_eq!(seen_from("/home/you/app/web"), patterns);
-        assert_eq!(seen_from("/home/you/other"), patterns);
-    }
-
-    #[test]
-    fn a_mount_inside_the_project_goes_by_the_projects_paths() {
+    fn a_mount_goes_by_the_projects_paths_or_its_own_name() {
         let project = Path::new("/home/you/app");
         for (source, base, root) in [
             ("/home/you/app", "/home/you/app", ""),
-            ("/home/you/app/docs", "/home/you/app", "docs"),
-            ("/home/you", "/home/you", ""),
-            ("/home/you/app2", "/home/you/app2", ""),
+            ("/home/you/app/docs/api", "/home/you/app", "docs/api"),
+            ("/home/you", "/home", "you"),
+            ("/home/you/app2", "/home/you", "app2"),
+            ("/", "/", ""),
         ] {
             assert_eq!(
                 base_and_root(Path::new(source), project),
                 (Path::new(base), Path::new(root)),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pattern_starts_at_the_project_and_at_the_top_of_a_mount() {
+        let patterns = ["/secrets".to_string(), ".env".to_string()];
+        let project = Path::new("/home/you/app");
+        for (source, expected) in [
+            ("/home/you/app", &["/secrets", ".env"][..]),
+            ("/home/you/app/web", &["/web/secrets", ".env", "/secrets"]),
+            ("/home/you", &["/you/secrets", ".env", "/you/app/secrets"]),
+            ("/srv/data", &["/data/secrets", ".env"]),
+        ] {
+            assert_eq!(
+                patterns_for_mount(&patterns, Path::new(source), project),
+                expected,
                 "{source}"
             );
         }

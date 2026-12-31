@@ -188,13 +188,13 @@ fn mount_checkout(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> 
             return refuse(format!("{} is protected", path.display()));
         }
     }
-    if !request.project.starts_with(&checkout.toplevel) {
+    let Ok(below) = request.project.strip_prefix(&checkout.toplevel) else {
         return refuse(format!(
             "{} isn't inside {}",
             request.project.display(),
             checkout.toplevel.display()
         ));
-    }
+    };
     for spec in &mut request.mount_specs {
         let mut mount = redan::spec::MountSpec::parse(spec);
         let source =
@@ -210,8 +210,12 @@ fn mount_checkout(loaded: &Loaded, request: &mut LaunchRequest, dirs: &Dirs) -> 
             ));
         }
     }
-    request.hide = reanchor(&request.hide, &request.project, &checkout.toplevel);
-    request.read_only = reanchor(&request.read_only, &request.project, &checkout.toplevel);
+    // `/secrets` still means the one in your directory. The pattern as you wrote
+    // it stays too, since it also starts at the top of every mount.
+    let hide = reanchor(&request.hide, below);
+    let read_only = reanchor(&request.read_only, below);
+    add_missing(&mut request.hide, &hide);
+    add_missing(&mut request.read_only, &read_only);
     request.project.clone_from(&checkout.toplevel);
     // You may have started in a subdirectory, whose config is the only one
     // `launch` read.
@@ -391,7 +395,7 @@ mod tests {
             request.mount_specs,
             [format!("{}:/workspace", toplevel.display())]
         );
-        assert_eq!(request.hide, ["/web/secrets", ".env", "/top"]);
+        assert_eq!(request.hide, ["/secrets", ".env", "/web/secrets", "/top"]);
         assert_eq!(request.read_only, ["docs/api"]);
     }
 
@@ -405,17 +409,17 @@ mod tests {
         mount_checkout(&policy(), &mut request, &dirs()).unwrap();
         mount_checkout(&policy(), &mut request, &dirs()).unwrap();
 
-        assert_eq!(request.hide, ["/web/secrets"]);
+        assert_eq!(request.hide, ["/secrets", "/web/secrets"]);
     }
 
     #[test]
-    fn your_rules_stay_in_your_directory_when_you_mount_the_checkout_yourself() {
+    fn a_subdirectory_keeps_its_rules_when_you_mount_the_checkout_yourself() {
         let (_dir, toplevel) = checkout("[files]\nhide = [\"/top\"]\n");
         let mut request = request(&toplevel.join("web"), &toplevel, &["/secrets"]);
 
         mount_checkout(&policy(), &mut request, &dirs()).unwrap();
 
-        assert_eq!(request.hide, ["/web/secrets", "/top"]);
+        assert_eq!(request.hide, ["/secrets", "/web/secrets", "/top"]);
     }
 
     #[test]

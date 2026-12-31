@@ -209,6 +209,12 @@ fn launch(
     let cwd = std::env::current_dir()
         .and_then(std::fs::canonicalize)
         .map_err(|e| Failure::from(format!("cannot resolve the current directory: {e}")))?;
+    if cwd.to_str().is_none() {
+        return Err(Failure::from(format!(
+            "cannot start in {}: its path isn't valid UTF-8",
+            cwd.display()
+        )));
+    }
     let facts = Facts {
         cwd,
         cli_secrets,
@@ -256,14 +262,15 @@ fn launch(
 /// Refuse a mount of a folder that `[files]` hides. The guest would only see an
 /// empty folder there.
 fn refuse_hidden_mounts(request: &cmd::exec::LaunchRequest) -> Result<(), Failure> {
-    let rules = redan::filter::Rules::new(&request.hide, &[])
-        .map_err(|e| Failure::from(format!("error: [files] has an {e}")))?;
     for spec in &request.mount_specs {
         let mount = redan::spec::MountSpec::parse(spec);
-        if let Ok(source) = std::fs::canonicalize(&mount.host)
-            && let Ok(inside) = source.strip_prefix(&request.project)
-            && rules.hidden(&inside.to_string_lossy())
-        {
+        let source = std::fs::canonicalize(&mount.host)
+            .map_err(|e| Failure::from(format!("cannot resolve {}: {e}", mount.host)))?;
+        let hide = redan::filter::patterns_for_mount(&request.hide, &source, &request.project);
+        let rules = redan::filter::Rules::new(&hide, &[])
+            .map_err(|e| Failure::from(format!("error: [files] has an {e}")))?;
+        let (_, root) = redan::filter::base_and_root(&source, &request.project);
+        if rules.hidden(&root.to_string_lossy()) {
             return Err(Failure::from(format!(
                 "mount source is hidden by a [files] rule: {}",
                 mount.host
