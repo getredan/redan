@@ -536,6 +536,81 @@ fn your_terminal_works_after_a_timeout_with_input_from_a_file() {
     }
 }
 
+/// redan keeps 4 sockets waiting for connections on port 80 and 32 on port 443.
+/// A health check like this one often closes its connection before redan looks
+/// at it, and the socket has to be replaced then too.
+#[test]
+fn connections_that_close_at_once_dont_use_up_the_ports() {
+    let sandbox = Sandbox::new("test");
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--timeout",
+            "60",
+            "-c",
+            "for port in 80 443; do \
+               connected=0; \
+               for i in $(seq 40); do \
+                 nc -z -w 5 example.test $port && connected=$((connected + 1)); \
+               done; \
+               echo \"$port: $connected\"; \
+             done",
+        ],
+        &[],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("80: 40") && stdout.contains("443: 40"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// Many servers only close a connection after the client did.
+#[test]
+fn a_forwarded_service_learns_that_the_guest_is_done() {
+    let sandbox = Sandbox::new("test");
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port().to_string();
+    let server = std::thread::spawn(move || {
+        let (mut client, _) = service.accept().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut request = String::new();
+        client.read_to_string(&mut request).unwrap();
+        client.write_all(b"got everything\n").unwrap();
+        request
+    });
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--timeout",
+            "60",
+            "--forward",
+            &port,
+            "-c",
+            &format!("echo hello | nc example.test {port}"),
+        ],
+        &[],
+    );
+
+    assert_eq!(server.join().unwrap(), "hello\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("got everything"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// `[files]` applies without asking you, so a cloned project could otherwise
 /// use a pattern to hide or fake lines in your terminal.
 #[test]
