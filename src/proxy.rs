@@ -282,11 +282,6 @@ pub fn run(cfg: ProxyConfig<'_>) -> Ended {
     let mut timed_out = false;
 
     loop {
-        if !timeout.is_zero() && start.elapsed() > timeout {
-            log::info!("the session reached its time limit of {timeout:?}");
-            timed_out = true;
-            break;
-        }
         if stop.load(Ordering::Relaxed) {
             log::info!("the session was asked to stop");
             break;
@@ -300,6 +295,11 @@ pub fn run(cfg: ProxyConfig<'_>) -> Ended {
         // the relay threads to stop.
         if device.peer_closed {
             log::info!("guest exited (socket closed)");
+            break;
+        }
+        if !timeout.is_zero() && start.elapsed() > timeout {
+            log::info!("the session reached its time limit of {timeout:?}");
+            timed_out = true;
             break;
         }
 
