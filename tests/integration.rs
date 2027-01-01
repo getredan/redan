@@ -123,14 +123,12 @@ fn end_to_end_secret_injection() {
         "a host the secret isn't bound to gets the placeholder: {unbound:#?}"
     );
 
-    let seen = String::from_utf8_lossy(&report.body);
-    assert!(
-        seen.contains(placeholder),
-        "the guest sees its placeholder in the echo: {seen}"
-    );
-    assert!(
-        !seen.contains(real_value),
-        "scrubbing keeps the real value from the guest: {seen}"
+    assert_eq!(
+        String::from_utf8_lossy(&report.body),
+        inject
+            .head
+            .replace(real_value, &"*".repeat(real_value.len())),
+        "the guest gets the whole echo, with the real value masked"
     );
 }
 

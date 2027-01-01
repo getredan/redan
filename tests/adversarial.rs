@@ -301,13 +301,9 @@ fn b01_scrub_catches_literal_secret_in_body() {
     let resp = b"HTTP/1.1 200 OK\r\n\r\n{\"token\": \"ghp_SuperSecret123\"}";
     let (result, count) = scrub(resp, "api.github.com", &secrets);
     assert_eq!(count, 1);
-    assert!(
-        !contains(&result, b"ghp_SuperSecret123"),
-        "real secret must not appear in scrubbed response"
-    );
-    assert!(
-        contains(&result, b"redan_ph_token_abc"),
-        "placeholder must appear in scrubbed response"
+    assert_eq!(
+        String::from_utf8_lossy(&result),
+        "HTTP/1.1 200 OK\r\n\r\n{\"token\": \"******************\"}"
     );
 }
 

@@ -1885,15 +1885,9 @@ mod tests {
         .unwrap();
         // Flush remaining overlap
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(
-            text.contains("ph"),
-            "secret should be replaced with placeholder"
-        );
-        assert!(
-            !text.contains("SECRET123"),
-            "secret must not appear in output"
-        );
+        // As long as the original, because `Content-Length` and chunk sizes
+        // have already reached the guest.
+        assert_eq!(String::from_utf8_lossy(&out), "prefix ********* suffix");
     }
 
     #[test]
@@ -1921,12 +1915,7 @@ mod tests {
         )
         .unwrap();
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(
-            !text.contains("ABCDEFGHIJ"),
-            "secret spanning chunks must be scrubbed"
-        );
-        assert!(text.contains("ph"), "placeholder should appear");
+        assert_eq!(String::from_utf8_lossy(&out), "prefix ********** suffix");
     }
 
     #[test]

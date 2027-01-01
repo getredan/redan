@@ -102,8 +102,10 @@ and are injected into HTTP requests at the network layer.
 
 #### Response scrubbing bypasses
 
-Scrubbing matches literal secret bytes in HTTP response bodies.
-Secrets reflected in any encoded form will not be caught:
+Scrubbing matches literal secret values in HTTP responses and replaces
+every byte of them with `*`, so the response keeps its length. That means,
+a guest can learn how long a secret is when a server sends it back, but
+not its value. Secrets reflected in any encoded form will not be caught:
 
 - Base64 encoding
 - URL-encoding (percent-encoding)
@@ -136,12 +138,8 @@ Redan does not implement constant-time operations for secret handling.
 In `inject()`, the needle is the placeholder token (already known to
 the guest), so timing reveals nothing about the secret value.
 In `scrub()`, the needle is the secret value. A guest measuring
-response arrival times could theoretically infer the secret length,
-since `byte_replace()` runtime is proportional to `haystack.len() *
-needle.len()`. In practice this is unexploitable: network latency
-through the virtio-net socket, smoltcp TCP stack, and upstream TLS
-connection adds orders of magnitude more jitter than the scan time
-difference between a 20-byte and a 40-byte secret.
+response arrival times could at most infer the secret's length, which a
+masked response shows it anyway.
 
 **Speculative execution (Spectre/Meltdown class)**: The guest runs in
 a KVM virtual machine with hardware-enforced address space isolation

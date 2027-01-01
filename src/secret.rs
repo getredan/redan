@@ -2,8 +2,8 @@
 //!
 //! Secrets are defined as bindings between a placeholder token (visible to
 //! the guest) and a real value (only in host memory). The proxy replaces
-//! placeholders with real values in outbound HTTP request headers and scrubs
-//! real values from inbound responses.
+//! placeholders with real values in outbound HTTP request headers and masks
+//! real values in inbound responses.
 //!
 //! ## Limitations
 //!
@@ -356,7 +356,11 @@ fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Replace real secret values with placeholders in an HTTP response.
+/// Mask real secret values in an HTTP response with `*`.
+///
+/// The mask is as long as the value, because the guest already has
+/// `Content-Length` and the chunk sizes when the body streams through. It
+/// tells the guest how long the secret is, but nothing else about it.
 ///
 /// Only secrets whose `allowed_hosts` include `hostname` are scrubbed, so a
 /// response from one host can't expose a secret scoped to another. Mirrors
@@ -378,11 +382,9 @@ pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>
         {
             continue;
         }
-        if let Some((replaced, n)) = byte_replace(
-            &result,
-            secret.real_value().as_bytes(),
-            secret.placeholder().as_bytes(),
-        ) {
+        let value = secret.real_value().as_bytes();
+        let mask = b"*".repeat(value.len());
+        if let Some((replaced, n)) = byte_replace(&result, value, &mask) {
             result = replaced;
             count += n;
         }
@@ -575,8 +577,10 @@ mod tests {
         let resp = b"Token: ghp_RealSecretValue99 is active";
         let (result, count) = scrub(resp, "api.github.com", &secrets);
         assert_eq!(count, 1);
-        assert!(result.windows(18).any(|w| w == b"redan_ph_test_1234"));
-        assert!(!result.windows(21).any(|w| w == b"ghp_RealSecretValue99"));
+        assert_eq!(
+            String::from_utf8_lossy(&result),
+            "Token: ********************* is active"
+        );
     }
 
     #[test]
