@@ -320,6 +320,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                         if connections.len() >= MAX_CONNECTIONS {
                             log::warn!("connection limit ({MAX_CONNECTIONS}), rejecting");
                             sock.close();
+                            connections.insert(handle, ProxyConn::closing(handle));
                             backlog.handles[i] = add_tcp_listener(&mut sockets, backlog.port);
                             i += 1;
                             continue;
@@ -358,6 +359,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                             &[("host", h), ("reason", "not_allowed")],
                                         );
                                         sock.close();
+                                        connections.insert(handle, ProxyConn::closing(handle));
                                         backlog.handles[i] = add_tcp_listener(&mut sockets, 22);
                                         i += 1;
                                         continue;
@@ -373,6 +375,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                                 } else {
                                     log::warn!("SSH connection to unknown IP, closing");
                                     sock.close();
+                                    connections.insert(handle, ProxyConn::closing(handle));
                                     backlog.handles[i] = add_tcp_listener(&mut sockets, 22);
                                     i += 1;
                                     continue;
@@ -563,6 +566,19 @@ enum ConnState {
 }
 
 impl ProxyConn {
+    /// A connection that redan has closed. It only waits for the guest to do
+    /// the same, and then [`reap_done`] removes its socket.
+    const fn closing(handle: SocketHandle) -> Self {
+        Self {
+            handle,
+            to_thread: None,
+            from_thread: None,
+            pending_send: Vec::new(),
+            send_offset: 0,
+            state: ConnState::Closing,
+        }
+    }
+
     fn new(
         handle: SocketHandle,
         kind: ConnKind,
@@ -572,19 +588,13 @@ impl ProxyConn {
         audit_log: &AuditLog,
         discovered: &DiscoveredHosts,
     ) -> Self {
-        let mut conn = Self {
-            handle,
-            to_thread: None,
-            from_thread: None,
-            pending_send: Vec::new(),
-            send_offset: 0,
-            state: ConnState::WaitingForData,
-        };
+        let mut conn = Self::closing(handle);
 
         match kind {
             ConnKind::Http => {
-                // State stays WaitingForData; no thread needed.
-                // The first bytes from the guest trigger the 421 rejection.
+                // No thread needed. The first bytes from the guest trigger
+                // the 421 rejection.
+                conn.state = ConnState::WaitingForData;
             }
             ConnKind::TlsMitm => {
                 // Pre-create channels and spawn the handler thread.
@@ -1824,14 +1834,9 @@ mod tests {
         // A fresh socket is as closed as one that the guest reset.
         let buffer = || tcp::SocketBuffer::new(vec![0; 16]);
         let mut closed = tcp::Socket::new(buffer(), buffer());
-        let mut conn = ProxyConn {
-            handle: SocketHandle::default(),
-            to_thread: None,
-            from_thread: None,
-            pending_send: b"the rest of a response".to_vec(),
-            send_offset: 0,
-            state: ConnState::Draining,
-        };
+        let mut conn = ProxyConn::closing(SocketHandle::default());
+        conn.pending_send = b"the rest of a response".to_vec();
+        conn.state = ConnState::Draining;
 
         shuttle_bytes(&mut closed, &mut conn);
 
