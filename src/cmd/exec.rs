@@ -360,7 +360,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             std::fs::canonicalize(&cfg.rootfs).unwrap_or_else(|_| cfg.rootfs.clone().into());
         (
             format!("/home/{user}"),
-            session::agent_home_dir(&rootfs, project, dirs),
+            session::agent_home_dir(&rootfs, project, !cfg.stage_files.is_empty(), dirs),
         )
     });
     if let Some((_, host_home)) = &home {

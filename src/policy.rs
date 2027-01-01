@@ -102,9 +102,7 @@ impl NetworkPolicy {
     /// pattern, stays inside the ceiling.
     #[must_use]
     pub fn covers(&self, entry: &str) -> bool {
-        self.allow
-            .iter()
-            .any(|ceiling| crate::host::covers(ceiling, entry))
+        crate::host::any_covers(&self.allow, entry)
     }
 }
 

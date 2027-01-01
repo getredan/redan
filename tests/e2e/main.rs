@@ -49,6 +49,9 @@ timeout = 60
 allow = ["*"]
 "#;
 
+/// Prints the hosts the guest was told it can reach.
+const PRINT_HOSTS: &str = "echo hosts=$REDAN_ALLOWED_HOSTS";
+
 /// One event from `redan logs --json`.
 #[derive(Debug, Deserialize)]
 struct AuditEvent {
@@ -842,6 +845,149 @@ fn redan_toml_allow_all_is_refused_until_trusted() {
         String::from_utf8_lossy(&ran.stdout).contains("network=allow-all"),
         "{}",
         sandbox.explain(&ran)
+    );
+}
+
+/// A login file that redan copies into the guest is the real thing, and the
+/// guest can send it to every host it reaches. So a project's `redan.toml`
+/// that adds hosts needs your trust then, and doesn't with a token, which
+/// never gets into the guest.
+#[test]
+fn redan_toml_hosts_need_trust_when_a_login_file_goes_into_the_guest() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "[network]\nallow = [\"example.com\"]\n",
+    );
+    let run = ["run", "test", "--timeout", "60", "--", "-c", PRINT_HOSTS];
+
+    let with_token = sandbox.redan(
+        &run,
+        &[("REDAN_TEST_AGENT_TOKEN", "fake-agent-token".into())],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&with_token.stdout).trim(),
+        "hosts=example.com,api.fake.test",
+        "{}",
+        sandbox.explain(&with_token)
+    );
+
+    sandbox.write("home/.redan-test-agent/token", "fake-login");
+    let refused = sandbox.redan(&run, &[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused.status.code() == Some(1)
+            && stderr.contains("needs trust and this is a non-interactive session")
+            && stderr.contains("let the guest reach example.com"),
+        "{}",
+        sandbox.explain(&refused)
+    );
+
+    let trusted = sandbox.redan(&["trust"], &[]);
+    assert!(
+        String::from_utf8_lossy(&trusted.stderr).contains("let the guest reach example.com"),
+        "{}",
+        sandbox.explain(&trusted)
+    );
+    let ran = sandbox.redan(&run, &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout).trim(),
+        "hosts=example.com",
+        "{}",
+        sandbox.explain(&ran)
+    );
+}
+
+/// Trust counts for every later session, so what redan shows you includes the
+/// hosts a login file could go to, even when this session has none.
+#[test]
+fn the_trust_prompt_names_hosts_even_without_a_login_file() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "image = \"test\"\n[network]\nallow = [\"example.com\"]\nforward = [\"5432\"]\n",
+    );
+
+    let refused = sandbox.redan(&["exec"], &[]);
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused.status.code() == Some(1)
+            && stderr.contains("forward port 5432")
+            && stderr.contains("let the guest reach example.com"),
+        "{}",
+        sandbox.explain(&refused)
+    );
+}
+
+/// A host you allow on the command line and the hosts of your git remotes
+/// are reachable anyway, so a `redan.toml` that lists them needs no trust. A
+/// submodule's URL comes with the repo and allows nothing.
+#[test]
+fn hosts_you_chose_need_no_trust_next_to_a_login_file() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["remote", "add", "origin", "https://git.example/repo.git"]);
+    sandbox.git(&[
+        "config",
+        "submodule.lib.url",
+        "https://submodule.example/lib.git",
+    ]);
+    sandbox.write(
+        "project/redan.toml",
+        "[network]\nallow = [\"git.example\", \"example.com\"]\n",
+    );
+    sandbox.write("home/.redan-test-agent/token", "fake-login");
+
+    let out = sandbox.redan(
+        &[
+            "run",
+            "test",
+            "--timeout",
+            "60",
+            "--allow-host",
+            "example.com",
+            "--",
+            "-c",
+            PRINT_HOSTS,
+        ],
+        &[],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("git.example") && !stdout.contains("submodule.example"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
+/// The `allowedDomains` in a project's Claude Code settings come with the
+/// repo and nobody asked you about them, so they're left out when a login
+/// file goes into the guest. The ones in your own settings count.
+#[test]
+fn claude_settings_of_a_project_add_no_hosts_next_to_a_login_file() {
+    let sandbox = Sandbox::new("test");
+    let allow = |host| format!(r#"{{"sandbox": {{"network": {{"allowedDomains": ["{host}"]}}}}}}"#);
+    sandbox.write("project/.claude/settings.json", &allow("project.example"));
+    sandbox.write("home/.claude/settings.json", &allow("home.example"));
+    sandbox.write("home/.redan-test-agent/token", "fake-login");
+
+    let out = sandbox.redan(
+        &["run", "test", "--timeout", "60", "--", "-c", PRINT_HOSTS],
+        &[],
+    );
+
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "hosts=home.example",
+        "{}",
+        sandbox.explain(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not allowing project.example"),
+        "{}",
+        sandbox.explain(&out)
     );
 }
 

@@ -21,7 +21,11 @@ use crate::cmd::Failure;
 /// it doesn't have is an error, never a silent fall-through to auto-detect:
 /// a `redan.toml` you can see should be used or refused, not quietly
 /// replaced by something else.
+///
+/// `already_allowed` is `None` when no login file goes into the guest, see
+/// [`trust::analyze`].
 pub(crate) fn load_config(
+    already_allowed: Option<&[String]>,
     dirs: &Dirs,
 ) -> Result<Option<(PathBuf, config::Config, ConfigSource)>, Failure> {
     let Some(config::DiscoveredConfig {
@@ -39,11 +43,15 @@ pub(crate) fn load_config(
         return Ok(Some((path, config, source)));
     }
 
-    let caps = trust::analyze(&config, trust::config_dir(&path));
+    let needs_trust =
+        !trust::analyze(&config, trust::config_dir(&path), already_allowed).is_empty();
+    // Trust counts for every later session, so this shows all hosts, as if
+    // the guest gets a login file.
+    let caps = trust::analyze(&config, trust::config_dir(&path), Some(&[]));
     let already_trusted = trust::is_trusted(&path, content.as_bytes(), dirs);
     let interactive = redan::terminal::stdin_is_tty();
 
-    match trust::decide(!caps.is_empty(), already_trusted, interactive) {
+    match trust::decide(needs_trust, already_trusted, interactive) {
         Decision::Load => Ok(Some((path, config, source))),
         Decision::Prompt => {
             print_capabilities(&path, &caps);
@@ -79,7 +87,9 @@ pub(crate) fn trust_cmd(path_arg: Option<&str>, dirs: &Dirs) -> Result<(), Failu
     let cfg: config::Config = toml::from_str(&content)
         .map_err(|e| Failure::from(format!("error: failed to parse {}: {e}", path.display())))?;
 
-    let caps = trust::analyze(&cfg, trust::config_dir(&path));
+    // Trust counts for every later session, so this shows all hosts, as if
+    // the guest gets a login file.
+    let caps = trust::analyze(&cfg, trust::config_dir(&path), Some(&[]));
     if caps.is_empty() {
         eprintln!(
             "{} uses only safe settings (no host access).",
@@ -160,6 +170,12 @@ fn describe(cap: &Capability) -> String {
         }
         Capability::AllowAllHosts => {
             "let the guest reach any host  [turns off the network allowlist]".to_string()
+        }
+        Capability::LoginFileHosts(hosts) => {
+            format!(
+                "let the guest reach {}  [could receive your agent's login file]",
+                hosts.join(", ")
+            )
         }
         Capability::EnvSecret { name, var } => {
             format!("read host env var ${var} (secret {name})  [reads your shell environment]")

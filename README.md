@@ -109,6 +109,8 @@ The agent's home in the guest lasts from one session to the next in the
 same project, so onboarding and `claude --continue` work as on your
 machine. Each project and image gets its own directory under
 `~/.local/state/redan/homes/`, which starts as a copy of the image's home.
+Sessions that get a copy of your login file have a separate one, so the
+others can't read that file.
 Delete it to start over. Whatever the session changes in the guest outside
 that home and your mounts is gone when it ends.
 
@@ -210,7 +212,9 @@ imports can add hosts but can't turn the allowlist off. Git remotes only
 add plain hostnames, and an
 entry in Claude Code's settings that isn't a hostname or a `*.domain`
 pattern, like `"*"`, is skipped with a warning. Pass `--allow-host '*'`
-yourself if you want allow-all.
+yourself if you want allow-all. The project's Claude Code settings don't
+count when redan copies an agent's login file into the guest, because the
+guest could send the file to those hosts.
 
 Connections to private IP ranges (RFC 1918, loopback, link-local, cloud
 metadata) are blocked, except for hosts you named yourself with
@@ -353,6 +357,9 @@ trusted first:
 - mounting a path outside the project, or setting `rootfs`
 - forwarding a host-local port, or writing a host `audit_log` / `log_file`
 - turning the network allowlist off with `allow = ["*"]`
+- adding a host that isn't allowed anyway, when redan copies your agent's
+  login file into the guest. You can avoid that with a token from
+  `redan login`
 
 When redan hits one of those and the config isn't trusted, it prints exactly
 what the config would be allowed to do and, in an interactive session, asks

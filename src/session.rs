@@ -56,10 +56,15 @@ pub fn sessions_dir(dirs: &Dirs) -> PathBuf {
 ///
 /// Sessions of the same image in the same project share it, so agent state
 /// like Claude's onboarding lasts from one session to the next, and none of
-/// it carries over to another project or image.
+/// it carries over to another project or image. Sessions whose guest gets a
+/// login file have a home of their own, because the file stays in it and the
+/// other sessions shouldn't see it.
 #[must_use]
-pub fn agent_home_dir(rootfs: &Path, project: &Path, dirs: &Dirs) -> PathBuf {
-    let key = format!("{}\0{}", rootfs.display(), project.display());
+pub fn agent_home_dir(rootfs: &Path, project: &Path, has_login_file: bool, dirs: &Dirs) -> PathBuf {
+    let mut key = format!("{}\0{}", rootfs.display(), project.display());
+    if !has_login_file {
+        key.push_str("\0no login file");
+    }
     let digest = crate::trust::fingerprint(key.as_bytes());
     let hex = digest.trim_start_matches("sha256:");
     dirs.state()
@@ -728,14 +733,18 @@ mod tests {
         let image = Path::new("/images/claude-code");
         let project = Path::new("/src/project");
         let dirs = dirs();
-        let home = agent_home_dir(image, project, &dirs);
+        let home = agent_home_dir(image, project, false, &dirs);
 
-        assert_eq!(home, agent_home_dir(image, project, &dirs));
-        assert_ne!(home, agent_home_dir(image, Path::new("/src/other"), &dirs));
+        assert_eq!(home, agent_home_dir(image, project, false, &dirs));
         assert_ne!(
             home,
-            agent_home_dir(Path::new("/images/pi"), project, &dirs)
+            agent_home_dir(image, Path::new("/src/other"), false, &dirs)
         );
+        assert_ne!(
+            home,
+            agent_home_dir(Path::new("/images/pi"), project, false, &dirs)
+        );
+        assert_ne!(home, agent_home_dir(image, project, true, &dirs));
         assert_eq!(
             home.parent(),
             Some(Path::new("/home/you/.local/state/redan/homes"))

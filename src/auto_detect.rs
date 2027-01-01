@@ -553,7 +553,8 @@ fn image_exists(name: &str, dirs: &Dirs) -> bool {
 }
 
 /// The hosts of the current directory's git remotes, read the way the
-/// policy reads them.
+/// policy reads them. Submodules don't count, since their URLs come with the
+/// repo, while you chose the remotes.
 fn git_remote_hosts() -> Vec<String> {
     let mut hosts: Vec<String> = crate::project::remote_urls(Path::new("."))
         .unwrap_or_default()

@@ -143,6 +143,20 @@ impl Config {
             .collect()
     }
 
+    /// Every host this config allows: its `[network]` allowlist and the hosts
+    /// its secrets are bound to. A secret that doesn't parse is left out, the
+    /// launch refuses it.
+    #[must_use]
+    pub fn hosts(&self) -> Vec<String> {
+        let mut hosts = self.network.allow.clone();
+        for spec in self.secret_specs() {
+            if let Ok(secret) = spec.parse::<crate::spec::SecretSpec>() {
+                add_missing(&mut hosts, &secret.hosts);
+            }
+        }
+        hosts
+    }
+
     /// Convert mounts map to CLI --mount spec format.
     #[must_use]
     pub fn mount_specs(&self) -> Vec<String> {
@@ -282,7 +296,7 @@ fn read_file(path: &Path) -> std::io::Result<String> {
 
 /// Skipped entries in one settings file that get a warning of their own. The
 /// rest are counted, since the guest can fill the project's settings.
-const MAX_SKIP_WARNINGS: usize = 5;
+pub const MAX_SKIP_WARNINGS: usize = 5;
 
 fn read_claude_settings(path: &Path) -> Option<ClaudeDomains> {
     let content = read_file(path).ok()?;
