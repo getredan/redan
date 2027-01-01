@@ -314,7 +314,9 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
                 while i < backlog.handles.len() {
                     let handle = backlog.handles[i];
                     let sock = sockets.get_mut::<tcp::Socket>(handle);
-                    if sock.may_recv() && sock.state() != tcp::State::Listen {
+                    // A guest that connects and closes again at once has used
+                    // up the socket too, so it's any other state than these.
+                    if !matches!(sock.state(), tcp::State::Listen | tcp::State::SynReceived) {
                         if connections.len() >= MAX_CONNECTIONS {
                             log::warn!("connection limit ({MAX_CONNECTIONS}), rejecting");
                             sock.close();
@@ -654,6 +656,9 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
             // Only Http connections enter this state (TlsMitm and SshRelay
             // start in Shuttling). Read the first bytes and reject.
             if !sock.may_recv() {
+                // The guest closed it without sending anything.
+                sock.close();
+                conn.state = ConnState::Closing;
                 return;
             }
             let mut buf = vec![0u8; 4096];
@@ -684,6 +689,10 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
                 // Thread died
                 conn.to_thread = None;
             }
+            // The guest sent everything. The thread can still have an answer.
+            if !sock.may_recv() {
+                conn.to_thread = None;
+            }
 
             // Thread -> Guest: recv from thread, buffer for sending
             if let Some(rx) = &conn.from_thread {
@@ -712,15 +721,14 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
 
             // Check if socket was closed by guest
             if !sock.is_active() && !sock.may_recv() {
-                conn.to_thread = None; // drop sender, thread will see BrokenPipe
-                conn.from_thread = None;
+                conn.from_thread = None; // the thread will see BrokenPipe
                 conn.state = ConnState::Done;
             }
         }
 
         ConnState::Draining => {
             drain_to_socket(sock, conn);
-            if conn.send_offset >= conn.pending_send.len() {
+            if conn.send_offset >= conn.pending_send.len() || !sock.is_active() {
                 sock.close();
                 conn.state = ConnState::Closing;
             }
@@ -1809,6 +1817,25 @@ mod tests {
         .unwrap_err();
         assert_eq!(refusal, Refusal::Malformed);
         assert_eq!(refusal.status(), "400 Bad Request");
+    }
+
+    #[test]
+    fn a_connection_the_guest_dropped_doesnt_wait_to_send_the_rest() {
+        // A fresh socket is as closed as one that the guest reset.
+        let buffer = || tcp::SocketBuffer::new(vec![0; 16]);
+        let mut closed = tcp::Socket::new(buffer(), buffer());
+        let mut conn = ProxyConn {
+            handle: SocketHandle::default(),
+            to_thread: None,
+            from_thread: None,
+            pending_send: b"the rest of a response".to_vec(),
+            send_offset: 0,
+            state: ConnState::Draining,
+        };
+
+        shuttle_bytes(&mut closed, &mut conn);
+
+        assert_eq!(conn.state, ConnState::Closing);
     }
 
     // --- write_scrubbed_chunk overlap tests ---
