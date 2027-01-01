@@ -362,10 +362,6 @@ fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
 /// The guest can use what it gets, a renewed session cookie for example, in
 /// its next request.
 ///
-/// Only secrets whose `allowed_hosts` include `hostname` are scrubbed, so a
-/// response from one host can't expose a secret scoped to another. Mirrors
-/// the host filtering in [`inject`].
-///
 /// Best-effort: matches literal bytes only. See module docs for limitations.
 ///
 /// Returns the (possibly modified) response data and the number of scrubs.
@@ -388,7 +384,9 @@ pub fn mask(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>,
     })
 }
 
-/// Replace the real value of each secret that's bound to `hostname`.
+/// Replace the real value of each secret that's bound to `hostname`, the same
+/// ones that [`inject`] puts into requests. A value that another host sends
+/// back stays as it is.
 fn replace_values(
     data: &[u8],
     hostname: &str,

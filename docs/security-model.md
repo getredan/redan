@@ -142,13 +142,14 @@ Redan does not implement constant-time operations for secret handling.
 **Network timing**: `byte_replace()` scans linearly through HTTP data.
 In `inject()`, the needle is the placeholder token (already known to
 the guest), so timing reveals nothing about the secret value.
-In `scrub()`, the needle is the secret value. A guest measuring
+In `scrub()` and `mask()`, the needle is the secret value. A guest measuring
 response arrival times could theoretically infer the secret length,
 since `byte_replace()` runtime is proportional to `haystack.len() *
 needle.len()`. In practice this is unexploitable: network latency
 through the virtio-net socket, smoltcp TCP stack, and upstream TLS
 connection adds orders of magnitude more jitter than the scan time
-difference between a 20-byte and a 40-byte secret.
+difference between a 20-byte and a 40-byte secret. When a server sends the
+secret back in a body, the mask shows its length anyway.
 
 **Speculative execution (Spectre/Meltdown class)**: The guest runs in
 a KVM virtual machine with hardware-enforced address space isolation

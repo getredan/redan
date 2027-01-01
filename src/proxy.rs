@@ -1934,8 +1934,7 @@ mod tests {
         .unwrap();
         // Flush overlap (may contain the tail)
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(!text.contains("TOKEN"), "secret at end must be scrubbed");
+        assert_eq!(String::from_utf8_lossy(&out), "data *****");
     }
 
     #[test]
@@ -1972,9 +1971,7 @@ mod tests {
         )
         .unwrap();
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(!text.contains("ALPHA"), "first secret must be scrubbed");
-        assert!(!text.contains("BETA"), "second secret must be scrubbed");
+        assert_eq!(String::from_utf8_lossy(&out), "got ***** and **** here");
     }
 
     #[test]
