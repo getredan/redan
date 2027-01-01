@@ -306,7 +306,8 @@ but not write, create, rename or remove them. Every `.git` directory is
 read-only too, except for what git writes there in daily use, so the guest
 can commit, branch, stash and merge, but `git rebase`, `git config`,
 `git submodule init` and `git worktree add` only work on your machine. The
-guest can't create or clone a repository in a mount either.
+guest can't create or clone a repository in a mount either. It still could in
+a folder like `.git/refs/x`, but git only uses that if you go in there.
 
 You can hide files from the guest and make more of them read-only with
 `[files]` in `redan.toml` or your user config:

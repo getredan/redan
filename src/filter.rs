@@ -167,8 +167,8 @@ fn git_prefixes(git_dirs: &[String]) -> Vec<String> {
 /// covers everything below what it matches.
 ///
 /// In a git directory, git's own files are writable, unless a read-only pattern
-/// is anchored or covers the whole directory. A pattern like `docs/` doesn't keep
-/// git from writing a branch with that name.
+/// is built-in, is anchored or covers the whole directory. A pattern like `docs/`
+/// doesn't keep git from writing a branch with that name.
 pub struct Rules {
     hide: GlobSet,
     read_only: GlobSet,
@@ -362,7 +362,7 @@ impl Rules {
         for pattern in read_only {
             read_only_globs.extend(with_children(pattern));
             let anchored = !base_glob(pattern).starts_with("**/");
-            if anchored || pattern.starts_with("**/.git/") {
+            if anchored || BUILTIN_READ_ONLY.contains(&pattern.as_str()) {
                 read_only_in_git_globs.extend(with_children(pattern));
             }
             parent_globs.extend(parents_of(pattern));
@@ -411,7 +411,9 @@ impl Rules {
 
     /// Whether `path` is something git writes in one of its directories.
     fn git_writes(&self, path: &str) -> bool {
-        self.git_files.is_match(path)
+        // A worktree can be in one of its folders, and no branch is called `.git`.
+        let is_git = path.rsplit('/').next() == Some(".git");
+        self.git_files.is_match(path) && !is_git
     }
 
     fn is_git_dir(&self, path: &str) -> bool {
@@ -1526,10 +1528,10 @@ mod tests {
     /// A worktree can be right inside a bare repository and have any name.
     #[test]
     fn a_worktree_can_be_called_like_a_folder_of_git() {
-        let rules = rules_with_git(".bare", &[".envrc"]);
-        for name in ["main", "logs", "lfs"] {
+        let rules = rules_with_git(".bare", BUILTIN_READ_ONLY);
+        for name in ["main", "logs", "lfs", "rr-cache"] {
             let worktree = format!(".bare/{name}");
-            for path in [".git", ".envrc", "evil/HEAD"] {
+            for path in [".git", ".envrc", ".vscode/tasks.json"] {
                 assert!(
                     rules.read_only(&format!("{worktree}/{path}")),
                     "{worktree}/{path}"
