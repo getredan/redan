@@ -62,8 +62,8 @@ enum Cli {
         #[arg(long, short = 'i')]
         interactive: bool,
 
-        /// Proxy timeout in seconds (0 = no timeout, wait for VM exit).
-        /// Default: 3600
+        /// End the session after this many seconds. There's no limit unless
+        /// you set one here or in `redan.toml`, and 0 turns that one off.
         #[arg(long)]
         timeout: Option<u64>,
 
@@ -172,7 +172,8 @@ enum Cli {
         #[arg(long, value_name = "PATH")]
         audit_log: Option<String>,
 
-        /// Proxy timeout in seconds (0 = wait for VM exit).
+        /// End the session after this many seconds. There's no limit unless
+        /// you set one here or in `redan.toml`, and 0 turns that one off.
         #[arg(long)]
         timeout: Option<u64>,
 

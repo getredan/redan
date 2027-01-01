@@ -47,6 +47,7 @@ pub(crate) struct LaunchRequest {
     pub rootfs: String,
     pub command: String,
     pub interactive: bool,
+    /// When to end the session, 0 for never.
     pub timeout_secs: u64,
     pub secret_specs: Vec<String>,
     /// Every host the guest may reach, including the ones `secret_specs` are
@@ -137,6 +138,13 @@ pub(crate) fn run(
         eprintln!("warning: cannot save the session's status: {e}");
     }
     let guest = ended?;
+    if guest.timed_out {
+        eprintln!(
+            "redan ended the session after its time limit of {} seconds. \
+             `--timeout 0` turns the limit off.",
+            cfg.timeout_secs
+        );
+    }
     if cfg.discover && !guest.discovered.is_empty() {
         eprint!("{}", discover_report(&guest.discovered));
     }
@@ -146,6 +154,8 @@ pub(crate) fn run(
 /// How a session's guest ended.
 struct GuestResult {
     exit_code: i32,
+    /// Whether it reached the session's time limit.
+    timed_out: bool,
     /// The hosts it reached, for `--discover`.
     discovered: Vec<String>,
 }
@@ -522,7 +532,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
         None
     };
 
-    let discovered = proxy::run(proxy::ProxyConfig {
+    let ended = proxy::run(proxy::ProxyConfig {
         host_sock: net_sock,
         ca: std::sync::Arc::new(std::sync::Mutex::new(ca)),
         secrets: &secrets,
@@ -548,7 +558,8 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     log::info!("session {session_id} finished (guest exit code {exit_code})");
     Ok(GuestResult {
         exit_code,
-        discovered,
+        timed_out: ended.timed_out,
+        discovered: ended.discovered,
     })
 }
 
