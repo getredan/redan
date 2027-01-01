@@ -95,7 +95,7 @@ internet (only allowed hosts)
 | `ffi.rs` | libkrun FFI bindings |
 | `git.rs` | Host git: running it, and the files that decide what it runs |
 | `host.rs` | Hostnames and allowlist patterns: what a name is and how patterns match |
-| `http.rs` | HTTP/1.1 heads of requests and responses, each parsed once for everything the proxy asks about it |
+| `http.rs` | HTTP/1.1 heads of requests and responses: where the body starts, how it's delimited, and the checks the proxy refuses requests on |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
 | `net.rs` | smoltcp Device for virtio-net socket |
 | `provider.rs` | Secret providers (literal, env, stored credentials from `redan login`, Vault KV v2) |

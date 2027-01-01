@@ -102,14 +102,7 @@ impl FakeUpstream {
             for stream in listener.incoming().flatten() {
                 let config = Arc::clone(&config);
                 let recorded = Arc::clone(&recorded);
-                std::thread::spawn(move || {
-                    if let Some(request) = serve(stream, config) {
-                        recorded
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(request);
-                    }
-                });
+                std::thread::spawn(move || serve(stream, config, &recorded));
             }
         });
 
@@ -122,7 +115,8 @@ impl FakeUpstream {
         })
     }
 
-    /// Every request so far, in the order they finished.
+    /// Every request so far, in the order they arrived. One that has its
+    /// answer is always in here.
     #[must_use]
     pub fn requests(&self) -> Vec<Request> {
         self.requests
@@ -177,9 +171,13 @@ impl FakeUpstream {
     }
 }
 
-/// Answer one connection. Returns the request, or `None` if the client went
-/// away before sending a whole one.
-fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request> {
+/// Record the request of one connection and answer it. `None` means that the
+/// client went away or sent something that isn't a request.
+fn serve(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    recorded: &Mutex<Vec<Request>>,
+) -> Option<()> {
     let conn = rustls::ServerConnection::new(config).ok()?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
     let data = read_request_head(&mut tls).ok()??;
@@ -197,6 +195,14 @@ fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request
     BodyReader::new(body_start.chain(&mut tls), framing)
         .read_to_end(&mut body)
         .ok()?;
+    recorded
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Request {
+            host: tls.conn.server_name().unwrap_or_default().to_string(),
+            head: head.clone(),
+            body,
+        });
 
     let cookie = match head.lines().find(|line| line.starts_with("Cookie: ")) {
         Some(line) => format!("Set-{line}\r\n"),
@@ -209,7 +215,7 @@ fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request
     };
     let content = match path.strip_prefix("/bytes/") {
         Some(n) => vec![b'x'; n.parse().ok()?],
-        None => head.clone().into_bytes(),
+        None => head.as_bytes().to_vec(),
     };
     let response = format!(
         "{interim}HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
@@ -219,10 +225,5 @@ fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request
     tls.write_all(response.as_bytes()).ok()?;
     tls.write_all(&content).ok()?;
     tls.conn.send_close_notify();
-    let _ = tls.flush();
-    Some(Request {
-        host: tls.conn.server_name().unwrap_or_default().to_string(),
-        head,
-        body,
-    })
+    tls.flush().ok()
 }

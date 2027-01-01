@@ -842,6 +842,8 @@ fn drain_to_socket(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
     loop {
         let remaining = &conn.pending_send[conn.send_offset..];
         if remaining.is_empty() {
+            conn.pending_send.clear();
+            conn.send_offset = 0;
             return;
         }
         let can_send = sock.send_capacity() - sock.send_queue();
@@ -2028,6 +2030,23 @@ mod tests {
         }
 
         assert!(sent < UPLOAD, "{sent}");
+    }
+
+    #[test]
+    fn a_response_that_the_guest_has_takes_no_memory() {
+        let (mut link, _from_guest, to_guest) = Link::open();
+
+        let mut received = 0;
+        while received < UPLOAD {
+            // A full channel is fine, the next round has room again.
+            let _ = to_guest.try_send(vec![b'x'; PIECE]);
+            link.step();
+            if link.guest().can_recv() {
+                received += link.guest().recv(|data| (data.len(), data.len())).unwrap();
+            }
+            let kept = link.conn.pending_send.len();
+            assert!(kept <= 2 * MAX_PENDING_SEND, "{kept} after {received}");
+        }
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct BodyReader<R> {
     left: u64,
     /// Whether another chunk follows.
     more_chunks: bool,
+    /// Whether the line break after the current chunk is still to come.
+    in_chunk: bool,
 }
 
 impl<R: BufRead> BodyReader<R> {
@@ -46,12 +48,16 @@ impl<R: BufRead> BodyReader<R> {
             framing,
             left,
             more_chunks: matches!(framing, Framing::Chunked),
+            in_chunk: false,
         }
     }
 
     /// Read the size of the next chunk. The one with size zero is the last,
     /// and the trailer fields after it are dropped.
     fn next_chunk(&mut self) -> io::Result<()> {
+        if self.in_chunk && self.line()? != b"\r\n" {
+            return Err(invalid("a chunk is longer than its size"));
+        }
         let line = self.line()?;
         // `parse_chunk_size` takes an empty line for a zero.
         if !line.first().is_some_and(u8::is_ascii_hexdigit) {
@@ -61,6 +67,7 @@ impl<R: BufRead> BodyReader<R> {
             return Err(invalid("a chunk has an invalid size"));
         };
         self.left = size;
+        self.in_chunk = size > 0;
         if size == 0 {
             while self.line()? != b"\r\n" {}
             self.more_chunks = false;
@@ -102,9 +109,6 @@ impl<R: BufRead> Read for BodyReader<R> {
             return Err(ErrorKind::UnexpectedEof.into());
         }
         self.left -= n as u64;
-        if self.left == 0 && self.more_chunks && self.line()? != b"\r\n" {
-            return Err(invalid("a chunk is longer than its size"));
-        }
         Ok(n)
     }
 }
@@ -384,6 +388,17 @@ mod tests {
 
             let (_, result) = upload(pieces, framing, "api.example");
             assert!(result.is_ok(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_response_that_breaks_off_arrives_up_to_there() {
+        for source in ["5\r\nhello", "5\r\nhello\r\n", "5\r\nhello\r\n3\r\n"] {
+            let mut guest = Vec::new();
+            let body = BodyReader::new(source.as_bytes(), Framing::Chunked);
+            let error = send_to_guest(body, &mut guest, "api.example", &[]).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnexpectedEof, "{source:?}");
+            assert_eq!(String::from_utf8_lossy(&guest), "5\r\nhello\r\n");
         }
     }
 
