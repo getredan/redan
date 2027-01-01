@@ -1359,7 +1359,8 @@ fn agent_home_lasts_per_project() {
 }
 
 /// The project filter keeps most of `.git` read-only, but the guest's
-/// everyday git still works: commits, branches, stashes and merges.
+/// everyday git still works: commits, branches, stashes and merges. A rebase
+/// isn't in there, since its todo list can run commands.
 #[test]
 #[ignore = "needs the claude-code image: mise run e2e"]
 fn git_works_in_the_guest_behind_the_project_filter() {
@@ -1367,24 +1368,37 @@ fn git_works_in_the_guest_behind_the_project_filter() {
     sandbox.git(&["init", "-q", "-b", "main"]);
     sandbox.git(&["config", "user.email", "test@example.com"]);
     sandbox.git(&["config", "user.name", "test"]);
+    sandbox.git(&["config", "rerere.enabled", "true"]);
     sandbox.write("project/a.txt", "a");
     sandbox.git(&["add", "a.txt"]);
     sandbox.git(&["commit", "-q", "-m", "first"]);
+    sandbox.git(&["clone", "-q", "--bare", ".", "../clone/.bare"]);
+    sandbox.write("clone/.git", "gitdir: ./.bare\n");
     sandbox.write("project/work.sh", GUEST_GIT_WORK);
-    sandbox.write("project/redan.toml", r#"command = "sh work.sh""#);
+    let clone = sandbox.path("clone");
+    sandbox.write(
+        "project/redan.toml",
+        &format!(
+            "command = \"sh work.sh\"\n\
+             [files]\nread_only = [\"*.lock\", \"topic/\"]\n\
+             [mount.clone]\nsource = \"{}\"\ntarget = \"/clone\"\n",
+            clone.display()
+        ),
+    );
+
+    let trust = sandbox.redan(&["trust"], &[]);
+    assert!(trust.status.success(), "{}", report(&trust));
 
     let (out, _) = run_claude(&sandbox, &fake_claude_credentials(), &[]);
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("third second first git-ok"),
+        stdout.contains("third second first git-ok") && stdout.contains("all-ok"),
         "{}",
         sandbox.explain(&out)
     );
 }
 
-/// What an agent does with git in a day, for
-/// [`git_works_in_the_guest_behind_the_project_filter`].
 const GUEST_GIT_WORK: &str = r#"set -e
 git config --global --add safe.directory '*'
 echo b > b.txt
@@ -1401,6 +1415,29 @@ git checkout -q a.txt
 git switch -q main
 git merge -q --ff-only feature
 echo "$(git log --format=%s | tr '\n' ' ')git-ok"
+
+git switch -q -c topic
+echo topic > a.txt
+git commit -q -m topic a.txt
+git switch -q main
+echo main > a.txt
+git commit -q -a -m main
+# Both branches changed the same line, so these stop with a conflict.
+git merge topic || git rev-parse --verify MERGE_HEAD
+echo both > a.txt
+git commit -q -a -m both
+git cherry-pick topic || git cherry-pick --abort
+git tag -a v1 -m v1
+git notes add -m note
+git bisect start
+git bisect reset
+for repo in . /clone; do
+  git -C $repo branch old
+  git -C $repo pack-refs --all
+  git -C $repo branch -D old
+  git -C $repo gc -q
+done
+echo all-ok
 "#;
 
 /// `redan run` allows the hosts of your git remotes, and the guest can edit

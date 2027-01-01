@@ -5,8 +5,6 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::filter::GIT_DIR_CONFIG;
-
 /// The environment variables host git gets.
 ///
 /// That's enough to find git itself and your global config, whose
@@ -117,19 +115,50 @@ const HOOKS: &[&str] = &[
     "post-index-change",
 ];
 
-/// The files and directories that decide which programs host git runs when you
-/// use it in `dirs`, as absolute paths that don't go through a link.
-///
-/// One that ends in `..` only says that the directory before it has to stay.
-/// The others are git's config files, the hooks and every link on the way to one
-/// of them. They don't have to exist, since the guest could create them. Your
-/// global config counts outside a repository too.
+/// What decides in a git directory which programs git runs, apart from its
+/// `hooks`, for one with another name than `.git`. Everything else in it stays
+/// writable, since the worktrees of a bare repository can be right inside it.
+const GIT_DIR_CONFIG: &[&str] = &[
+    "MERGE_AUTOSTASH",
+    "branches",
+    "commondir",
+    "config",
+    "config.lock",
+    "config.worktree",
+    "config.worktree.lock",
+    "info",
+    "modules",
+    "objects/info/alternates",
+    "rebase-apply",
+    "rebase-merge",
+    "remotes",
+    "sequencer",
+    "worktrees",
+];
+
+/// What the project filter has to know about host git. The paths are absolute
+/// and don't go through a link.
+#[derive(Debug, Default)]
+pub struct GitPaths {
+    /// The files and directories that decide which programs git runs.
+    ///
+    /// Those are its config files, the hooks and every link on the way to one of
+    /// them. They don't have to exist, since the guest could create them. A path
+    /// that ends in `..` only says that the directory before it has to stay.
+    pub protected: Vec<PathBuf>,
+    /// The git directories of the repositories, which can have another name than
+    /// `.git`.
+    pub git_dirs: Vec<PathBuf>,
+}
+
+/// The [`GitPaths`] for using git in `dirs`. Your global config counts outside a
+/// repository too.
 ///
 /// # Errors
 ///
 /// Returns git's message if it can't read a repository or its config, and one
 /// saying so if there's a repository but redan can't find git.
-pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+pub fn find_paths(dirs: &[PathBuf]) -> Result<GitPaths, String> {
     let mut configs = Vec::new();
     for dir in dirs {
         match read_config(dir) {
@@ -144,7 +173,9 @@ pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         }
     }
     let mut paths = Vec::new();
+    let mut git_dirs = Vec::new();
     for config in &configs {
+        git_dirs.extend(config.common_dir.clone());
         for file in &config.files {
             paths.extend(links_and_target(file));
         }
@@ -173,7 +204,10 @@ pub fn protected_paths(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             }
         }
     }
-    Ok(paths)
+    Ok(GitPaths {
+        protected: paths,
+        git_dirs,
+    })
 }
 
 /// Where git finds its config and hooks when you use it in one directory.
@@ -182,7 +216,9 @@ struct Config {
     toplevel: PathBuf,
     /// Every config file, also ones that don't exist.
     files: Vec<PathBuf>,
-    /// The repository's git directory, and the templates for new ones.
+    /// The repository's git directory, which all its worktrees share.
+    common_dir: Option<PathBuf>,
+    /// That one, and the templates for new ones.
     git_dirs: Vec<PathBuf>,
     /// The `hooks` of each git directory, and every `core.hooksPath`, also one
     /// that another file overrides.
@@ -207,6 +243,7 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
     let mut config = Config {
         toplevel: dir.to_path_buf(),
         files: Vec::new(),
+        common_dir: None,
         git_dirs: Vec::new(),
         hooks_paths: Vec::new(),
     };
@@ -221,7 +258,9 @@ fn read_config(dir: &Path) -> Result<Config, Error> {
             }
             result => result?,
         };
-        config.add_git_dir(rev_parse("--git-common-dir")?);
+        let common_dir = rev_parse("--git-common-dir")?;
+        config.common_dir = Some(common_dir.clone());
+        config.add_git_dir(common_dir);
         // A `.git` file names the directory, and there can be links on the way.
         if let Ok(content) = std::fs::read(&git_dir)
             && let Some(target) = content.strip_prefix(b"gitdir:")
@@ -415,20 +454,24 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use crate::filter::{Rules, patterns_for_paths};
+    use crate::filter::{Rules, paths_below, patterns_for_paths};
 
     fn git(dir: &Path, args: &[&str]) {
         text(dir, args).unwrap();
     }
 
     fn protected(dir: &Path) -> Vec<PathBuf> {
-        protected_paths(&[std::fs::canonicalize(dir).unwrap()]).unwrap()
+        find_paths(&[std::fs::canonicalize(dir).unwrap()])
+            .unwrap()
+            .protected
     }
 
     /// The rules for using git in `dir`, in a mount whose paths start at `base`.
     fn rules(dir: &Path, base: &Path) -> Rules {
         let base = std::fs::canonicalize(base).unwrap();
-        Rules::new(&[], &patterns_for_paths(&protected(dir), &base)).unwrap()
+        let found = find_paths(&[std::fs::canonicalize(dir).unwrap()]).unwrap();
+        let read_only = patterns_for_paths(&found.protected, &base);
+        Rules::new(&[], &read_only, &paths_below(&found.git_dirs, &base)).unwrap()
     }
 
     /// A repository with `settings` in its config.
@@ -612,8 +655,9 @@ mod tests {
         let hooks_path = std::fs::canonicalize(hooks.path()).unwrap();
         let app = repo_with(&[("core.hooksPath", hooks_path.to_str().unwrap())]);
 
-        let paths = protected_paths(&[hooks_path.clone(), app.path().to_path_buf()]).unwrap();
-        let rules = Rules::new(&[], &patterns_for_paths(&paths, &hooks_path)).unwrap();
+        let paths = find_paths(&[hooks_path.clone(), app.path().to_path_buf()]).unwrap();
+        let rules =
+            Rules::new(&[], &patterns_for_paths(&paths.protected, &hooks_path), &[]).unwrap();
 
         assert!(rules.read_only("pre-commit"));
         assert!(!rules.read_only("README.md"));
@@ -708,7 +752,7 @@ mod tests {
             // Git words this one differently from version to version.
             (&moved, "cannot read git's config"),
         ] {
-            let error = protected_paths(&[dir.path().to_path_buf()]).unwrap_err();
+            let error = find_paths(&[dir.path().to_path_buf()]).unwrap_err();
             assert!(error.contains(message), "{error}");
         }
     }
@@ -725,7 +769,7 @@ mod tests {
         std::fs::remove_file(bare.path().join("HEAD")).unwrap();
 
         for dir in [outer.path().join("app"), bare.path().to_path_buf()] {
-            let error = protected_paths(&[dir]).unwrap_err();
+            let error = find_paths(&[dir]).unwrap_err();
             assert!(error.contains("not a git repository: "), "{error}");
         }
     }
@@ -820,7 +864,7 @@ mod tests {
             let rules = rules(dir.path(), dir.path());
 
             assert!(rules.read_only("store"));
-            assert!(!rules.read_only("vendor/store/app.git/HEAD"));
+            assert!(!rules.read_only("vendor/store/app.git/index"));
         }
     }
 
@@ -832,7 +876,12 @@ mod tests {
 
         let rules = rules(repo.path(), repo.path());
 
-        for path in ["hooks/pre-commit", "config", "worktrees/main/commondir"] {
+        for path in [
+            "hooks/pre-commit",
+            "config",
+            "worktrees/main/commondir",
+            "objects/info/alternates",
+        ] {
             assert!(rules.read_only(path), "{path}");
         }
         assert!(!rules.read_only("main/README.md"));

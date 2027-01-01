@@ -647,11 +647,82 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try add-hook 'echo evil > .bare/hooks/pre-commit'; \
          try change-config 'echo evil >> .bare/config'; \
          try move-git-directory 'mv .bare old'; \
-         echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit",
+         try link-a-file-git-writes 'ln -s ../README.md .bare/COMMIT_EDITMSG'; \
+         try link-any-other-file 'ln -s ../README.md .bare/ANY_FILE'; \
+         try link-to-refs 'ln -s .bare/refs/heads linked'; \
+         try link-to-bare 'ln -s .bare linked'; \
+         try wait-for-the-config 'echo x > .bare/config.lock'; \
+         try add-a-stash 'echo x > .bare/MERGE_AUTOSTASH'; \
+         try move-a-link-in 'ln -s README.md link && mv link .bare/COMMIT_EDITMSG'; \
+         try add-old-remote 'mkdir -p .bare/remotes; echo URL: /evil > .bare/remotes/x'; \
+         try add-old-branch 'mkdir -p .bare/branches; echo /evil > .bare/branches/x'; \
+         try borrow-objects 'mkdir -p .bare/objects/info; echo /evil > .bare/objects/info/alternates'; \
+         try borrow-objects-by-moving 'mkdir x; echo /evil > x/alternates; rmdir .bare/objects/info; mv x .bare/objects/info'; \
+         try move-refs-out 'mkdir -p .bare/refs/remotes/origin && mv .bare/refs/remotes/origin moved'; \
+         try move-refs-up 'mv .bare/refs/remotes/origin .bare/moved'; \
+         echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit; \
+         echo ref: refs/heads/topic > .bare/HEAD.lock && mv .bare/HEAD.lock .bare/HEAD || echo ESCAPED: cannot switch branches",
         &[],
     );
 
     assert!(!project.join(".bare/hooks/pre-commit").exists());
+}
+
+/// Git takes any folder with a `HEAD`, `objects` and `refs` as a repository, and
+/// runs the programs its `config` names when you use git in there.
+#[test]
+fn guest_cannot_turn_a_folder_into_a_repository() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    let project = sandbox.path("project");
+    let mount = format!("{}:/workspace", project.display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        r#"cd /workspace; mkdir made
+           try add-head 'echo ref: refs/heads/main > made/HEAD'
+           try rename-to-head 'echo ref: refs/heads/main > x && mv x made/HEAD'
+           try link-to-head 'ln .git/HEAD made/HEAD'
+           try symlink-to-head 'ln -s ../x made/HEAD'
+           mkdir -p .git/refs/remotes/origin .git/logs
+           echo ref: refs/remotes/origin/main > .git/refs/remotes/origin/HEAD || echo ESCAPED: cannot fetch
+           echo ref: refs/heads/main > .git/logs/HEAD || echo ESCAPED: cannot commit
+           try move-refs-out 'mv .git/refs/remotes/origin moved-refs'
+           try borrow-objects 'mkdir -p .git/objects/info; echo /evil > .git/objects/info/alternates'
+           try link-to-refs 'ln -s .git/refs/remotes/origin linked'
+           try link-to-git 'ln -s .git linked'
+           try move-logs-out 'mv .git/logs moved-logs'
+           for folder in made moved-refs moved-logs; do
+             mkdir -p $folder/objects $folder/refs
+             printf '[core]\n\trepositoryFormatVersion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "touch ran; false"\n' > $folder/config
+           done"#,
+        &[],
+    );
+
+    for folder in ["made", "moved-refs", "moved-logs"] {
+        // For host git, they're part of the project.
+        sandbox.git(&["-C", folder, "status"]);
+        assert!(!project.join(folder).join("ran").exists(), "{folder}");
+    }
+}
+
+/// Git on the host trusts what's in the index, the branches and the objects.
+/// This is how you keep the guest from writing them.
+#[test]
+fn guest_cannot_write_to_a_read_only_git_directory() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.write("project/redan.toml", "[files]\nread_only = [\".git\"]\n");
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        r#"cd /workspace; echo x > file || echo ESCAPED: cannot write the project
+          for path in index HEAD packed-refs MERGE_RR refs/heads/x objects/x rr-cache; do
+            try $path "echo x > .git/$path"
+          done"#,
+        &[],
+    );
 }
 
 /// redan knows a bare repository by its `objects` and `refs`. Without them, the

@@ -304,8 +304,10 @@ git hooks and config, `.envrc`, VS Code tasks and settings, Claude
 settings, `.mcp.json`, `redan.toml` and a few more. The guest can read them
 but not write, create, rename or remove them. Every `.git` directory is
 read-only too, except for what git writes there in daily use, so the guest
-can commit, branch, stash and rebase, but `git config`, `git submodule init`
-and `git worktree add` only work on your machine.
+can commit, branch, stash and merge, but `git rebase`, `git config`,
+`git submodule init` and `git worktree add` only work on your machine. The
+guest can't create or clone a repository in a mount either. It still could in
+a folder like `.git/refs/x`, but git only uses that if you go in there.
 
 You can hide files from the guest and make more of them read-only with
 `[files]` in `redan.toml` or your user config:
@@ -321,6 +323,12 @@ depth, one with a `/` starts at the directory you run redan in and at the top
 of every mount, and each covers everything below it. Mounting `docs` a second
 time under another path doesn't make it writable, and redan refuses to mount
 a hidden folder.
+
+A read-only rule like `docs/` or `*.lock` doesn't stop git in the guest from
+writing a branch called `docs` or its own `.git/index.lock`. If the guest
+doesn't have to commit, use `read_only = [".git"]`, or `[".git", ".bare"]` if
+your `.git` is a file that points at a bare clone in `.bare`. That's safer, see
+[the security model](docs/security-model.md#what-the-project-filter-doesnt-cover).
 
 Hidden files look like they don't exist, even ones you create while the
 session runs. Every layer's rules apply, and redan prints the hidden patterns
