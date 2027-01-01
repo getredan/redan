@@ -178,6 +178,9 @@ fn serve(
     config: Arc<rustls::ServerConfig>,
     recorded: &Mutex<Vec<Request>>,
 ) -> Option<()> {
+    // Otherwise a small answer can still wait in the kernel when this hangs up,
+    // and with unread data that throws the answer away.
+    stream.set_nodelay(true).ok()?;
     let conn = rustls::ServerConnection::new(config).ok()?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
     let data = read_request_head(&mut tls).ok()??;

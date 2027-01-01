@@ -895,6 +895,13 @@ impl ChannelStream {
             guest_closed,
         }
     }
+
+    /// Take nothing more from the guest. The poll loop throws away what it
+    /// still sends, so a guest that sends everything before it reads gets to
+    /// the response.
+    fn stop_reading(&mut self) {
+        self.rx = mpsc::channel().1;
+    }
 }
 
 impl Read for ChannelStream {
@@ -1058,6 +1065,7 @@ fn tls_connection_thread(
         }
     }
 
+    guest.sock.stop_reading();
     server.sock.set_read_timeout(Some(CHECK_INTERVAL))?;
     let mut server = ResponseReader {
         server,
@@ -2199,6 +2207,18 @@ mod tests {
         }
     }
 
+    /// The response for a guest whose last write failed.
+    fn only_read(
+        guest: rustls::StreamOwned<rustls::ClientConnection, ChannelStream>,
+    ) -> ResponseReader<ChannelStream> {
+        ResponseReader {
+            server: guest,
+            guest_closed: Arc::default(),
+            timeout: HEAD_TIMEOUT,
+            timeout_once_closed: HEAD_TIMEOUT,
+        }
+    }
+
     /// The server answers after the headers and hangs up, so the proxy can't
     /// send it the rest.
     #[test]
@@ -2215,15 +2235,32 @@ mod tests {
         // This fails when the answer is there before the upload is through.
         let _ = guest.write_all(&vec![b'x'; 20_000_000]);
         let mut response = [0u8; 16];
-        let mut guest = ResponseReader {
-            server: guest,
-            guest_closed: Arc::default(),
-            timeout: HEAD_TIMEOUT,
-            timeout_once_closed: HEAD_TIMEOUT,
-        };
-        guest.read_exact(&mut response).unwrap();
+        only_read(guest).read_exact(&mut response).unwrap();
 
         assert_eq!(String::from_utf8_lossy(&response), "HTTP/1.1 413 Con");
+    }
+
+    /// The guest here only reads once it got rid of everything, and both the
+    /// answer and what it still sends are more than the channels hold.
+    #[test]
+    fn data_after_the_request_does_not_hold_up_the_response() {
+        let upstream = start_upstream();
+        let mut guest = connect_guest(&upstream);
+        let (done, response) = mpsc::channel();
+        std::thread::spawn(move || {
+            guest
+                .write_all(b"GET /bytes/5000000 HTTP/1.1\r\nHost: api.fake.test\r\n\r\n")
+                .unwrap();
+            // This fails once nobody listens anymore.
+            let _ = guest.write_all(&vec![b'x'; 5_000_000]);
+            done.send(std::io::read_to_string(only_read(guest)))
+                .unwrap();
+        });
+
+        let response = response.recv_timeout(Duration::from_secs(20)).unwrap();
+        let response = response.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(response.len() > 5_000_000, "{}", response.len());
     }
 
     #[test]
