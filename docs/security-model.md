@@ -102,7 +102,11 @@ and are injected into HTTP requests at the network layer.
 
 #### Response scrubbing bypasses
 
-Scrubbing matches literal secret bytes in HTTP response bodies.
+Scrubbing matches literal secret values in HTTP responses. Headers get the
+placeholder back. In a body, every byte of the value becomes a `*`, because
+the guest already has the body's length by then. That means, a guest can
+learn how long a secret is when a server sends it back.
+
 Secrets reflected in any encoded form will not be caught:
 
 - Base64 encoding
@@ -112,6 +116,9 @@ Secrets reflected in any encoded form will not be caught:
 - Compression (gzip, brotli) -- mitigated by stripping Accept-Encoding
 - Chunked Transfer-Encoding framing in responses (chunk headers can
   split a secret across chunk boundaries)
+
+The same goes for a secret that the guest fetches in pieces with `Range`
+requests, and for one in the response of a host it isn't bound to.
 
 #### Chunked Transfer-Encoding
 
@@ -135,13 +142,14 @@ Redan does not implement constant-time operations for secret handling.
 **Network timing**: `byte_replace()` scans linearly through HTTP data.
 In `inject()`, the needle is the placeholder token (already known to
 the guest), so timing reveals nothing about the secret value.
-In `scrub()`, the needle is the secret value. A guest measuring
+In `scrub()` and `mask()`, the needle is the secret value. A guest measuring
 response arrival times could theoretically infer the secret length,
 since `byte_replace()` runtime is proportional to `haystack.len() *
 needle.len()`. In practice this is unexploitable: network latency
 through the virtio-net socket, smoltcp TCP stack, and upstream TLS
 connection adds orders of magnitude more jitter than the scan time
-difference between a 20-byte and a 40-byte secret.
+difference between a 20-byte and a 40-byte secret. When a server sends the
+secret back in a body, the mask shows its length anyway.
 
 **Speculative execution (Spectre/Meltdown class)**: The guest runs in
 a KVM virtual machine with hardware-enforced address space isolation

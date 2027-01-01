@@ -3,7 +3,8 @@
 //! Secrets are defined as bindings between a placeholder token (visible to
 //! the guest) and a real value (only in host memory). The proxy replaces
 //! placeholders with real values in outbound HTTP request headers and scrubs
-//! real values from inbound responses.
+//! real values from inbound responses: [`scrub`] the headers, [`mask`] the
+//! body.
 //!
 //! ## Limitations
 //!
@@ -356,17 +357,42 @@ fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Replace real secret values with placeholders in an HTTP response.
+/// Replace real secret values with placeholders in the headers of a response.
 ///
-/// Only secrets whose `allowed_hosts` include `hostname` are scrubbed, so a
-/// response from one host can't expose a secret scoped to another. Mirrors
-/// the host filtering in [`inject`].
+/// The guest can use what it gets, a renewed session cookie for example, in
+/// its next request.
 ///
 /// Best-effort: matches literal bytes only. See module docs for limitations.
 ///
 /// Returns the (possibly modified) response data and the number of scrubs.
 #[must_use]
 pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
+    replace_values(data, hostname, secrets, |secret| {
+        secret.placeholder().as_bytes().to_vec()
+    })
+}
+
+/// Replace every byte of real secret values with `*` in the body of a
+/// response.
+///
+/// Like [`scrub`], but the body keeps its length, because the guest already
+/// has `Content-Length` and the chunk sizes when the body streams through.
+#[must_use]
+pub fn mask(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
+    replace_values(data, hostname, secrets, |secret| {
+        b"*".repeat(secret.real_value().len())
+    })
+}
+
+/// Replace the real value of each secret that's bound to `hostname`, the same
+/// ones that [`inject`] puts into requests. A value that another host sends
+/// back stays as it is.
+fn replace_values(
+    data: &[u8],
+    hostname: &str,
+    secrets: &[SecretBinding],
+    replacement: impl Fn(&SecretBinding) -> Vec<u8>,
+) -> (Vec<u8>, usize) {
     let mut result = data.to_vec();
     let mut count = 0;
 
@@ -381,7 +407,7 @@ pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>
         if let Some((replaced, n)) = byte_replace(
             &result,
             secret.real_value().as_bytes(),
-            secret.placeholder().as_bytes(),
+            &replacement(secret),
         ) {
             result = replaced;
             count += n;

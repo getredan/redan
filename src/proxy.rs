@@ -1067,6 +1067,12 @@ fn tls_connection_thread(
                         )?;
                     } else {
                         header_buf.extend_from_slice(&upstream_buf[..n]);
+                        while let Some(end) = http::interim_response_end(&header_buf) {
+                            let interim =
+                                scrub_headers(&header_buf[..end], &sni, secrets, audit_log);
+                            tls.write_all(&interim)?;
+                            header_buf.drain(..end);
+                        }
                         if let Some(end) = http::header_end(&header_buf) {
                             let headers = header_buf[..end].to_vec();
                             let body_remainder = header_buf[end..].to_vec();
@@ -1093,20 +1099,7 @@ fn tls_connection_thread(
                                 );
                             }
 
-                            let (scrubbed, scrub_count) =
-                                crate::secret::scrub(&headers, &sni, secrets);
-                            if scrub_count > 0 {
-                                log::info!("HEADERS SCRUBBED: {scrub_count} value(s)");
-                                audit(
-                                    audit_log,
-                                    "scrub",
-                                    &[
-                                        ("host", &sni),
-                                        ("count", &scrub_count.to_string()),
-                                        ("location", "headers"),
-                                    ],
-                                );
-                            }
+                            let scrubbed = scrub_headers(&headers, &sni, secrets, audit_log);
                             let rewritten = rewrite_connection_close(&scrubbed);
                             tls.write_all(&rewritten)?;
                             headers_sent = true;
@@ -1152,7 +1145,7 @@ fn tls_connection_thread(
                 }
             }
             if !headers_sent && !header_buf.is_empty() {
-                let (scrubbed, _) = crate::secret::scrub(&header_buf, &sni, secrets);
+                let scrubbed = scrub_headers(&header_buf, &sni, secrets, audit_log);
                 let rewritten = rewrite_connection_close(&scrubbed);
                 tls.write_all(&rewritten)?;
             }
@@ -1334,6 +1327,30 @@ fn tcp_forward_thread(
     Ok(())
 }
 
+/// Put placeholders back into a block of response headers, and record it in
+/// the audit log when there was a secret to replace.
+fn scrub_headers(
+    headers: &[u8],
+    hostname: &str,
+    secrets: &[SecretBinding],
+    audit_log: &AuditLog,
+) -> Vec<u8> {
+    let (scrubbed, scrub_count) = crate::secret::scrub(headers, hostname, secrets);
+    if scrub_count > 0 {
+        log::info!("HEADERS SCRUBBED: {scrub_count} value(s)");
+        audit(
+            audit_log,
+            "scrub",
+            &[
+                ("host", hostname),
+                ("count", &scrub_count.to_string()),
+                ("location", "headers"),
+            ],
+        );
+    }
+    scrubbed
+}
+
 /// Write a body chunk with secret scrubbing. Maintains an overlap
 /// buffer to catch secrets spanning chunk boundaries.
 fn write_scrubbed_chunk(
@@ -1352,7 +1369,7 @@ fn write_scrubbed_chunk(
     let mut window = std::mem::take(scrub_overlap);
     window.extend_from_slice(chunk);
 
-    let (scrubbed, scrub_count) = crate::secret::scrub(&window, hostname, secrets);
+    let (scrubbed, scrub_count) = crate::secret::mask(&window, hostname, secrets);
     if scrub_count > 0 {
         log::info!("BODY SCRUBBED: {scrub_count} value(s)");
     }
@@ -1885,15 +1902,9 @@ mod tests {
         .unwrap();
         // Flush remaining overlap
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(
-            text.contains("ph"),
-            "secret should be replaced with placeholder"
-        );
-        assert!(
-            !text.contains("SECRET123"),
-            "secret must not appear in output"
-        );
+        // As long as the original, because `Content-Length` and chunk sizes
+        // have already reached the guest.
+        assert_eq!(String::from_utf8_lossy(&out), "prefix ********* suffix");
     }
 
     #[test]
@@ -1921,12 +1932,7 @@ mod tests {
         )
         .unwrap();
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(
-            !text.contains("ABCDEFGHIJ"),
-            "secret spanning chunks must be scrubbed"
-        );
-        assert!(text.contains("ph"), "placeholder should appear");
+        assert_eq!(String::from_utf8_lossy(&out), "prefix ********** suffix");
     }
 
     #[test]
@@ -1945,8 +1951,7 @@ mod tests {
         .unwrap();
         // Flush overlap (may contain the tail)
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(!text.contains("TOKEN"), "secret at end must be scrubbed");
+        assert_eq!(String::from_utf8_lossy(&out), "data *****");
     }
 
     #[test]
@@ -1983,9 +1988,7 @@ mod tests {
         )
         .unwrap();
         out.extend_from_slice(&overlap);
-        let text = String::from_utf8_lossy(&out);
-        assert!(!text.contains("ALPHA"), "first secret must be scrubbed");
-        assert!(!text.contains("BETA"), "second secret must be scrubbed");
+        assert_eq!(String::from_utf8_lossy(&out), "got ***** and **** here");
     }
 
     #[test]

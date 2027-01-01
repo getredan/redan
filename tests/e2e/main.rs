@@ -374,6 +374,62 @@ fn secret_reaches_only_the_host_it_is_bound_to() {
     );
 }
 
+/// A server that renews a session sends the same cookie back. The guest gets
+/// its placeholder there, so the cookie works in the next request too, also
+/// when `100 Continue` comes before the response.
+/// Every block of headers with the secret ends up in the audit log.
+#[test]
+fn a_cookie_that_the_server_renews_keeps_working() {
+    let sandbox = Sandbox::new("test");
+    let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
+    let env = upstream.env(&sandbox.path("home")).unwrap();
+    let script = r#"
+        renewed() { sed -n 's/.*Set-Cookie: //p' /tmp/headers | tail -n 1; }
+        get() { wget -S -O /dev/null "$@" 2> /tmp/headers; }
+        get --header "Cookie: id=$TOKEN" https://api.fake.test/first
+        get --header "Cookie: $(renewed)" --header "Expect: 100-continue" https://api.fake.test/second
+        cat /tmp/headers
+        get --header "Cookie: $(renewed)" https://api.fake.test/third
+    "#;
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--timeout",
+            "60",
+            "--secret",
+            "TOKEN=e2e-session-7d1f:api.fake.test",
+            "-c",
+            script,
+        ],
+        &env,
+    );
+
+    let requests = upstream.requests_for("api.fake.test");
+    assert_eq!(requests.len(), 3, "{}", sandbox.explain(&out));
+    for request in requests {
+        assert!(
+            request.head.contains("Cookie: id=e2e-session-7d1f\r\n"),
+            "{request:#?}\n{}",
+            sandbox.explain(&out)
+        );
+    }
+    let second = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        second.contains("100 Continue") && !second.contains("e2e-session-7d1f"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    let scrubbed = sandbox
+        .audit_events(&out)
+        .iter()
+        .filter(|event| event.event == "scrub")
+        .count();
+    assert_eq!(scrubbed, 4, "{}", sandbox.explain(&out));
+}
+
 /// `redan login` stores the token you type without echoing it, and an agent
 /// session started without the env var injects it from there.
 #[test]

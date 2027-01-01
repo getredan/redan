@@ -40,7 +40,7 @@
 use std::io::Write;
 
 use redan::dns;
-use redan::secret::{SecretBinding, inject, rewrite_request_headers, scrub};
+use redan::secret::{SecretBinding, inject, mask, rewrite_request_headers, scrub};
 use smoltcp::wire::Ipv4Address;
 
 fn secret(placeholder: &str, real: &str, hosts: &[&str]) -> SecretBinding {
@@ -299,15 +299,11 @@ fn b01_scrub_catches_literal_secret_in_body() {
         &["api.github.com"],
     )];
     let resp = b"HTTP/1.1 200 OK\r\n\r\n{\"token\": \"ghp_SuperSecret123\"}";
-    let (result, count) = scrub(resp, "api.github.com", &secrets);
+    let (result, count) = mask(resp, "api.github.com", &secrets);
     assert_eq!(count, 1);
-    assert!(
-        !contains(&result, b"ghp_SuperSecret123"),
-        "real secret must not appear in scrubbed response"
-    );
-    assert!(
-        contains(&result, b"redan_ph_token_abc"),
-        "placeholder must appear in scrubbed response"
+    assert_eq!(
+        String::from_utf8_lossy(&result),
+        "HTTP/1.1 200 OK\r\n\r\n{\"token\": \"******************\"}"
     );
 }
 
@@ -326,7 +322,7 @@ fn b02_scrub_does_not_catch_base64_encoded_secret() {
     )];
     let encoded = base64::engine::general_purpose::STANDARD.encode("ghp_SuperSecret123");
     let resp = format!("HTTP/1.1 200 OK\r\n\r\n{{\"encoded\": \"{encoded}\"}}");
-    let (result, count) = scrub(resp.as_bytes(), "api.github.com", &secrets);
+    let (result, count) = mask(resp.as_bytes(), "api.github.com", &secrets);
     assert_eq!(
         count, 0,
         "base64-encoded secret should NOT be caught (known limitation)"
@@ -351,7 +347,7 @@ fn b03_scrub_does_not_catch_url_encoded_secret() {
     // URL-encode: ghp_SuperSecret123 -> ghp%5FSuperSecret123
     let encoded = "ghp%5FSuperSecret123";
     let resp = format!("HTTP/1.1 200 OK\r\n\r\ntoken={encoded}");
-    let (result, count) = scrub(resp.as_bytes(), "api.github.com", &secrets);
+    let (result, count) = mask(resp.as_bytes(), "api.github.com", &secrets);
     assert_eq!(
         count, 0,
         "URL-encoded secret should NOT be caught (known limitation)"
@@ -370,7 +366,7 @@ fn b04_scrub_requires_exact_full_match() {
         &["api.github.com"],
     )];
     let resp = b"HTTP/1.1 200 OK\r\n\r\nPrefix: ghp_Super is common";
-    let (result, count) = scrub(resp, "api.github.com", &secrets);
+    let (result, count) = mask(resp, "api.github.com", &secrets);
     assert_eq!(count, 0, "partial match must not trigger scrub");
     assert_eq!(result, resp);
 }
@@ -390,7 +386,7 @@ fn b05_scrub_preserves_binary_response() {
     let binary: Vec<u8> = (0..=u8::MAX).collect();
     resp.extend_from_slice(&binary);
 
-    let (result, count) = scrub(&resp, "api.github.com", &secrets);
+    let (result, count) = mask(&resp, "api.github.com", &secrets);
     assert_eq!(count, 0);
     assert_eq!(result, resp, "binary response must be byte-identical");
 }
@@ -879,26 +875,24 @@ fn h04_localhost_case_insensitive() {
     }
 }
 
-/// Chunked response with secret intact after full buffering.
-/// `relay_upstream()` accumulates the complete response before `scrub()`.
-/// Secret should be caught even in chunked responses.
+/// A secret that's within one chunk of a chunked response gets masked, and
+/// the chunk keeps the size that its header announces.
 #[test]
-fn h05_scrub_catches_secret_in_reassembled_chunked_response() {
+fn h05_scrub_keeps_the_size_of_a_chunk() {
     let secrets = vec![secret(
         "redan_ph_token_abc",
         "ghp_SuperSecret123",
         &["api.github.com"],
     )];
-    // Simulate a chunked response that's been fully buffered
-    // (relay_upstream does this before passing to scrub)
     let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
-                 13\r\nghp_SuperSecret123\r\n0\r\n\r\n";
-    let (result, count) = scrub(resp, "api.github.com", &secrets);
+                 12\r\nghp_SuperSecret123\r\n0\r\n\r\n";
+    let (result, count) = mask(resp, "api.github.com", &secrets);
+    assert_eq!(count, 1);
     assert_eq!(
-        count, 1,
-        "scrub must catch secret in buffered chunked response"
+        String::from_utf8_lossy(&result),
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+         12\r\n******************\r\n0\r\n\r\n"
     );
-    assert!(!contains(&result, b"ghp_SuperSecret123"));
 }
 
 /// gzip/deflate/brotli compressed secret NOT caught by scrub.
@@ -920,7 +914,7 @@ fn h06_scrub_does_not_catch_gzip_compressed_secret() {
     let mut resp = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n".to_vec();
     resp.extend_from_slice(&compressed);
 
-    let (_, count) = scrub(&resp, "api.github.com", &secrets);
+    let (_, count) = mask(&resp, "api.github.com", &secrets);
     assert_eq!(
         count, 0,
         "gzip-compressed secrets NOT caught (known limitation, mitigated by Accept-Encoding stripping)"
