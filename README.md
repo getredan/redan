@@ -210,7 +210,9 @@ imports can add hosts but can't turn the allowlist off. Git remotes only
 add plain hostnames, and an
 entry in Claude Code's settings that isn't a hostname or a `*.domain`
 pattern, like `"*"`, is skipped with a warning. Pass `--allow-host '*'`
-yourself if you want allow-all.
+yourself if you want allow-all. The project's Claude Code settings don't
+count when redan copies an agent's login file into the guest, because the
+guest could send the file to those hosts.
 
 Connections to private IP ranges (RFC 1918, loopback, link-local, cloud
 metadata) are blocked, except for hosts you named yourself with
@@ -353,6 +355,8 @@ trusted first:
 - mounting a path outside the project, or setting `rootfs`
 - forwarding a host-local port, or writing a host `audit_log` / `log_file`
 - turning the network allowlist off with `allow = ["*"]`
+- adding any host when redan copies your agent's login file into the guest,
+  which you can avoid with a token from `redan login`
 
 When redan hits one of those and the config isn't trusted, it prints exactly
 what the config would be allowed to do and, in an interactive session, asks

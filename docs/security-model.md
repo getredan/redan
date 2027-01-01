@@ -257,7 +257,9 @@ Redan gates this. A config that stays within a safe subset (`image`, `command`,
 guest `env`, hosts in `[network] allow`, and a project-workspace mount) needs no
 trust, since none of it touches host authority. A config that reaches for any of
 the above must be trusted first, and so must `allow = ["*"]`, which turns
-default-deny egress off:
+default-deny egress off. Adding any host needs trust too when redan stages an
+agent's login file, because the guest can read that file and send it to every
+host it reaches (see "Staged credentials in the guest"):
 
 - Interactively, redan prints exactly what the config would be allowed to do and
   asks before acting on it.
@@ -338,6 +340,13 @@ directory per project under `~/.local/state/redan/homes/` (the directory mode
 "secrets never touch the guest": a deliberate fallback for agents that need
 their own credential files. The network-injected path (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
 keeps the secret host-side and is preferred.
+
+While a login file is in the guest, a project can't add hosts without asking
+you: the ones in its `redan.toml` need trust, and the ones in its Claude Code
+settings are left out. The agent's own hosts, your git remotes' hosts and the
+ones you allow yourself stay reachable, so that's where the file could still
+go. The copy in the agent's home also stays there after the session, and a
+later session in the same project can read it, even one that uses a token.
 
 `redan stop`, closing the terminal, and Ctrl-C while the session starts all end
 the session properly, so the share gets deleted then too. Once the guest runs,

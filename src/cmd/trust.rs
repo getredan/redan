@@ -21,7 +21,10 @@ use crate::cmd::Failure;
 /// it doesn't have is an error, never a silent fall-through to auto-detect:
 /// a `redan.toml` you can see should be used or refused, not quietly
 /// replaced by something else.
+///
+/// `login_file_hosts` is for [`trust::analyze`].
 pub(crate) fn load_config(
+    login_file_hosts: Option<&[String]>,
     dirs: &Dirs,
 ) -> Result<Option<(PathBuf, config::Config, ConfigSource)>, Failure> {
     let Some(config::DiscoveredConfig {
@@ -39,7 +42,7 @@ pub(crate) fn load_config(
         return Ok(Some((path, config, source)));
     }
 
-    let caps = trust::analyze(&config, trust::config_dir(&path));
+    let caps = trust::analyze(&config, trust::config_dir(&path), login_file_hosts);
     let already_trusted = trust::is_trusted(&path, content.as_bytes(), dirs);
     let interactive = redan::terminal::stdin_is_tty();
 
@@ -79,7 +82,9 @@ pub(crate) fn trust_cmd(path_arg: Option<&str>, dirs: &Dirs) -> Result<(), Failu
     let cfg: config::Config = toml::from_str(&content)
         .map_err(|e| Failure::from(format!("error: failed to parse {}: {e}", path.display())))?;
 
-    let caps = trust::analyze(&cfg, trust::config_dir(&path));
+    // Trust counts for every agent you run here, so this lists the hosts as
+    // if one of them gets its login file.
+    let caps = trust::analyze(&cfg, trust::config_dir(&path), Some(&[]));
     if caps.is_empty() {
         eprintln!(
             "{} uses only safe settings (no host access).",
@@ -160,6 +165,12 @@ fn describe(cap: &Capability) -> String {
         }
         Capability::AllowAllHosts => {
             "let the guest reach any host  [turns off the network allowlist]".to_string()
+        }
+        Capability::LoginFileHosts(hosts) => {
+            format!(
+                "let the guest reach {}  [could receive your agent's login file]",
+                hosts.join(", ")
+            )
         }
         Capability::EnvSecret { name, var } => {
             format!("read host env var ${var} (secret {name})  [reads your shell environment]")

@@ -51,7 +51,8 @@ pub(crate) fn exec(
     policy: Option<&redan::policy::Loaded>,
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
-    let config_file = cmd::trust::load_config(dirs)?;
+    // An agent's login file only goes into the guest when there's no config.
+    let config_file = cmd::trust::load_config(None, dirs)?;
     if let Some((path, _, _)) = &config_file {
         eprintln!("config: {}", path.display());
     }
@@ -200,12 +201,10 @@ fn launch(
         return Err(Failure::from(format!("error: {e}")));
     }
     let cli_secrets = cmd::exec::collect_secret_specs(&args.secrets, args.secret_file.as_deref())?;
+    let mut allowed = args.allow_hosts.clone();
+    allowed.extend(base.config.network.allow.clone());
     // With allow-all on there's nothing for Claude Code's domains to add.
-    let allows_all = args
-        .allow_hosts
-        .iter()
-        .chain(&base.config.network.allow)
-        .any(|h| h == redan::host::ALL);
+    let allows_all = allowed.iter().any(|h| h == redan::host::ALL);
     let cwd = std::env::current_dir()
         .and_then(std::fs::canonicalize)
         .map_err(|e| Failure::from(format!("cannot resolve the current directory: {e}")))?;
@@ -221,7 +220,7 @@ fn launch(
         claude_hosts: if allows_all {
             Vec::new()
         } else {
-            claude_hosts(dirs)
+            claude_hosts(&allowed, !base.stage_files.is_empty(), dirs)
         },
         terminal: redan::terminal::stdin_is_tty(),
     };
@@ -300,8 +299,30 @@ fn forward_warnings(specs: &[String]) -> Result<Vec<String>, Failure> {
 
 /// The `allowedDomains` in Claude Code's settings, printing what's wrong with
 /// any it skipped.
-fn claude_hosts(dirs: &Dirs) -> Vec<String> {
-    let claude = config::claude_allowed_domains(std::path::Path::new("."), Some(dirs.home()));
+///
+/// With a login file in the guest, only your own settings count. The
+/// project's come with the repo, and its hosts could receive that file. The
+/// ones not in `allowed` anyway are named in a warning.
+fn claude_hosts(allowed: &[String], has_login_file: bool, dirs: &Dirs) -> Vec<String> {
+    let mut claude = config::claude_allowed_domains(std::path::Path::new("."), Some(dirs.home()));
+    if has_login_file {
+        let yours = config::claude_allowed_domains(dirs.home(), None).hosts;
+        let mut left_out = claude.hosts;
+        left_out.retain(|host| {
+            !yours
+                .iter()
+                .chain(allowed)
+                .any(|known| redan::host::covers(known, host))
+        });
+        if !left_out.is_empty() {
+            claude.warnings.push(format!(
+                "not allowing {} from this project's Claude Code settings, since your login \
+                 file goes into the guest. Pass --allow-host for the ones you need",
+                left_out.join(", ")
+            ));
+        }
+        claude.hosts = yours;
+    }
     for warning in &claude.warnings {
         eprintln!("warning: {warning}");
     }
@@ -570,13 +591,18 @@ pub(crate) fn run(
     policy: Option<&redan::policy::Loaded>,
     dirs: &Dirs,
 ) -> Result<i32, Failure> {
-    // Trust-gate the project redan.toml up front, before any agent setup,
-    // messages, or image build, so an untrusted config stops here cleanly
-    // instead of after a wall of setup output. load_config refuses
-    // if the config needs trust it doesn't have.
-    let project_config = cmd::trust::load_config(dirs)?;
-
     let mut auto = resolve_run_target(args.agent.as_deref(), dirs)?;
+
+    // Trust-gate the project redan.toml before any messages or image build,
+    // so an untrusted config stops here cleanly instead of after a wall of
+    // setup output. load_config refuses if the config needs trust it doesn't
+    // have.
+    let login_file_hosts = if auto.stage_files.is_empty() {
+        None
+    } else {
+        Some(auto.config.network.allow.as_slice())
+    };
+    let project_config = cmd::trust::load_config(login_file_hosts, dirs)?;
 
     build_image_if_needed(&auto, dirs)?;
     for msg in &auto.messages {

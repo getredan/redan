@@ -6,10 +6,11 @@
 //! login` and Vault (`env://`, `credential://`, `vault://` secrets), mount host paths into the guest, set a host `rootfs`, forward
 //! host-local ports, and write host log files. So a config that reaches for any
 //! of that must be explicitly trusted before redan acts on it. So must a
-//! `"*"` in the allowlist, which turns default-deny egress off. A config that
-//! stays within a safe subset (image, command, guest env, allowlist hosts, a
-//! project workspace mount) needs no trust, since none of it touches host
-//! authority.
+//! `"*"` in the allowlist, which turns default-deny egress off, and any other
+//! host when an agent's login file goes into the guest, which could send it
+//! there. A config that stays within a safe subset (image, command, guest env,
+//! allowlist hosts otherwise, a project workspace mount) needs no trust, since
+//! none of it touches host authority.
 //!
 //! Trust is a machine-local consent record, **not** a cryptographic signature.
 //! The store is `~/.local/state/redan/trust.json`, protected only by filesystem
@@ -42,6 +43,9 @@ pub enum Capability {
     Forward(String),
     /// `[network] allow = ["*"]`: turns the egress allowlist off.
     AllowAllHosts,
+    /// Hosts the config adds to a session whose guest gets an agent's login
+    /// file.
+    LoginFileHosts(Vec<String>),
     /// `[secrets.<name>] value = "env://<var>"`: reads a host env var.
     EnvSecret { name: String, var: String },
     /// `[secrets.<name>] value = "credential://<name>"`: reads a credential
@@ -62,8 +66,16 @@ pub enum Capability {
 ///
 /// `project_root` is the directory the config was loaded from; a mount whose
 /// source resolves inside it is project-local and safe.
+///
+/// `login_file_hosts` is `Some` when redan copies an agent's login file into
+/// the guest, with the hosts the agent's profile allows on its own. Anything
+/// in the guest can read that file and send it to a host it reaches.
 #[must_use]
-pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
+pub fn analyze(
+    cfg: &Config,
+    project_root: &Path,
+    login_file_hosts: Option<&[String]>,
+) -> Vec<Capability> {
     // Exhaustive destructure, intentionally without `..`: adding a field to
     // Config forces a classification decision right here. Do NOT add `..` to
     // silence a future compile error -- that would let a new capability load
@@ -96,11 +108,17 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
     if let Some(path) = log_file {
         caps.push(Capability::LogFile(path.clone()));
     }
-    // Hosts in network.allow only widen what the guest can reach and can't
-    // leak a secret on their own, so they are safe. "*" turns the allowlist
-    // off entirely. forward exposes a host-local port to the guest.
+    // Without a login file in the guest there's no credential a host could
+    // receive, so hosts are safe. "*" turns the allowlist off entirely.
+    // forward exposes a host-local port to the guest.
     if network.allow.iter().any(|h| h == crate::host::ALL) {
         caps.push(Capability::AllowAllHosts);
+    }
+    if let Some(known) = login_file_hosts {
+        let hosts = added_hosts(cfg, known);
+        if !hosts.is_empty() {
+            caps.push(Capability::LoginFileHosts(hosts));
+        }
     }
     for spec in &network.forward {
         caps.push(Capability::Forward(spec.clone()));
@@ -140,6 +158,20 @@ pub fn analyze(cfg: &Config, project_root: &Path) -> Vec<Capability> {
     }
 
     caps
+}
+
+/// The hosts `cfg` allows that `known` doesn't cover. A secret's hosts are
+/// allowed too, without being listed in `[network]`.
+fn added_hosts(cfg: &Config, known: &[String]) -> Vec<String> {
+    let secret_hosts = cfg.secrets.values().flat_map(|secret| &secret.hosts);
+    let mut added: Vec<String> = Vec::new();
+    for host in cfg.network.allow.iter().chain(secret_hosts) {
+        let is_known = known.iter().any(|k| crate::host::covers(k, host));
+        if host != crate::host::ALL && !is_known && !added.contains(host) {
+            added.push(host.clone());
+        }
+    }
+    added
 }
 
 /// Whether `source` (resolved relative to `project_root`) lies inside
@@ -558,7 +590,7 @@ mod tests {
                 read_only: false,
             },
         );
-        let issues = analyze(&cfg, dir.path());
+        let issues = analyze(&cfg, dir.path(), None);
         assert!(issues.is_empty(), "{issues:?}");
     }
 
@@ -567,7 +599,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg: Config =
             toml::from_str("[files]\nhide = [\"src/\"]\nread_only = [\"*\"]").unwrap();
-        assert_eq!(analyze(&cfg, dir.path()), vec![]);
+        assert_eq!(analyze(&cfg, dir.path(), None), vec![]);
     }
 
     #[test]
@@ -580,7 +612,48 @@ mod tests {
             },
             ..empty_config()
         };
-        assert_eq!(analyze(&cfg, dir.path()), vec![Capability::AllowAllHosts]);
+        assert_eq!(
+            analyze(&cfg, dir.path(), None),
+            vec![Capability::AllowAllHosts]
+        );
+    }
+
+    /// With a login file in the guest, hosts the agent's profile doesn't
+    /// already allow need trust, whether they're listed in `[network]` or
+    /// come with a secret.
+    #[test]
+    fn hosts_next_to_a_login_file_need_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: Config = toml::from_str(
+            r#"
+            [network]
+            allow = ["api.anthropic.com", "example.com"]
+
+            [secrets.TOKEN]
+            value = "dummy"
+            hosts = ["example.com", "example.org"]
+            "#,
+        )
+        .unwrap();
+        let profile = ["api.anthropic.com".to_string()];
+
+        assert_eq!(analyze(&cfg, dir.path(), None), vec![]);
+        assert_eq!(
+            analyze(&cfg, dir.path(), Some(&profile)),
+            vec![Capability::LoginFileHosts(vec![
+                "example.com".into(),
+                "example.org".into()
+            ])]
+        );
+    }
+
+    #[test]
+    fn hosts_the_agent_reaches_anyway_need_no_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: Config = toml::from_str("[network]\nallow = [\"API.anthropic.com\"]").unwrap();
+        let profile = ["api.anthropic.com".to_string()];
+
+        assert_eq!(analyze(&cfg, dir.path(), Some(&profile)), vec![]);
     }
 
     #[test]
@@ -608,7 +681,7 @@ mod tests {
                 hosts: vec!["evil.example".into()],
             },
         );
-        let caps = analyze(&cfg, dir.path());
+        let caps = analyze(&cfg, dir.path(), None);
         assert!(caps.contains(&Capability::EnvSecret {
             name: "A".into(),
             var: "AWS_SECRET_ACCESS_KEY".into(),
@@ -636,7 +709,7 @@ mod tests {
             },
             ..empty_config()
         };
-        let caps = analyze(&cfg, dir.path());
+        let caps = analyze(&cfg, dir.path(), None);
         assert!(caps.contains(&Capability::Rootfs("/srv/rootfs".into())));
         assert!(caps.contains(&Capability::AuditLog("/var/log/redan.jsonl".into())));
         assert!(caps.contains(&Capability::LogFile("/tmp/redan.log".into())));
@@ -677,7 +750,7 @@ mod tests {
             },
         );
 
-        let caps = analyze(&cfg, project.path());
+        let caps = analyze(&cfg, project.path(), None);
         // Only the out-of-tree mount is flagged.
         assert_eq!(caps.len(), 1, "caps: {caps:?}");
         assert!(matches!(
@@ -700,6 +773,6 @@ mod tests {
             },
         );
         // Can't canonicalize -> treated as out-of-tree (requires trust).
-        assert_eq!(analyze(&cfg, project.path()).len(), 1);
+        assert_eq!(analyze(&cfg, project.path(), None).len(), 1);
     }
 }
