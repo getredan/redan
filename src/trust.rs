@@ -115,8 +115,11 @@ pub fn analyze(
         caps.push(Capability::AllowAllHosts);
     }
     // Other hosts only widen what the guest can reach and can't leak a secret
-    // on their own, so they're safe, unless the guest has a login file.
-    if let Some(already_allowed) = already_allowed {
+    // on their own, so they're safe, unless the guest has a login file. With
+    // allow-all on there's nothing for them to add.
+    if let Some(already_allowed) = already_allowed
+        && !already_allowed.iter().any(|h| h == crate::host::ALL)
+    {
         let mut hosts = cfg.hosts();
         hosts.retain(|host| {
             host != crate::host::ALL && !crate::host::any_covers(already_allowed, host)
@@ -642,9 +645,14 @@ mod tests {
     fn hosts_that_are_allowed_anyway_need_no_trust() {
         let dir = tempfile::tempdir().unwrap();
         let cfg: Config = toml::from_str("[network]\nallow = [\"API.anthropic.com\"]").unwrap();
-        let already_allowed = ["api.anthropic.com".to_string()];
 
-        assert_eq!(analyze(&cfg, dir.path(), Some(&already_allowed)), vec![]);
+        for already_allowed in ["api.anthropic.com", "*.anthropic.com", "*"] {
+            assert_eq!(
+                analyze(&cfg, dir.path(), Some(&[already_allowed.to_string()])),
+                vec![],
+                "{already_allowed}"
+            );
+        }
     }
 
     #[test]
