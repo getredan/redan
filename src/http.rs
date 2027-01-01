@@ -18,6 +18,23 @@ pub fn header_end(data: &[u8]) -> Option<usize> {
         .map(|p| p + 4)
 }
 
+/// The offset just past an interim response like `100 Continue` or `103 Early
+/// Hints` at the start of `data`, or `None` if there isn't a complete one. The
+/// actual response follows after it.
+#[must_use]
+pub fn interim_response_end(data: &[u8]) -> Option<usize> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut response = httparse::Response::new(&mut headers);
+    let Ok(httparse::Status::Complete(end)) = response.parse(data) else {
+        return None;
+    };
+    if matches!(response.code, Some(100..=199)) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
 /// The first line of `data` for a log line, with control characters
 /// escaped so text from the guest or an upstream can't move your terminal's
 /// cursor or change its colors.
@@ -244,6 +261,17 @@ mod tests {
 
     fn head(request: &str) -> RequestHead<'_> {
         RequestHead::parse(request.as_bytes()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn interim_response_ends_before_the_actual_one() {
+        let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        let response = "HTTP/1.1 200 OK\r\n\r\n";
+
+        let both = format!("{hints}{response}");
+        assert_eq!(interim_response_end(both.as_bytes()), Some(hints.len()));
+        assert_eq!(interim_response_end(response.as_bytes()), None);
+        assert_eq!(interim_response_end(b"HTTP/1.1 100 Continue\r\n"), None);
     }
 
     #[test]

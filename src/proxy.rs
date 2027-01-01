@@ -1067,6 +1067,12 @@ fn tls_connection_thread(
                         )?;
                     } else {
                         header_buf.extend_from_slice(&upstream_buf[..n]);
+                        while let Some(end) = http::interim_response_end(&header_buf) {
+                            let (interim, _) =
+                                crate::secret::scrub(&header_buf[..end], &sni, secrets);
+                            tls.write_all(&interim)?;
+                            header_buf.drain(..end);
+                        }
                         if let Some(end) = http::header_end(&header_buf) {
                             let headers = header_buf[..end].to_vec();
                             let body_remainder = header_buf[end..].to_vec();

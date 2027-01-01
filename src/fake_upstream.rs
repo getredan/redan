@@ -33,6 +33,9 @@ pub struct Request {
 
 /// An HTTPS server on localhost that answers every request with `200` and
 /// the request's own head as the body, and keeps a record of each request.
+///
+/// It sends a `Cookie` back as `Set-Cookie`, like a server that renews a
+/// session, and `100 Continue` first if the request expects that.
 pub struct FakeUpstream {
     addr: SocketAddr,
     hosts: Vec<String>,
@@ -207,9 +210,18 @@ fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request
     }
 
     let head = String::from_utf8_lossy(data.get(..head_len)?).into_owned();
+    let interim = if head.contains("Expect: 100-continue\r\n") {
+        "HTTP/1.1 100 Continue\r\n\r\n"
+    } else {
+        ""
+    };
+    let cookie = match head.lines().find(|line| line.starts_with("Cookie: ")) {
+        Some(line) => format!("Set-{line}\r\n"),
+        None => String::new(),
+    };
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{head}",
+        "{interim}HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+         Content-Length: {}\r\n{cookie}Connection: close\r\n\r\n{head}",
         head.len()
     );
     tls.write_all(response.as_bytes()).ok()?;
