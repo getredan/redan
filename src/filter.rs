@@ -167,8 +167,9 @@ fn git_prefixes(git_dirs: &[String]) -> Vec<String> {
 /// covers everything below what it matches.
 ///
 /// In a git directory, git's own files are writable, unless a read-only pattern
-/// is built-in, is anchored or covers the whole directory. A pattern like `docs/`
-/// doesn't keep git from writing a branch with that name.
+/// is built-in, is anchored, starts with `**/.git/` or covers the whole
+/// directory. A pattern like `docs/` doesn't keep git from writing a branch with
+/// that name.
 pub struct Rules {
     hide: GlobSet,
     read_only: GlobSet,
@@ -362,7 +363,9 @@ impl Rules {
         for pattern in read_only {
             read_only_globs.extend(with_children(pattern));
             let anchored = !base_glob(pattern).starts_with("**/");
-            if anchored || BUILTIN_READ_ONLY.contains(&pattern.as_str()) {
+            let names_git = pattern.starts_with("**/.git/");
+            let built_in = BUILTIN_READ_ONLY.contains(&pattern.as_str());
+            if anchored || names_git || built_in {
                 read_only_in_git_globs.extend(with_children(pattern));
             }
             parent_globs.extend(parents_of(pattern));
@@ -1564,6 +1567,7 @@ mod tests {
             (".bare", ".bare/refs/heads/main"),
             ("*bare/", ".bare/refs/heads/main"),
             ("/.bare/refs/heads/main", ".bare/refs/heads/main"),
+            ("**/.git/refs/heads/main", "a/.git/refs/heads/main"),
         ] {
             let rules = rules_with_git(".bare", &[pattern]);
             assert!(rules.read_only(path), "{pattern}: {path}");
