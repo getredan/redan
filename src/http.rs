@@ -271,6 +271,13 @@ impl<'a> RequestHead<'a> {
         self.method == "HEAD"
     }
 
+    /// Whether the client waits for `100 Continue` before it sends the body.
+    #[must_use]
+    pub fn expects_continue(&self) -> bool {
+        self.values("expect")
+            .any(|value| value.eq_ignore_ascii_case(b"100-continue"))
+    }
+
     /// Whether the request asks for a protocol switch, like a WebSocket,
     /// whose framing the proxy can't scrub.
     #[must_use]

@@ -1045,6 +1045,9 @@ fn tls_connection_thread(
     server.sock.set_write_timeout(Some(GIVEN_UP_TIMEOUT))?;
 
     server.write_all(&head)?;
+    if accepted.expects_continue {
+        guest.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
     let body = BodyReader::new(body_start.chain(&mut guest), accepted.framing);
     match body::send_to_server(body, &mut server, &sni, secrets) {
         Ok(()) => {}
@@ -1491,6 +1494,8 @@ struct Accepted {
     framing: http::Framing,
     /// Whether it's a `HEAD` request.
     is_head: bool,
+    /// Whether the guest waits for `100 Continue` before it sends the body.
+    expects_continue: bool,
 }
 
 /// Every check a request passes before the proxy injects secrets into it and
@@ -1541,6 +1546,7 @@ fn screen(
         body_offset: head.body_offset(),
         framing,
         is_head: head.is_head(),
+        expects_continue: head.expects_continue(),
     })
 }
 
@@ -1894,6 +1900,7 @@ mod tests {
                 body_offset: head.len(),
                 framing,
                 is_head,
+                expects_continue: false,
             };
             let result = screen(request.as_bytes(), "api.example.com", true, &[]);
             assert_eq!(result, Ok(accepted), "{head}");
@@ -2259,8 +2266,32 @@ mod tests {
 
         let response = response.recv_timeout(Duration::from_secs(20)).unwrap();
         let response = response.unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.len() > 5_000_000, "{}", response.len());
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert_eq!(body.len(), 5_000_000);
+    }
+
+    #[test]
+    fn a_guest_that_asks_first_may_send_its_body() {
+        let upstream = start_upstream();
+        let mut guest = connect_guest(&upstream);
+
+        write!(
+            guest,
+            "{HEAD}Expect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+        )
+        .unwrap();
+        let mut interim = [0u8; 25];
+        guest.read_exact(&mut interim).unwrap();
+        assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        guest.write_all(b"hello").unwrap();
+        let response = std::io::read_to_string(&mut guest).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        let requests = upstream.requests();
+        assert_eq!(requests[0].body, b"hello");
+        // The server would answer it a second time.
+        assert!(!requests[0].head.contains("Expect"), "{requests:?}");
     }
 
     #[test]

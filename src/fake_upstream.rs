@@ -38,12 +38,12 @@ pub struct Request {
 /// the request's own head as the body, and keeps a record of each request.
 ///
 /// It sends a `Cookie` back as `Set-Cookie`, like a server that renews a
-/// session, and `100 Continue` with the same cookie first if the request
-/// expects that.
+/// session.
 ///
-/// Two paths are different: `/bytes/<n>` answers with `n` times an `x`, and
-/// `/too-large` answers with `413` right after the headers and hangs up, so
-/// the request never counts as a whole one.
+/// Three paths are different: `/bytes/<n>` answers with `n` times an `x`,
+/// `/continue` sends `100 Continue` with the same cookie before the response,
+/// and `/too-large` answers with `413` right after the headers and hangs up,
+/// so the request never counts as a whole one.
 pub struct FakeUpstream {
     addr: SocketAddr,
     hosts: Vec<String>,
@@ -211,7 +211,7 @@ fn serve(
         Some(line) => format!("Set-{line}\r\n"),
         None => String::new(),
     };
-    let interim = if head.contains("Expect: 100-continue\r\n") {
+    let interim = if path == "/continue" {
         format!("HTTP/1.1 100 Continue\r\n{cookie}\r\n")
     } else {
         String::new()

@@ -415,7 +415,8 @@ fn replace_values(
 /// Strips Accept-Encoding (forces uncompressed responses for scrubbing)
 /// and forces Connection: close (so upstream closes after the response,
 /// preventing keep-alive stalls on responses with no Content-Length or
-/// Transfer-Encoding).
+/// Transfer-Encoding). Strips Expect too, because the proxy answers that
+/// itself.
 ///
 /// Uses httparse for header parsing to handle RFC 7230 edge cases
 /// (obs-fold, case-insensitive names). The body is passed through
@@ -438,7 +439,9 @@ pub fn rewrite_request_headers(data: &[u8]) -> Vec<u8> {
 
     let mut has_connection = false;
     for header in req.headers.iter() {
-        if header.name.eq_ignore_ascii_case("accept-encoding") {
+        if header.name.eq_ignore_ascii_case("accept-encoding")
+            || header.name.eq_ignore_ascii_case("expect")
+        {
             continue;
         }
         if header.name.eq_ignore_ascii_case("connection") {

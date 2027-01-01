@@ -390,7 +390,7 @@ fn a_cookie_that_the_server_renews_keeps_working() {
         renewed() { sed -n 's/.*Set-Cookie: //p' /tmp/headers | tail -n 1; }
         get() { wget -S -O /dev/null "$@" 2> /tmp/headers; }
         get --header "Cookie: id=$TOKEN" https://api.fake.test/first
-        get --header "Cookie: $(renewed)" --header "Expect: 100-continue" https://api.fake.test/second
+        get --header "Cookie: $(renewed)" https://api.fake.test/continue
         cat /tmp/headers
         get --header "Cookie: $(renewed)" https://api.fake.test/third
     "#;
