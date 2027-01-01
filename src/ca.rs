@@ -245,7 +245,7 @@ mod tests {
     }
 
     /// Leaves are cached for the whole session, and a session can run for
-    /// days (`--timeout 0`).
+    /// days.
     #[test]
     fn leaf_stays_valid_for_as_long_as_the_ca() {
         let mut ca = MitmCa::generate().unwrap();

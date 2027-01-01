@@ -527,7 +527,13 @@ fn your_terminal_works_after_a_timeout_with_input_from_a_file() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     // 137 means that redan had to kill the VM.
-    for expected in ["guest runs", "status=137", " icanon", " echo "] {
+    for expected in [
+        "guest runs",
+        "redan ended the session after its time limit of 2 seconds",
+        "status=137",
+        " icanon",
+        " echo ",
+    ] {
         assert!(
             stdout.contains(expected),
             "no {expected:?}\n{}",

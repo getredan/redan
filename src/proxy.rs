@@ -123,6 +123,7 @@ pub struct ProxyConfig<'a> {
     pub host_sock: UnixStream,
     pub ca: Arc<Mutex<MitmCa>>,
     pub secrets: &'a [SecretBinding],
+    /// Zero means no limit.
     pub timeout: Duration,
     /// Set this to make [`run`] return while the guest is still running.
     pub stop: &'a AtomicBool,
@@ -154,16 +155,26 @@ struct Intercept {
     deny_git_push: bool,
 }
 
+/// How [`run`] ended.
+#[derive(Debug, Default)]
+pub struct Ended {
+    /// Whether it was the time limit.
+    pub timed_out: bool,
+    /// The hosts the guest reached, if `discover` is on.
+    pub discovered: Vec<String>,
+}
+
 /// Hosts observed during a discover-mode run.
 type DiscoveredHosts = Arc<Mutex<std::collections::BTreeSet<String>>>;
 
-/// Hosts discovered during a `--discover` run. Returned to the caller.
+/// Serve the guest's network until it exits, reaches the time limit or
+/// something asks the session to stop.
 #[expect(
     clippy::too_many_lines,
     reason = "event loop, splitting would obscure control flow"
 )]
 #[must_use]
-pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
+pub fn run(cfg: ProxyConfig<'_>) -> Ended {
     let ProxyConfig {
         host_sock,
         ca,
@@ -201,7 +212,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         Ok(device) => device,
         Err(e) => {
             log::error!("cannot set virtio-net socket to nonblocking mode: {e}");
-            return Vec::new();
+            return Ended::default();
         }
     };
     let config = Config::new(GATEWAY_MAC.into());
@@ -212,7 +223,7 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
     });
     if !gateway_addr_added {
         log::error!("cannot assign the gateway address to the proxy interface");
-        return Vec::new();
+        return Ended::default();
     }
 
     let mut sockets = SocketSet::new(vec![]);
@@ -268,10 +279,12 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         log::info!("proxy listening on :53 (dns), :80, :443");
     }
     let start = Instant::now();
+    let mut timed_out = false;
 
     loop {
         if !timeout.is_zero() && start.elapsed() > timeout {
-            log::info!("proxy timeout ({timeout:?}). Use --timeout 0 for no limit.");
+            log::info!("the session reached its time limit of {timeout:?}");
+            timed_out = true;
             break;
         }
         if stop.load(Ordering::Relaxed) {
@@ -420,11 +433,14 @@ pub fn run(cfg: ProxyConfig<'_>) -> Vec<String> {
         }
     }
 
-    // Return discovered hosts (empty if not in discover mode)
-    let Ok(hosts) = discovered.lock() else {
-        return Vec::new();
+    let discovered = match discovered.lock() {
+        Ok(hosts) => hosts.iter().cloned().collect(),
+        Err(_) => Vec::new(),
     };
-    hosts.iter().cloned().collect()
+    Ended {
+        timed_out,
+        discovered,
+    }
 }
 
 /// What kind of traffic a listener expects.

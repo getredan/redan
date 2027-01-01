@@ -351,10 +351,6 @@ struct Plan {
     warnings: Vec<String>,
 }
 
-/// How long a session runs when nothing says, in seconds. The help text for
-/// `--timeout` says the same.
-const DEFAULT_TIMEOUT_SECS: u64 = 3600;
-
 /// How old an image gets before a launch suggests `redan image update`.
 const STALE_IMAGE_DAYS: u64 = 30;
 
@@ -419,7 +415,7 @@ fn plan(
     let image_name = args.image_name.or_else(|| cfg.image.clone());
     let rootfs = args.rootfs.or_else(|| cfg.rootfs.clone());
     let command = args.command.or_else(|| cfg.command.clone());
-    let timeout = args.timeout.or(cfg.timeout).unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let timeout = args.timeout.or(cfg.timeout).unwrap_or(0);
     let interactive = args.interactive || cfg.interactive.unwrap_or(false);
     let log_destination = if let Some(path) = args.log_file {
         cmd::exec::LogDestination::File(path)
@@ -788,12 +784,12 @@ mod tests {
     }
 
     #[test]
-    fn a_session_without_a_timeout_runs_an_hour() {
+    fn a_session_has_no_time_limit_unless_you_set_one() {
         let request = plan(with_image("i"), ExecArgs::default(), facts(), images)
             .unwrap()
             .request;
 
-        assert_eq!(request.timeout_secs, 3600);
+        assert_eq!(request.timeout_secs, 0);
         assert!(request.command.starts_with("echo 'no command specified"));
     }
 

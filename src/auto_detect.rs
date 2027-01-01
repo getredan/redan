@@ -40,7 +40,6 @@ static TEST_AGENT: AgentDef = AgentDef {
     command: "/bin/sh",
     hosts: &[],
     interactive: false,
-    timeout_secs: 120,
     run_as: None,
     guest_env: &[],
     primary_env: "REDAN_TEST_AGENT_TOKEN",
@@ -69,7 +68,6 @@ static CLAUDE_CODE: AgentDef = AgentDef {
     // No telemetry or error-reporting hosts: `guest_env` turns those off.
     hosts: &["api.anthropic.com", "platform.claude.com"],
     interactive: true,
-    timeout_secs: 3600,
     run_as: Some("dev"),
     guest_env: &[
         ("HOME", "/home/dev"),
@@ -112,7 +110,6 @@ static PI: AgentDef = AgentDef {
     command: "pi",
     hosts: &["api.anthropic.com"],
     interactive: true,
-    timeout_secs: 3600,
     run_as: Some("dev"),
     guest_env: &[
         ("HOME", "/home/dev"),
@@ -143,7 +140,6 @@ static OPENCODE: AgentDef = AgentDef {
     command: "opencode",
     hosts: &["api.anthropic.com"],
     interactive: true,
-    timeout_secs: 3600,
     run_as: Some("dev"),
     guest_env: &[
         ("HOME", "/home/dev"),
@@ -180,7 +176,6 @@ pub struct AgentDef {
     /// Network hosts the agent needs to reach.
     pub hosts: &'static [&'static str],
     pub interactive: bool,
-    pub timeout_secs: u64,
     /// Run the user command as this OS user (via `runuser`).
     /// None means run as root (libkrun default).
     pub run_as: Option<&'static str>,
@@ -510,7 +505,6 @@ fn build_config(detected: &DetectedAgent) -> AutoDetected {
         image: Some(agent.image.into()),
         command: Some(agent.command.into()),
         interactive: Some(agent.interactive),
-        timeout: Some(agent.timeout_secs),
         ..Config::default()
     };
 
