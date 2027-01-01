@@ -73,7 +73,7 @@ pub(crate) fn exec(
     // 3. Neither → try auto-detect
     let base = if let Some((_, cfg, source)) = config_file {
         let named_hosts = if source == config::ConfigSource::User {
-            hosts_named_in(&cfg)
+            cfg.hosts()
         } else {
             Vec::new()
         };
@@ -88,7 +88,7 @@ pub(crate) fn exec(
             for msg in &auto.messages {
                 eprintln!("  {msg}");
             }
-            let named_hosts = hosts_named_in(&auto.config);
+            let named_hosts = auto.config.hosts();
             allow_git_remote_hosts(&mut auto, policy);
             Base {
                 agent: Some(auto.agent.to_string()),
@@ -145,16 +145,6 @@ impl Base {
             named_hosts: Vec::new(),
         }
     }
-}
-
-/// The hosts `cfg` names itself: its allowlist and the hosts its secrets are
-/// bound to.
-fn hosts_named_in(cfg: &config::Config) -> Vec<String> {
-    let mut hosts = cfg.network.allow.clone();
-    for spec in cfg.secret_specs() {
-        hosts.extend(cmd::exec::secret_spec_hosts(&spec));
-    }
-    hosts
 }
 
 /// Allow the hosts of the project's git remotes, so git push and pull work
@@ -307,20 +297,9 @@ fn claude_hosts(allowed: &[String], has_login_file: bool, dirs: &Dirs) -> Vec<St
     let mut claude = config::claude_allowed_domains(std::path::Path::new("."), Some(dirs.home()));
     if has_login_file {
         let yours = config::claude_allowed_domains(dirs.home(), None).hosts;
-        let mut left_out = claude.hosts;
-        left_out.retain(|host| {
-            !yours
-                .iter()
-                .chain(allowed)
-                .any(|known| redan::host::covers(known, host))
-        });
-        if !left_out.is_empty() {
-            claude.warnings.push(format!(
-                "not allowing {} from this project's Claude Code settings, since your login \
-                 file goes into the guest. Pass --allow-host for the ones you need",
-                left_out.join(", ")
-            ));
-        }
+        claude
+            .warnings
+            .extend(left_out_warning(&claude.hosts, &yours, allowed));
         claude.hosts = yours;
     }
     for warning in &claude.warnings {
@@ -333,6 +312,29 @@ fn claude_hosts(allowed: &[String], has_login_file: bool, dirs: &Dirs) -> Vec<St
         );
     }
     claude.hosts
+}
+
+/// A warning that names the hosts in `found` that neither `yours` nor
+/// `allowed` covers, or `None` if there are none.
+fn left_out_warning(found: &[String], yours: &[String], allowed: &[String]) -> Option<String> {
+    let mut left_out = found.to_vec();
+    left_out.retain(|host| {
+        !redan::host::any_covers(yours, host) && !redan::host::any_covers(allowed, host)
+    });
+    if left_out.is_empty() {
+        return None;
+    }
+    // The guest can fill the project's settings.
+    let more = left_out.len().saturating_sub(config::MAX_SKIP_WARNINGS);
+    left_out.truncate(config::MAX_SKIP_WARNINGS);
+    let mut hosts = left_out.join(", ");
+    if more > 0 {
+        hosts = format!("{hosts} and {more} more");
+    }
+    Some(format!(
+        "not allowing {hosts} from this project's Claude Code settings, since your login file \
+         goes into the guest. Pass --allow-host for the ones you need"
+    ))
 }
 
 /// An image as a launch finds it.
@@ -597,18 +599,20 @@ pub(crate) fn run(
     // so an untrusted config stops here cleanly instead of after a wall of
     // setup output. load_config refuses if the config needs trust it doesn't
     // have.
-    let login_file_hosts = if auto.stage_files.is_empty() {
-        None
+    let mut already_allowed = auto.config.network.allow.clone();
+    already_allowed.extend(auto.git_hosts.clone());
+    already_allowed.extend(args.allow_hosts.clone());
+    let project_config = if auto.stage_files.is_empty() {
+        cmd::trust::load_config(None, dirs)?
     } else {
-        Some(auto.config.network.allow.as_slice())
+        cmd::trust::load_config(Some(&already_allowed), dirs)?
     };
-    let project_config = cmd::trust::load_config(login_file_hosts, dirs)?;
 
     build_image_if_needed(&auto, dirs)?;
     for msg in &auto.messages {
         eprintln!("  {msg}");
     }
-    let mut named_hosts = hosts_named_in(&auto.config);
+    let mut named_hosts = auto.config.hosts();
     allow_git_remote_hosts(&mut auto, policy);
 
     // The agent profile is a set of defaults; a project redan.toml layers on
@@ -619,7 +623,7 @@ pub(crate) fn run(
         Some((path, project, source)) => {
             eprintln!("config: {}", path.display());
             if source == config::ConfigSource::User {
-                named_hosts.extend(hosts_named_in(&project));
+                named_hosts.extend(project.hosts());
             }
             config::overlay(auto.config, project)
         }
@@ -747,6 +751,31 @@ mod tests {
             Ok(_) => panic!("the plan went through"),
             Err(failure) => failure.to_string(),
         }
+    }
+
+    #[test]
+    fn left_out_warning_names_hosts_nobody_else_allows() {
+        let hosts = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+
+        let warning = left_out_warning(
+            &hosts(&["a.example", "api.b.example", "c.example"]),
+            &hosts(&["a.example"]),
+            &hosts(&["*.b.example"]),
+        );
+        assert!(
+            warning.unwrap().starts_with("not allowing c.example from"),
+            "only c.example is left out"
+        );
+
+        let many: Vec<String> = (0..8).map(|n| format!("h{n}.example")).collect();
+        assert!(
+            left_out_warning(&many, &[], &[])
+                .unwrap()
+                .contains("h4.example and 3 more from")
+        );
+        assert_eq!(left_out_warning(&many, &many, &[]), None);
     }
 
     #[test]

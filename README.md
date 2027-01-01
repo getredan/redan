@@ -109,6 +109,8 @@ The agent's home in the guest lasts from one session to the next in the
 same project, so onboarding and `claude --continue` work as on your
 machine. Each project and image gets its own directory under
 `~/.local/state/redan/homes/`, which starts as a copy of the image's home.
+Sessions that get a copy of your login file have a separate one, so the
+others can't read that file.
 Delete it to start over. Whatever the session changes in the guest outside
 that home and your mounts is gone when it ends.
 
@@ -355,8 +357,9 @@ trusted first:
 - mounting a path outside the project, or setting `rootfs`
 - forwarding a host-local port, or writing a host `audit_log` / `log_file`
 - turning the network allowlist off with `allow = ["*"]`
-- adding any host when redan copies your agent's login file into the guest,
-  which you can avoid with a token from `redan login`
+- adding a host that isn't allowed anyway, when redan copies your agent's
+  login file into the guest. You can avoid that with a token from
+  `redan login`
 
 When redan hits one of those and the config isn't trusted, it prints exactly
 what the config would be allowed to do and, in an interactive session, asks

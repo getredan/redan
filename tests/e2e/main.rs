@@ -898,6 +898,70 @@ fn redan_toml_hosts_need_trust_when_a_login_file_goes_into_the_guest() {
     );
 }
 
+/// Trust counts for every later session, so what redan shows you includes the
+/// hosts a login file could go to, even when this session has none.
+#[test]
+fn the_trust_prompt_names_hosts_even_without_a_login_file() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write(
+        "project/redan.toml",
+        "image = \"test\"\n[network]\nallow = [\"example.com\"]\nforward = [\"5432\"]\n",
+    );
+
+    let refused = sandbox.redan(&["exec"], &[]);
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused.status.code() == Some(1)
+            && stderr.contains("forward port 5432")
+            && stderr.contains("let the guest reach example.com"),
+        "{}",
+        sandbox.explain(&refused)
+    );
+}
+
+/// A host you allow on the command line and the hosts of your git remotes
+/// are reachable anyway, so a `redan.toml` that lists them needs no trust. A
+/// submodule's URL comes with the repo and allows nothing.
+#[test]
+fn hosts_you_chose_need_no_trust_next_to_a_login_file() {
+    let sandbox = Sandbox::new("test");
+    sandbox.git(&["init", "-q"]);
+    sandbox.git(&["remote", "add", "origin", "https://git.example/repo.git"]);
+    sandbox.git(&[
+        "config",
+        "submodule.lib.url",
+        "https://submodule.example/lib.git",
+    ]);
+    sandbox.write(
+        "project/redan.toml",
+        "[network]\nallow = [\"git.example\", \"example.com\"]\n",
+    );
+    sandbox.write("home/.redan-test-agent/token", "fake-login");
+
+    let out = sandbox.redan(
+        &[
+            "run",
+            "test",
+            "--timeout",
+            "60",
+            "--allow-host",
+            "example.com",
+            "--",
+            "-c",
+            PRINT_HOSTS,
+        ],
+        &[],
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("git.example") && !stdout.contains("submodule.example"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
+
 /// The `allowedDomains` in a project's Claude Code settings come with the
 /// repo and nobody asked you about them, so they're left out when a login
 /// file goes into the guest. The ones in your own settings count.

@@ -67,7 +67,9 @@ pub fn find(cwd: &Path, home: Option<&Path>) -> Result<Project, String> {
 /// The remotes of the checkout at `dir`, normalized.
 fn remotes_of(dir: &Path) -> Result<Vec<String>, String> {
     let mut remotes = Vec::new();
-    for url in remote_urls(dir)? {
+    let mut urls = remote_urls(dir)?;
+    urls.extend(submodule_urls(dir));
+    for url in urls {
         let Some(remote) = normalize_remote(&url) else {
             // The URL can hold a token, so the message names the checkout.
             return Err(format!(
@@ -83,8 +85,7 @@ fn remotes_of(dir: &Path) -> Result<Vec<String>, String> {
 /// Every URL git would fetch from or push to for `toplevel`.
 ///
 /// That's each remote's fetch and push URLs as `git remote get-url` expands
-/// them, so an `insteadOf` shortcut can't hide the real host, and the URL of
-/// every submodule that's been initialized, whose files are in the checkout.
+/// them, so an `insteadOf` shortcut can't hide the real host.
 ///
 /// # Errors
 ///
@@ -102,19 +103,24 @@ pub fn remote_urls(toplevel: &Path) -> Result<Vec<String>, String> {
             urls.extend(git::text(toplevel, &args)?.lines().map(str::to_string));
         }
     }
+    Ok(urls)
+}
+
+/// The URL of every submodule of `toplevel` that's been initialized, whose
+/// files are in the checkout. Git takes it from the repo's `.gitmodules`.
+fn submodule_urls(toplevel: &Path) -> Vec<String> {
     let submodules = git::text(
         toplevel,
         &["config", "--local", "--get-regexp", r"^submodule\..*\.url$"],
     )
     .unwrap_or_default();
+    let mut urls = Vec::new();
     for line in submodules.lines() {
         if let Some((_, url)) = line.split_once(' ') {
             urls.push(url.trim().to_string());
         }
     }
-    urls.sort();
-    urls.dedup();
-    Ok(urls)
+    urls
 }
 
 /// The other checkouts under a toplevel.

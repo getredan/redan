@@ -75,6 +75,12 @@ pub fn covers(ceiling: &str, entry: &str) -> bool {
     matches(ceiling, name)
 }
 
+/// Whether one of the patterns in `allowed` [`covers`] the entry `entry`.
+#[must_use]
+pub fn any_covers(allowed: &[String], entry: &str) -> bool {
+    allowed.iter().any(|ceiling| covers(ceiling, entry))
+}
+
 /// Why `entry` can't go on the allowlist, or `None` if it can.
 ///
 /// Only [`ALL`] turns the allowlist off, and `trust::analyze` gates that one.

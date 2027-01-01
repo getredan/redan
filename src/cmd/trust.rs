@@ -22,9 +22,10 @@ use crate::cmd::Failure;
 /// a `redan.toml` you can see should be used or refused, not quietly
 /// replaced by something else.
 ///
-/// `login_file_hosts` is for [`trust::analyze`].
+/// `already_allowed` is `None` when no login file goes into the guest, see
+/// [`trust::analyze`].
 pub(crate) fn load_config(
-    login_file_hosts: Option<&[String]>,
+    already_allowed: Option<&[String]>,
     dirs: &Dirs,
 ) -> Result<Option<(PathBuf, config::Config, ConfigSource)>, Failure> {
     let Some(config::DiscoveredConfig {
@@ -42,11 +43,15 @@ pub(crate) fn load_config(
         return Ok(Some((path, config, source)));
     }
 
-    let caps = trust::analyze(&config, trust::config_dir(&path), login_file_hosts);
+    let needs_trust =
+        !trust::analyze(&config, trust::config_dir(&path), already_allowed).is_empty();
+    // Trust counts for every later session, so this shows all hosts, as if
+    // the guest gets a login file.
+    let caps = trust::analyze(&config, trust::config_dir(&path), Some(&[]));
     let already_trusted = trust::is_trusted(&path, content.as_bytes(), dirs);
     let interactive = redan::terminal::stdin_is_tty();
 
-    match trust::decide(!caps.is_empty(), already_trusted, interactive) {
+    match trust::decide(needs_trust, already_trusted, interactive) {
         Decision::Load => Ok(Some((path, config, source))),
         Decision::Prompt => {
             print_capabilities(&path, &caps);
@@ -82,8 +87,8 @@ pub(crate) fn trust_cmd(path_arg: Option<&str>, dirs: &Dirs) -> Result<(), Failu
     let cfg: config::Config = toml::from_str(&content)
         .map_err(|e| Failure::from(format!("error: failed to parse {}: {e}", path.display())))?;
 
-    // Trust counts for every agent you run here, so this lists the hosts as
-    // if one of them gets its login file.
+    // Trust counts for every later session, so this shows all hosts, as if
+    // the guest gets a login file.
     let caps = trust::analyze(&cfg, trust::config_dir(&path), Some(&[]));
     if caps.is_empty() {
         eprintln!(
