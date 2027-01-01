@@ -1068,8 +1068,8 @@ fn tls_connection_thread(
                     } else {
                         header_buf.extend_from_slice(&upstream_buf[..n]);
                         while let Some(end) = http::interim_response_end(&header_buf) {
-                            let (interim, _) =
-                                crate::secret::scrub(&header_buf[..end], &sni, secrets);
+                            let interim =
+                                scrub_headers(&header_buf[..end], &sni, secrets, audit_log);
                             tls.write_all(&interim)?;
                             header_buf.drain(..end);
                         }
@@ -1099,20 +1099,7 @@ fn tls_connection_thread(
                                 );
                             }
 
-                            let (scrubbed, scrub_count) =
-                                crate::secret::scrub(&headers, &sni, secrets);
-                            if scrub_count > 0 {
-                                log::info!("HEADERS SCRUBBED: {scrub_count} value(s)");
-                                audit(
-                                    audit_log,
-                                    "scrub",
-                                    &[
-                                        ("host", &sni),
-                                        ("count", &scrub_count.to_string()),
-                                        ("location", "headers"),
-                                    ],
-                                );
-                            }
+                            let scrubbed = scrub_headers(&headers, &sni, secrets, audit_log);
                             let rewritten = rewrite_connection_close(&scrubbed);
                             tls.write_all(&rewritten)?;
                             headers_sent = true;
@@ -1158,7 +1145,7 @@ fn tls_connection_thread(
                 }
             }
             if !headers_sent && !header_buf.is_empty() {
-                let (scrubbed, _) = crate::secret::scrub(&header_buf, &sni, secrets);
+                let scrubbed = scrub_headers(&header_buf, &sni, secrets, audit_log);
                 let rewritten = rewrite_connection_close(&scrubbed);
                 tls.write_all(&rewritten)?;
             }
@@ -1338,6 +1325,30 @@ fn tcp_forward_thread(
     log::info!("TCP forward: disconnected from 127.0.0.1:{host_port}");
 
     Ok(())
+}
+
+/// Put placeholders back into a block of response headers, and record it in
+/// the audit log when there was a secret to replace.
+fn scrub_headers(
+    headers: &[u8],
+    hostname: &str,
+    secrets: &[SecretBinding],
+    audit_log: &AuditLog,
+) -> Vec<u8> {
+    let (scrubbed, scrub_count) = crate::secret::scrub(headers, hostname, secrets);
+    if scrub_count > 0 {
+        log::info!("HEADERS SCRUBBED: {scrub_count} value(s)");
+        audit(
+            audit_log,
+            "scrub",
+            &[
+                ("host", hostname),
+                ("count", &scrub_count.to_string()),
+                ("location", "headers"),
+            ],
+        );
+    }
+    scrubbed
 }
 
 /// Write a body chunk with secret scrubbing. Maintains an overlap
