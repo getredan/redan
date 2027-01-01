@@ -4,6 +4,9 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+/// How long an upstream server may take for each step of the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Shared TLS client config with system root certificates.
 /// Built once, reused for all upstream connections.
 static UPSTREAM_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
@@ -12,7 +15,7 @@ static UPSTREAM_TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(
     Arc::new(client_config(root_store))
 });
 
-fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
+pub(crate) fn client_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
     crate::ensure_crypto_provider();
     let mut config = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
@@ -122,8 +125,7 @@ impl Upstream {
     }
 }
 
-/// Connect to an upstream server over TLS, returning the TCP stream and
-/// rustls client connection.
+/// Connect to an upstream server over TLS and finish the handshake.
 ///
 /// # Errors
 ///
@@ -132,13 +134,14 @@ impl Upstream {
 /// refused, or if `hostname` is not a valid TLS server name. Returns a
 /// `PermissionDenied` I/O error ("blocked connection to private IP") if the
 /// address is private or reserved and `allow_private` is false. A rustls
-/// error is returned if the client connection cannot be set up.
+/// error is returned if the client connection cannot be set up, and an I/O
+/// error if the handshake fails.
 pub fn connect_upstream(
     hostname: &str,
     port: u16,
     allow_private: bool,
     upstream: &Upstream,
-) -> Result<(TcpStream, rustls::ClientConnection), crate::error::Error> {
+) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, crate::error::Error> {
     use std::net::ToSocketAddrs;
 
     let addr = match upstream.addresses.get(&hostname.to_ascii_lowercase()) {
@@ -170,16 +173,23 @@ pub fn connect_upstream(
         .into());
     }
 
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
-    stream.set_nonblocking(false)?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    // A request is several small writes, and each would wait for the server to
+    // confirm the one before.
+    stream.set_nodelay(true)?;
 
     let server_name = hostname
         .to_owned()
         .try_into()
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let tls_conn = rustls::ClientConnection::new(Arc::clone(&upstream.client_config), server_name)?;
+    let mut conn = rustls::ClientConnection::new(Arc::clone(&upstream.client_config), server_name)?;
+    while conn.is_handshaking() {
+        conn.complete_io(&mut stream)?;
+    }
 
-    Ok((stream, tls_conn))
+    Ok(rustls::StreamOwned::new(conn, stream))
 }
 
 /// Returns true if the IP is in a private, loopback, or link-local range.

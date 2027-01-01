@@ -1,8 +1,9 @@
-//! HTTP/1.1 request heads as the proxy reads them from the guest.
+//! HTTP/1.1 heads: the first line and the headers of requests and responses.
 //!
 //! The proxy parses a request once into a [`RequestHead`] and asks it every
 //! question it refuses requests on, so the checks can't disagree about what
-//! the request says. Everything here works on bytes, no I/O.
+//! the request says. [`ResponseHead`] is the same for responses. Everything
+//! here works on bytes, no I/O.
 
 /// The most headers a request may have. `httparse` needs a fixed array, and
 /// 128 is far above what a real client sends. A request with more is refused
@@ -18,21 +19,100 @@ pub fn header_end(data: &[u8]) -> Option<usize> {
         .map(|p| p + 4)
 }
 
-/// The offset just past an interim response like `100 Continue` or `103 Early
-/// Hints` at the start of `data`, or `None` if there isn't a complete one. The
-/// actual response follows after it.
-#[must_use]
-pub fn interim_response_end(data: &[u8]) -> Option<usize> {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut response = httparse::Response::new(&mut headers);
-    let Ok(httparse::Status::Complete(end)) = response.parse(data) else {
-        return None;
-    };
-    if matches!(response.code, Some(100..=199)) {
-        Some(end)
-    } else {
-        None
+/// The head of a response: its status and headers, and where its body starts.
+pub struct ResponseHead<'a> {
+    /// The status code, or `None` if the head can't be read.
+    code: Option<u16>,
+    headers: Vec<httparse::Header<'a>>,
+    body_offset: usize,
+}
+
+impl<'a> ResponseHead<'a> {
+    /// Parse the head at the start of `data`, or `None` if it isn't complete
+    /// yet.
+    ///
+    /// A head that can't be read ends at the blank line. It goes to the guest
+    /// with everything that follows, and the guest can judge for itself what
+    /// to make of it.
+    #[must_use]
+    pub fn parse(data: &'a [u8]) -> Option<Self> {
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let mut response = httparse::Response::new(&mut headers);
+        match response.parse(data) {
+            Ok(httparse::Status::Complete(body_offset)) => Some(Self {
+                code: response.code,
+                headers: response.headers.to_vec(),
+                body_offset,
+            }),
+            Ok(httparse::Status::Partial) => None,
+            Err(_) => Some(Self {
+                code: None,
+                headers: Vec::new(),
+                body_offset: header_end(data)?,
+            }),
+        }
     }
+
+    /// Where the body starts, just past the blank line after the headers.
+    #[must_use]
+    pub const fn body_offset(&self) -> usize {
+        self.body_offset
+    }
+
+    /// Whether this is an interim response like `100 Continue` or `103 Early
+    /// Hints`. The actual response follows after it.
+    #[must_use]
+    pub const fn is_interim(&self) -> bool {
+        matches!(self.code, Some(100..=199))
+    }
+
+    /// Whether the body is compressed, so nobody finds a secret in it.
+    #[must_use]
+    pub fn is_compressed(&self) -> bool {
+        values(&self.headers, "content-encoding")
+            .any(|coding| !coding.trim_ascii().eq_ignore_ascii_case(b"identity"))
+    }
+
+    /// How the body is delimited. `to_head` says whether this answers a
+    /// `HEAD` request, which never gets a body.
+    #[must_use]
+    pub fn framing(&self, to_head: bool) -> Framing {
+        let Some(code) = self.code else {
+            return Framing::UntilClose;
+        };
+        if to_head || matches!(code, 204 | 304) {
+            return Framing::Length(0);
+        }
+        // It wins over a length, and chunks are always the last coding.
+        if let Some(coding) = values(&self.headers, "transfer-encoding").last() {
+            if coding.to_ascii_lowercase().ends_with(b"chunked") {
+                return Framing::Chunked;
+            }
+            return Framing::UntilClose;
+        }
+        let length = values(&self.headers, "content-length").next();
+        match length.and_then(parse_length) {
+            Some(length) => Framing::Length(length),
+            None => Framing::UntilClose,
+        }
+    }
+}
+
+/// The values of every header called `name`, ignoring case.
+fn values<'a>(headers: &[httparse::Header<'a>], name: &str) -> impl Iterator<Item = &'a [u8]> {
+    headers
+        .iter()
+        .filter(move |header| header.name.eq_ignore_ascii_case(name))
+        .map(|header| header.value)
+}
+
+/// The number in a `Content-Length`, or `None` if it isn't one.
+fn parse_length(value: &[u8]) -> Option<u64> {
+    // `parse` would also take a leading plus sign.
+    if !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(value).ok()?.parse().ok()
 }
 
 /// The first line of `data` for a log line, with control characters
@@ -69,17 +149,6 @@ pub fn basic_token(value: &[u8]) -> Option<&str> {
     Some(token.trim())
 }
 
-/// How far a request has arrived.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Progress {
-    /// The head and the whole body are there.
-    Complete,
-    /// More bytes are needed.
-    Partial,
-    /// The request can't be read: too many headers or not HTTP/1.1.
-    Invalid(Invalid),
-}
-
 /// Why a request can't be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Invalid {
@@ -89,20 +158,24 @@ pub enum Invalid {
     Malformed,
 }
 
-/// Whether `data` holds a complete request, with `max_body` the largest
-/// `Content-Length` the caller reads.
-#[must_use]
-pub fn progress(data: &[u8], max_body: usize) -> Progress {
-    let head = match RequestHead::parse(data) {
-        Ok(Some(head)) => head,
-        Ok(None) => return Progress::Partial,
-        Err(invalid) => return Progress::Invalid(invalid),
-    };
-    match head.content_length() {
-        Some(length) if length > max_body => Progress::Partial,
-        Some(length) if data.len().saturating_sub(head.body_offset) < length => Progress::Partial,
-        _ => Progress::Complete,
-    }
+/// How the body of a request or a response is delimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// This many bytes.
+    Length(u64),
+    /// Chunks, each with its own size in front.
+    Chunked,
+    /// Everything until the connection ends. Only responses can do that.
+    UntilClose,
+}
+
+/// Why the end of a request's body can't be found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnclearBody {
+    /// The length isn't a number, or the headers give more than one answer.
+    Length,
+    /// A `Transfer-Encoding` other than `chunked`.
+    Coding,
 }
 
 /// The head of a request: its line and headers, and where its body starts.
@@ -144,18 +217,45 @@ impl<'a> RequestHead<'a> {
 
     /// The values of every header called `name`, ignoring case.
     pub fn values(&self, name: &'a str) -> impl Iterator<Item = &'a [u8]> + '_ {
-        self.headers
-            .iter()
-            .filter(move |header| header.name.eq_ignore_ascii_case(name))
-            .map(|header| header.value)
+        values(&self.headers, name)
     }
 
-    /// The first `Content-Length`, if there's one that parses.
+    /// Where the body starts, just past the blank line after the headers.
     #[must_use]
-    pub fn content_length(&self) -> Option<usize> {
-        let value = self.values("content-length").next()?;
-        let value = std::str::from_utf8(value).ok()?;
-        value.trim().parse().ok()
+    pub const fn body_offset(&self) -> usize {
+        self.body_offset
+    }
+
+    /// How the body is delimited.
+    ///
+    /// # Errors
+    ///
+    /// Returns why that's unclear. The server could then read another body
+    /// than the proxy does, so
+    /// [RFC 9112, section 6.3](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)
+    /// says to refuse the request.
+    pub fn framing(&self) -> Result<Framing, UnclearBody> {
+        let mut lengths = self.values("content-length");
+        let length = lengths.next();
+        let mut codings = self.values("transfer-encoding");
+        if let Some(coding) = codings.next() {
+            if length.is_some() {
+                return Err(UnclearBody::Length);
+            }
+            if codings.next().is_some() || !coding.eq_ignore_ascii_case(b"chunked") {
+                return Err(UnclearBody::Coding);
+            }
+            return Ok(Framing::Chunked);
+        }
+
+        let Some(length) = length else {
+            return Ok(Framing::Length(0));
+        };
+        if lengths.any(|other| other != length) {
+            return Err(UnclearBody::Length);
+        }
+        let length = parse_length(length).ok_or(UnclearBody::Length)?;
+        Ok(Framing::Length(length))
     }
 
     /// Whether the method is `CONNECT`. Past TLS termination it makes no
@@ -165,6 +265,12 @@ impl<'a> RequestHead<'a> {
         self.method.eq_ignore_ascii_case("CONNECT")
     }
 
+    /// Whether the method is `HEAD`, so the response has no body.
+    #[must_use]
+    pub fn is_head(&self) -> bool {
+        self.method == "HEAD"
+    }
+
     /// Whether the request asks for a protocol switch, like a WebSocket,
     /// whose framing the proxy can't scrub.
     #[must_use]
@@ -172,72 +278,26 @@ impl<'a> RequestHead<'a> {
         self.values("upgrade").next().is_some()
     }
 
-    /// Whether two `Content-Length` headers disagree, which
-    /// [RFC 9112, section 6.3](https://www.rfc-editor.org/rfc/rfc9112#section-6.3)
-    /// says to refuse, since the two ends could read different bodies.
+    /// Whether the request names `sni` and no other host. A secret is
+    /// injected for the SNI, so the target has to be a path (a full URL can
+    /// name another host), and there has to be exactly one `Host` naming
+    /// `sni`, alone or with `:443`.
     #[must_use]
-    pub fn has_conflicting_lengths(&self) -> bool {
-        let mut lengths = self.values("content-length");
-        let Some(first) = lengths.next() else {
-            return false;
-        };
-        lengths.any(|other| other != first)
-    }
-
-    /// Whether the body is chunked. The proxy reads a request up to its
-    /// `Content-Length`, so a chunked body would be cut short.
-    #[must_use]
-    pub fn is_chunked(&self) -> bool {
-        self.values("transfer-encoding").any(|value| {
-            String::from_utf8_lossy(value)
-                .to_ascii_lowercase()
-                .contains("chunked")
-        })
-    }
-
-    /// Whether this is one request for `sni` and nothing else, with `total`
-    /// the number of bytes read. A secret is injected for the SNI, so the
-    /// target has to be a path (a full URL can name another host), there has
-    /// to be exactly one `Host` naming `sni`, alone or with `:443`, and no
-    /// second request may follow the body, since only this one is checked.
-    ///
-    /// # Errors
-    ///
-    /// Returns what's wrong with the request when it isn't.
-    pub fn check_addressed_to(&self, sni: &str, total: usize) -> Result<(), Misaddressed> {
+    pub fn is_addressed_to(&self, sni: &str) -> bool {
         if !self.target.starts_with('/') {
-            return Err(Misaddressed::OtherHost);
+            return false;
         }
         let mut hosts = self.values("host");
         let Some(host) = hosts.next() else {
-            return Err(Misaddressed::OtherHost);
+            return false;
         };
         if hosts.next().is_some() {
-            return Err(Misaddressed::OtherHost);
+            return false;
         }
         let host_without_port = host.strip_suffix(b":443").unwrap_or(host);
-        if !host.eq_ignore_ascii_case(sni.as_bytes())
-            && !host_without_port.eq_ignore_ascii_case(sni.as_bytes())
-        {
-            return Err(Misaddressed::OtherHost);
-        }
-        let end = self
-            .body_offset
-            .saturating_add(self.content_length().unwrap_or(0));
-        if total > end {
-            return Err(Misaddressed::Pipelined);
-        }
-        Ok(())
+        host.eq_ignore_ascii_case(sni.as_bytes())
+            || host_without_port.eq_ignore_ascii_case(sni.as_bytes())
     }
-}
-
-/// Why a request isn't addressed to the host it's sent to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Misaddressed {
-    /// Its target or `Host` names another host, or it has no single `Host`.
-    OtherHost,
-    /// A second request follows it.
-    Pipelined,
 }
 
 /// A response with `status` (like `403 Forbidden`) that closes the
@@ -269,36 +329,28 @@ mod tests {
         let response = "HTTP/1.1 200 OK\r\n\r\n";
 
         let both = format!("{hints}{response}");
-        assert_eq!(interim_response_end(both.as_bytes()), Some(hints.len()));
-        assert_eq!(interim_response_end(response.as_bytes()), None);
-        assert_eq!(interim_response_end(b"HTTP/1.1 100 Continue\r\n"), None);
+        let first = ResponseHead::parse(both.as_bytes()).unwrap();
+        assert!(first.is_interim());
+        assert_eq!(first.body_offset(), hints.len());
+        assert!(
+            !ResponseHead::parse(response.as_bytes())
+                .unwrap()
+                .is_interim()
+        );
+        assert!(ResponseHead::parse(b"HTTP/1.1 100 Continue\r\n").is_none());
     }
 
     #[test]
-    fn a_request_is_complete_once_its_body_is_there() {
-        let max = 1024;
-        assert_eq!(
-            progress(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n", max),
-            Progress::Complete
-        );
-        assert_eq!(
-            progress(
-                b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello",
-                max
-            ),
-            Progress::Complete
-        );
-        assert_eq!(
-            progress(
-                b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nhello",
-                max
-            ),
-            Progress::Partial
-        );
-        assert_eq!(
-            progress(b"GET / HTTP/1.1\r\nHost: h\r\n", max),
-            Progress::Partial
-        );
+    fn a_compressed_response_says_so() {
+        for (header, compressed) in [
+            ("Content-Encoding: gzip", true),
+            ("Content-Encoding: identity", false),
+            ("Content-Type: text/plain", false),
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\n");
+            let head = ResponseHead::parse(response.as_bytes()).unwrap();
+            assert_eq!(head.is_compressed(), compressed, "{header}");
+        }
     }
 
     #[test]
@@ -307,16 +359,16 @@ mod tests {
         let request = format!("GET / HTTP/1.1\r\n{headers}");
 
         assert_eq!(
-            progress(request.as_bytes(), 1024),
-            Progress::Invalid(Invalid::TooManyHeaders)
+            RequestHead::parse(request.as_bytes()).err(),
+            Some(Invalid::TooManyHeaders)
         );
     }
 
     #[test]
     fn a_request_that_is_not_http_is_invalid() {
         assert_eq!(
-            progress(b"\x16\x03\x01 not http\r\n\r\n", 1024),
-            Progress::Invalid(Invalid::Malformed)
+            RequestHead::parse(b"\x16\x03\x01 not http\r\n\r\n").err(),
+            Some(Invalid::Malformed)
         );
     }
 
@@ -325,7 +377,7 @@ mod tests {
         let head = head("GET / HTTP/1.1\r\nUpgrade: websocket\r\nCONTENT-length: 7\r\n\r\n");
 
         assert!(head.has_upgrade());
-        assert_eq!(head.content_length(), Some(7));
+        assert_eq!(head.framing(), Ok(Framing::Length(7)));
     }
 
     #[test]
@@ -336,22 +388,88 @@ mod tests {
     }
 
     #[test]
-    fn only_disagreeing_content_lengths_conflict() {
-        assert!(
-            head("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n")
-                .has_conflicting_lengths()
-        );
-        assert!(
-            !head("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n")
-                .has_conflicting_lengths()
-        );
-        assert!(!head("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\n").has_conflicting_lengths());
+    fn the_headers_say_how_long_the_body_is() {
+        for (headers, framing) in [
+            ("", Ok(Framing::Length(0))),
+            ("Content-Length: 5\r\n", Ok(Framing::Length(5))),
+            (
+                "Content-Length: 5\r\nContent-Length: 5\r\n",
+                Ok(Framing::Length(5)),
+            ),
+            ("Transfer-Encoding: Chunked\r\n", Ok(Framing::Chunked)),
+            (
+                "Content-Length: 5\r\nContent-Length: 10\r\n",
+                Err(UnclearBody::Length),
+            ),
+            ("Content-Length: +5\r\n", Err(UnclearBody::Length)),
+            ("Content-Length: five\r\n", Err(UnclearBody::Length)),
+            ("Content-Length:\r\n", Err(UnclearBody::Length)),
+            (
+                "Content-Length: 99999999999999999999\r\n",
+                Err(UnclearBody::Length),
+            ),
+            (
+                "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+                Err(UnclearBody::Length),
+            ),
+            ("Transfer-Encoding: gzip\r\n", Err(UnclearBody::Coding)),
+            (
+                "Transfer-Encoding: gzip, chunked\r\n",
+                Err(UnclearBody::Coding),
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n",
+                Err(UnclearBody::Coding),
+            ),
+        ] {
+            let request = format!("POST / HTTP/1.1\r\n{headers}\r\n");
+            assert_eq!(head(&request).framing(), framing, "{headers}");
+        }
     }
 
     #[test]
-    fn chunked_is_found_among_other_codings() {
-        assert!(head("POST / HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n").is_chunked());
-        assert!(!head("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n").is_chunked());
+    fn a_response_says_where_its_body_ends() {
+        for (head, to_head, framing) in [
+            ("200 OK\r\nContent-Length: 5\r\n", false, Framing::Length(5)),
+            ("200 OK\r\nContent-Length: 5\r\n", true, Framing::Length(0)),
+            (
+                "304 Not Modified\r\nContent-Length: 5\r\n",
+                false,
+                Framing::Length(0),
+            ),
+            (
+                "200 OK\r\nTransfer-Encoding: chunked\r\n",
+                false,
+                Framing::Chunked,
+            ),
+            (
+                "200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: gzip, Chunked\r\n",
+                false,
+                Framing::Chunked,
+            ),
+            (
+                "200 OK\r\nTransfer-Encoding: gzip\r\n",
+                false,
+                Framing::UntilClose,
+            ),
+            (
+                "200 OK\r\nContent-Length: five\r\n",
+                false,
+                Framing::UntilClose,
+            ),
+            ("200 OK\nServer: old\n", false, Framing::UntilClose),
+            ("200 OK\r\nNot a header\r\n", false, Framing::UntilClose),
+        ] {
+            let line_break = if head.contains('\r') { "\r\n" } else { "\n" };
+            let head = format!("HTTP/1.1 {head}");
+            assert!(ResponseHead::parse(head.as_bytes()).is_none(), "{head}");
+
+            let complete = format!("{head}{line_break}");
+            let response = format!("{complete}body");
+            let parsed = ResponseHead::parse(response.as_bytes()).unwrap();
+            assert_eq!(parsed.body_offset(), complete.len(), "{head}");
+            assert_eq!(parsed.framing(to_head), framing, "{head}");
+        }
     }
 
     #[test]
@@ -361,9 +479,8 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: API.Example.com:443\r\n\r\n",
             "POST /v1 HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 5\r\n\r\nhello",
         ] {
-            assert_eq!(
-                head(request).check_addressed_to("api.example.com", request.len()),
-                Ok(()),
+            assert!(
+                head(request).is_addressed_to("api.example.com"),
                 "{request}"
             );
         }
@@ -381,23 +498,11 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: api.example.com:x@other.example\r\n\r\n",
             "GET https://other.example/ HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
         ] {
-            assert_eq!(
-                head(request).check_addressed_to("api.example.com", request.len()),
-                Err(Misaddressed::OtherHost),
+            assert!(
+                !head(request).is_addressed_to("api.example.com"),
                 "{request}"
             );
         }
-    }
-
-    #[test]
-    fn a_second_request_after_the_first_is_pipelined() {
-        let request = "GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n\
-                       GET / HTTP/1.1\r\nHost: other.example\r\n\r\n";
-
-        assert_eq!(
-            head(request).check_addressed_to("api.example.com", request.len()),
-            Err(Misaddressed::Pipelined)
-        );
     }
 
     #[test]

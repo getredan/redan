@@ -433,6 +433,46 @@ fn a_cookie_that_the_server_renews_keeps_working() {
     assert_eq!(scrubbed, 4, "{}", sandbox.explain(&out));
 }
 
+/// Uploads and downloads stream through, so their size doesn't matter. A
+/// server can also refuse an upload after its headers, and the guest's `wget`
+/// doesn't hang then because nobody reads the rest.
+#[test]
+fn transfers_of_any_size_get_through() {
+    let sandbox = Sandbox::new("test");
+    let upstream = FakeUpstream::start(&["api.fake.test"]).unwrap();
+    let env = upstream.env(&sandbox.path("home")).unwrap();
+    let script = r"
+        yes | head -c 20000000 > /tmp/large
+        wget -q -O /dev/null --post-file /tmp/large https://api.fake.test/too-large
+        wget -q -O /dev/null --post-file /tmp/large https://api.fake.test/up && echo uploaded
+        wget -q -O - https://api.fake.test/bytes/30000000 | wc -c
+    ";
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--timeout",
+            "120",
+            "--allow-host",
+            "api.fake.test",
+            "-c",
+            script,
+        ],
+        &env,
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("uploaded\n30000000\n"),
+        "{}",
+        sandbox.explain(&out)
+    );
+    let uploads = upstream.requests_for("api.fake.test");
+    assert_eq!(uploads[0].body.len(), 20_000_000);
+}
+
 /// `redan login` stores the token you type without echoing it, and an agent
 /// session started without the env var injects it from there.
 #[test]

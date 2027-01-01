@@ -85,6 +85,7 @@ internet (only allowed hosts)
 | Module | What |
 |--------|------|
 | `audit.rs` | Session audit log: JSON lines from the proxy and the project filter |
+| `body.rs` | Bodies of requests and responses, streamed through the proxy |
 | `ca.rs` | Ephemeral MITM CA, per-hostname leaf certs |
 | `config.rs` | `redan.toml` parsing: `[secrets]`, `[network]`, `[mount]`, `[env]` |
 | `dirs.rs` | Where redan keeps its files, read from the environment once in `main` |
@@ -94,7 +95,7 @@ internet (only allowed hosts)
 | `ffi.rs` | libkrun FFI bindings |
 | `git.rs` | Host git: running it, and the files that decide what it runs |
 | `host.rs` | Hostnames and allowlist patterns: what a name is and how patterns match |
-| `http.rs` | HTTP/1.1 request heads, parsed once for every check the proxy refuses requests on |
+| `http.rs` | HTTP/1.1 heads of requests and responses, each parsed once for everything the proxy asks about it |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
 | `net.rs` | smoltcp Device for virtio-net socket |
 | `provider.rs` | Secret providers (literal, env, stored credentials from `redan login`, Vault KV v2) |

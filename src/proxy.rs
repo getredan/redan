@@ -9,13 +9,14 @@
 ///
 /// The smoltcp poll loop handles L3/L4: IP routing, TCP state, DNS.
 /// Each TLS connection spawns a thread that owns the full pipeline:
-/// TLS handshake (via rustls `StreamOwned`) -> HTTP parsing -> upstream
-/// relay -> secret injection/scrubbing -> response streaming.
+/// TLS handshake (via rustls `StreamOwned`) -> HTTP parsing -> secret
+/// injection -> upstream connection -> request body -> response scrubbing.
+/// Both bodies stream through, so their size doesn't matter.
 ///
 /// The poll loop shuttles encrypted bytes between smoltcp TCP sockets
 /// and per-connection channels. No manual TLS state machine.
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -28,6 +29,7 @@ use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{EthernetAddress, IpCidr, Ipv4Address};
 
 use crate::audit::{AuditLog, audit};
+use crate::body::{self, BodyReader};
 use crate::ca::{self, MitmCa, MitmCertResolver};
 use crate::dns;
 use crate::host;
@@ -102,8 +104,31 @@ impl HostMap {
 }
 
 const TCP_SOCKET_BUF: usize = 256 * 1024;
-const MAX_REQUEST_BODY: usize = 16 * 1024 * 1024;
-const MAX_RESPONSE_SIZE: usize = 256 * 1024 * 1024;
+/// The largest block of headers the proxy reads, from either side. Servers
+/// usually stop at 8 to 64 KiB.
+const MAX_HEAD: usize = 1024 * 1024;
+/// How long the guest may take for each step of the TLS handshake and for its
+/// headers.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for the next part of a request or response. A model can think for minutes
+/// before it sends the first byte, and its clients wait
+/// [10 minutes](https://github.com/anthropics/anthropic-sdk-python#timeouts)
+/// by default.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long to wait when the other side has probably given up: the server
+/// takes no more of an upload, or the guest has closed its side of the
+/// connection and most likely doesn't want the response anymore.
+const GIVEN_UP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a thread that waits for a response checks on the guest.
+const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// How many pieces of data wait between the poll loop and a connection's
+/// thread in each direction, 1 MiB with full ones. The sending side then
+/// waits too, so a fast sender can't fill your memory.
+const QUEUE: usize = 64;
+/// The largest piece of data that goes from the guest to a thread.
+const PIECE: usize = 16 * 1024;
+/// How much of a response waits for room in the guest's socket.
+const MAX_PENDING_SEND: usize = TCP_SOCKET_BUF;
 /// Max active TLS connections. Each spawns a thread (~8MB stack).
 /// 128 connections = ~1GB stack memory worst case.
 const MAX_CONNECTIONS: usize = 128;
@@ -558,12 +583,17 @@ enum ConnKind {
 struct ProxyConn {
     handle: SocketHandle,
     /// Channel: poll loop sends bytes from smoltcp to the thread.
-    to_thread: Option<mpsc::Sender<Vec<u8>>>,
+    to_thread: Option<mpsc::SyncSender<Vec<u8>>>,
     /// Channel: thread sends bytes back to smoltcp.
     from_thread: Option<mpsc::Receiver<Vec<u8>>>,
     /// Buffered bytes from the thread waiting to be written to smoltcp.
     pending_send: Vec<u8>,
     send_offset: usize,
+    /// Tells the thread that the guest sends nothing anymore.
+    guest_closed: Arc<AtomicBool>,
+    /// Whether it relays plain bytes, for SSH and forwards. Nobody knows what
+    /// they mean, so the guest has to notice when some of them get lost.
+    raw: bool,
 
     state: ConnState,
 }
@@ -584,13 +614,15 @@ enum ConnState {
 impl ProxyConn {
     /// A connection that redan has closed. It only waits for the guest to do
     /// the same, and then [`reap_done`] removes its socket.
-    const fn closing(handle: SocketHandle) -> Self {
+    fn closing(handle: SocketHandle) -> Self {
         Self {
             handle,
             to_thread: None,
             from_thread: None,
             pending_send: Vec::new(),
             send_offset: 0,
+            guest_closed: Arc::default(),
+            raw: false,
             state: ConnState::Closing,
         }
     }
@@ -613,15 +645,9 @@ impl ProxyConn {
                 conn.state = ConnState::WaitingForData;
             }
             ConnKind::TlsMitm => {
-                // Pre-create channels and spawn the handler thread.
-                // The thread blocks on rx until the poll loop feeds it data.
-                let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>();
-                // Bounded: backpressure when guest TCP window is full.
-                // 64 * 16KB chunks = ~1MB buffered before thread blocks.
-                let (from_tx, from_rx) = mpsc::sync_channel::<Vec<u8>>(64);
-                conn.to_thread = Some(to_tx);
-                conn.from_thread = Some(from_rx);
-                conn.state = ConnState::Shuttling;
+                let (from_guest, to_guest) = conn.open_channels();
+                let guest =
+                    ChannelStream::new(from_guest, to_guest, Arc::clone(&conn.guest_closed));
 
                 let intercept = Arc::clone(intercept);
                 let secrets = Arc::clone(secrets);
@@ -629,23 +655,20 @@ impl ProxyConn {
                 let alog = audit_log.clone();
                 let disc = Arc::clone(discovered);
                 std::thread::spawn(move || {
-                    if let Err(e) = tls_connection_thread(
-                        to_rx, from_tx, &intercept, &secrets, &allowlist, &alog, &disc,
-                    ) {
+                    if let Err(e) =
+                        tls_connection_thread(guest, &intercept, &secrets, &allowlist, &alog, &disc)
+                    {
                         log::warn!("TLS connection thread error: {e}");
                     }
                 });
             }
             ConnKind::TcpForward { host_port } => {
-                let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>();
-                let (from_tx, from_rx) = mpsc::sync_channel::<Vec<u8>>(64);
-                conn.to_thread = Some(to_tx);
-                conn.from_thread = Some(from_rx);
-                conn.state = ConnState::Shuttling;
+                let (from_guest, to_guest) = conn.open_channels();
+                conn.raw = true;
 
                 let alog = audit_log.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = tcp_forward_thread(to_rx, from_tx, host_port, &alog) {
+                    if let Err(e) = tcp_forward_thread(from_guest, to_guest, host_port, &alog) {
                         log::warn!("TCP forward thread error for port {host_port}: {e}");
                     }
                 });
@@ -654,16 +677,13 @@ impl ProxyConn {
                 hostname,
                 allow_private,
             } => {
-                let (to_tx, to_rx) = mpsc::channel::<Vec<u8>>();
-                let (from_tx, from_rx) = mpsc::sync_channel::<Vec<u8>>(64);
-                conn.to_thread = Some(to_tx);
-                conn.from_thread = Some(from_rx);
-                conn.state = ConnState::Shuttling;
+                let (from_guest, to_guest) = conn.open_channels();
+                conn.raw = true;
 
                 let alog = audit_log.clone();
                 std::thread::spawn(move || {
                     if let Err(e) =
-                        ssh_relay_thread(to_rx, from_tx, &hostname, allow_private, &alog)
+                        ssh_relay_thread(from_guest, to_guest, &hostname, allow_private, &alog)
                     {
                         log::warn!("SSH relay thread error for {hostname}: {e}");
                     }
@@ -672,6 +692,17 @@ impl ProxyConn {
         }
 
         conn
+    }
+
+    /// Connect the poll loop to a thread, which gets the two ends returned
+    /// here and waits for the guest's first bytes.
+    fn open_channels(&mut self) -> (mpsc::Receiver<Vec<u8>>, mpsc::SyncSender<Vec<u8>>) {
+        let (to_thread, from_guest) = mpsc::sync_channel(QUEUE);
+        let (to_guest, from_thread) = mpsc::sync_channel(QUEUE);
+        self.to_thread = Some(to_thread);
+        self.from_thread = Some(from_thread);
+        self.state = ConnState::Shuttling;
+        (from_guest, to_guest)
     }
 }
 
@@ -705,24 +736,12 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
         }
 
         ConnState::Shuttling => {
-            // Guest -> Thread: read from smoltcp, send to thread
-            let mut buf = vec![0u8; 65535];
-            let n = sock.recv_slice(&mut buf).unwrap_or(0);
-            if n > 0
-                && let Some(tx) = &conn.to_thread
-                && tx.send(buf[..n].to_vec()).is_err()
-            {
-                // Thread died
-                conn.to_thread = None;
-            }
-            // The guest sent everything. The thread can still have an answer.
-            if !sock.may_recv() {
-                conn.to_thread = None;
-            }
+            send_to_thread(sock, conn);
+            discard_unwanted(sock, conn);
 
             // Thread -> Guest: recv from thread, buffer for sending
             if let Some(rx) = &conn.from_thread {
-                loop {
+                while conn.pending_send.len() - conn.send_offset < MAX_PENDING_SEND {
                     match rx.try_recv() {
                         Ok(data) => conn.pending_send.extend_from_slice(&data),
                         Err(mpsc::TryRecvError::Empty) => break,
@@ -745,14 +764,18 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
             // Flush pending_send to smoltcp
             drain_to_socket(sock, conn);
 
-            // Check if socket was closed by guest
-            if !sock.is_active() && !sock.may_recv() {
-                conn.from_thread = None; // the thread will see BrokenPipe
+            // The guest reset the connection. There can still be unread data.
+            if !sock.is_active() {
+                // The thread sees that on its next read or write.
+                conn.to_thread = None;
+                conn.from_thread = None;
+                conn.guest_closed.store(true, Ordering::Relaxed);
                 conn.state = ConnState::Done;
             }
         }
 
         ConnState::Draining => {
+            discard_unwanted(sock, conn);
             drain_to_socket(sock, conn);
             if conn.send_offset >= conn.pending_send.len() || !sock.is_active() {
                 sock.close();
@@ -761,13 +784,57 @@ fn shuttle_bytes(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
         }
 
         ConnState::Closing => {
+            discard_unwanted(sock, conn);
             if !sock.is_active() {
                 conn.state = ConnState::Done;
+            } else if sock.can_recv() && sock.send_queue() == 0 {
+                // What's left is from a raw relay. Closing a connection with
+                // unread data resets it, like your kernel does.
+                sock.abort();
             }
         }
 
         ConnState::Done => {}
     }
+}
+
+/// Pass what the guest sent on to the thread. While the channel is full, the
+/// data stays in the socket, and the guest's TCP waits.
+fn send_to_thread(sock: &mut tcp::Socket<'_>, conn: &mut ProxyConn) {
+    while let Some(tx) = &conn.to_thread
+        && sock.can_recv()
+    {
+        let sent = sock.recv(|data| {
+            let piece = &data[..data.len().min(PIECE)];
+            match tx.try_send(piece.to_vec()) {
+                Ok(()) => (piece.len(), Ok(())),
+                Err(e) => (0, Err(e)),
+            }
+        });
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(mpsc::TrySendError::Full(_))) => break,
+            // The thread is gone.
+            Ok(Err(mpsc::TrySendError::Disconnected(_))) | Err(_) => conn.to_thread = None,
+        }
+    }
+    // The guest sent everything. The thread can still have an answer.
+    if !sock.may_recv() {
+        conn.to_thread = None;
+        conn.guest_closed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Throw away what the guest still sends after its request was answered, like
+/// the rest of an upload. With a full receive buffer the end of the
+/// connection would never arrive, and it would count as open forever.
+///
+/// Data for a raw relay stays, so the guest doesn't think that it arrived.
+fn discard_unwanted(sock: &mut tcp::Socket<'_>, conn: &ProxyConn) {
+    if conn.raw || conn.to_thread.is_some() {
+        return;
+    }
+    while sock.can_recv() && sock.recv(|data| (data.len(), ())).is_ok() {}
 }
 
 /// Write buffered bytes to the smoltcp socket, respecting the TCP window.
@@ -804,15 +871,26 @@ struct ChannelStream {
     tx: mpsc::SyncSender<Vec<u8>>,
     read_buf: Vec<u8>,
     read_pos: usize,
+    /// How long a read waits, so a guest that goes quiet doesn't hold a
+    /// thread forever.
+    read_timeout: Duration,
+    /// Whether the guest closed its side, see [`ProxyConn`].
+    guest_closed: Arc<AtomicBool>,
 }
 
 impl ChannelStream {
-    const fn new(rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::SyncSender<Vec<u8>>) -> Self {
+    const fn new(
+        rx: mpsc::Receiver<Vec<u8>>,
+        tx: mpsc::SyncSender<Vec<u8>>,
+        guest_closed: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             rx,
             tx,
             read_buf: Vec::new(),
             read_pos: 0,
+            read_timeout: HEAD_TIMEOUT,
+            guest_closed,
         }
     }
 }
@@ -828,12 +906,9 @@ impl Read for ChannelStream {
             return Ok(n);
         }
 
-        // Block until more data arrives, with timeout to prevent
-        // a malicious guest from holding threads indefinitely with
-        // partial TLS handshakes.
         self.read_buf = self
             .rx
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(self.read_timeout)
             .map_err(|e| match e {
                 mpsc::RecvTimeoutError::Timeout => {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "channel read timeout")
@@ -864,51 +939,30 @@ impl Write for ChannelStream {
     }
 }
 
+/// The guest's side of an intercepted connection.
+type GuestStream = rustls::StreamOwned<rustls::ServerConnection, ChannelStream>;
+
 /// Per-connection thread: TLS handshake, HTTP parsing, upstream relay,
 /// secret injection and response scrubbing. Rustls `StreamOwned` drives
 /// the TLS state machine automatically.
-#[expect(
-    clippy::too_many_lines,
-    reason = "TLS pipeline, splitting would obscure the flow"
-)]
 fn tls_connection_thread(
-    rx: mpsc::Receiver<Vec<u8>>,
-    tx: mpsc::SyncSender<Vec<u8>>,
+    stream: ChannelStream,
     intercept: &Intercept,
     secrets: &[SecretBinding],
     allowlist: &host::Allowlist,
     audit_log: &AuditLog,
     discovered: &DiscoveredHosts,
 ) -> Result<(), crate::error::Error> {
-    // Cap at 8KB: secrets longer than this won't be scrubbed from
-    // response bodies (still injected into request headers). The overlap
-    // buffer between chunks is max_secret_len - 1, so this bounds memory.
-    const MAX_SCRUB_SECRET_LEN: usize = 8192;
-
-    let stream = ChannelStream::new(rx, tx);
     let server_conn = rustls::ServerConnection::new(Arc::clone(&intercept.guest))?;
-    let mut tls = rustls::StreamOwned::new(server_conn, stream);
+    let mut guest = GuestStream::new(server_conn, stream);
 
-    // Read the full HTTP request through TLS. The first read() drives
-    // the handshake to completion automatically.
-    let mut request = Vec::new();
-    let mut buf = [0u8; 16384];
-    loop {
-        let n = tls.read(&mut buf)?;
-        if n == 0 {
-            return Ok(()); // Client closed before sending a request
-        }
-        request.extend_from_slice(&buf[..n]);
-        if http::progress(&request, MAX_REQUEST_BODY) != http::Progress::Partial {
-            break;
-        }
-        if request.len() > MAX_REQUEST_BODY {
-            return Err("request too large".to_string().into());
-        }
-    }
+    // The first read() drives the handshake to completion automatically.
+    let Some(request) = read_request_head(&mut guest)? else {
+        return Ok(()); // Client closed before sending a request
+    };
 
     // Get SNI from the completed handshake
-    let sni = tls.conn.server_name().unwrap_or("").to_string();
+    let sni = guest.conn.server_name().unwrap_or("").to_string();
 
     if sni.is_empty() {
         return Err("no SNI in ClientHello".to_string().into());
@@ -935,28 +989,22 @@ fn tls_connection_thread(
              [network]\n\
              allow = [\"{sni}\"]\n"
         );
-        let _ = tls.write_all(&http::response("403 Forbidden", &body));
+        guest.write_all(&http::response("403 Forbidden", &body))?;
+        close(&mut guest);
         return Ok(());
     }
 
-    log::info!(
-        "DECRYPTED from guest ({} bytes): {}",
-        request.len(),
-        http::first_line(&request)
-    );
+    log::info!("DECRYPTED from guest: {}", http::first_line(&request));
 
-    if let Err(refusal) = screen(&request, &sni, intercept.deny_git_push, secrets) {
-        log::warn!("rejected {refusal} to {sni}");
-        if let Some(reason) = refusal.audit_reason() {
-            audit(audit_log, "reject", &[("host", &sni), ("reason", reason)]);
-        }
-        tls.write_all(&http::response(refusal.status(), ""))?;
-        return Ok(());
-    }
+    let accepted = match screen(&request, &sni, intercept.deny_git_push, secrets) {
+        Ok(accepted) => accepted,
+        Err(refusal) => return refuse(&mut guest, refusal, &sni, audit_log),
+    };
+    let (head, body_start) = request.split_at(accepted.body_offset);
 
     // Rewrite headers and inject secrets
-    let request = crate::secret::rewrite_request_headers(&request);
-    let (request_data, inject_count) = crate::secret::inject(&request, &sni, secrets);
+    let head = crate::secret::rewrite_request_headers(head);
+    let (head, inject_count) = crate::secret::inject(&head, &sni, secrets);
     if inject_count > 0 {
         log::info!("SECRET INJECTED: {inject_count} replacement(s) for {sni}");
         audit(
@@ -977,193 +1025,207 @@ fn tls_connection_thread(
     // Private addresses stay refused unless you named the host, which blocks
     // DNS rebinding to cloud metadata and internal services but lets you
     // reach localhost or internal hosts you opted into.
-    let (mut upstream_tcp, mut upstream_tls) = tls::connect_upstream(
+    let mut server = tls::connect_upstream(
         &sni,
         443,
         allowlist.reaches_private(&sni),
         &intercept.upstream,
     )?;
 
-    // Set timeouts before handshake to prevent slowloris-style stalls
-    upstream_tcp.set_nonblocking(false)?;
-    upstream_tcp.set_read_timeout(Some(Duration::from_secs(30)))?;
-    upstream_tcp.set_write_timeout(Some(Duration::from_secs(30)))?;
+    guest.sock.read_timeout = IDLE_TIMEOUT;
+    server.sock.set_write_timeout(Some(GIVEN_UP_TIMEOUT))?;
 
-    // Complete TLS handshake with upstream.
-    // TCP socket has 30s read/write timeout so read_tls/write_tls
-    // won't block indefinitely. Iteration cap as defense in depth.
-    for _ in 0..1000 {
-        if !upstream_tls.is_handshaking() {
-            break;
+    server.write_all(&head)?;
+    let body = BodyReader::new(body_start.chain(&mut guest), accepted.framing);
+    match body::send_to_server(body, &mut server, &sni, secrets) {
+        Ok(()) => {}
+        Err(body::SendError::MisdirectedSecret) => {
+            return refuse(&mut guest, Refusal::MisdirectedSecret, &sni, audit_log);
         }
-        if upstream_tls.wants_write() {
-            upstream_tls.write_tls(&mut upstream_tcp)?;
+        Err(body::SendError::Guest(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            log::warn!("{e}");
+            return refuse(&mut guest, Refusal::Malformed, &sni, audit_log);
         }
-        if upstream_tls.wants_read() {
-            upstream_tls.read_tls(&mut upstream_tcp)?;
-            upstream_tls.process_new_packets()?;
+        Err(body::SendError::Guest(e)) => {
+            return Err(format!("the request to {sni} broke off: {e}").into());
         }
-    }
-    if upstream_tls.is_handshaking() {
-        return Err("upstream TLS handshake did not complete".to_string().into());
-    }
-
-    // Relax timeout for data transfer (large responses may be slow)
-    upstream_tcp.set_read_timeout(Some(Duration::from_secs(120)))?;
-
-    // Send request
-    for chunk in request_data.chunks(16384) {
-        upstream_tls.writer().write_all(chunk)?;
-        while upstream_tls.wants_write() {
-            upstream_tls.write_tls(&mut upstream_tcp)?;
-        }
-        upstream_tcp.flush()?;
-    }
-
-    // Read response and stream back to guest
-    let max_secret_len = secrets
-        .iter()
-        .map(|secret| secret.real_value().len())
-        .max()
-        .unwrap_or(0)
-        .min(MAX_SCRUB_SECRET_LEN);
-    // Not wrapped in Zeroizing: upstream response buffers (header_buf,
-    // upstream_buf, etc.) aren't zeroized either. Scrubbing is a safety
-    // net; primary defense is host allowlisting.
-    let mut scrub_overlap: Vec<u8> = Vec::new();
-    let mut header_buf = Vec::new();
-    let mut headers_sent = false;
-    let mut total_bytes: usize = 0;
-    let mut upstream_buf = vec![0u8; 16384];
-
-    loop {
-        match upstream_tls.read_tls(&mut upstream_tcp) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e.into()),
-        }
-
-        let state = upstream_tls.process_new_packets()?;
-
-        loop {
-            match upstream_tls.reader().read(&mut upstream_buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total_bytes += n;
-                    if total_bytes > MAX_RESPONSE_SIZE {
-                        return Err("response too large".to_string().into());
-                    }
-
-                    if headers_sent {
-                        write_scrubbed_chunk(
-                            &mut tls,
-                            &upstream_buf[..n],
-                            &sni,
-                            secrets,
-                            max_secret_len,
-                            &mut scrub_overlap,
-                        )?;
-                    } else {
-                        header_buf.extend_from_slice(&upstream_buf[..n]);
-                        while let Some(end) = http::interim_response_end(&header_buf) {
-                            let interim =
-                                scrub_headers(&header_buf[..end], &sni, secrets, audit_log);
-                            tls.write_all(&interim)?;
-                            header_buf.drain(..end);
-                        }
-                        if let Some(end) = http::header_end(&header_buf) {
-                            let headers = header_buf[..end].to_vec();
-                            let body_remainder = header_buf[end..].to_vec();
-
-                            log::info!(
-                                "upstream headers ({} bytes): {}",
-                                headers.len(),
-                                http::first_line(&headers)
-                            );
-
-                            // Warn if upstream sent compressed despite
-                            // Accept-Encoding being stripped. Some CDNs
-                            // compress unconditionally.
-                            if has_content_encoding(&headers) {
-                                log::warn!(
-                                    "upstream {sni} sent Content-Encoding despite \
-                                     Accept-Encoding removal; scrubbing may miss \
-                                     secrets in compressed body"
-                                );
-                                audit(
-                                    audit_log,
-                                    "warn",
-                                    &[("host", &sni), ("reason", "compressed_response")],
-                                );
-                            }
-
-                            let scrubbed = scrub_headers(&headers, &sni, secrets, audit_log);
-                            let rewritten = rewrite_connection_close(&scrubbed);
-                            tls.write_all(&rewritten)?;
-                            headers_sent = true;
-
-                            if !body_remainder.is_empty() {
-                                write_scrubbed_chunk(
-                                    &mut tls,
-                                    &body_remainder,
-                                    &sni,
-                                    secrets,
-                                    max_secret_len,
-                                    &mut scrub_overlap,
-                                )?;
-                            }
-                            header_buf = Vec::new();
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
-        }
-
-        if state.peer_has_closed() {
-            // Drain remaining plaintext
-            loop {
-                match upstream_tls.reader().read(&mut upstream_buf) {
-                    Ok(n) if n > 0 => {
-                        if headers_sent {
-                            write_scrubbed_chunk(
-                                &mut tls,
-                                &upstream_buf[..n],
-                                &sni,
-                                secrets,
-                                max_secret_len,
-                                &mut scrub_overlap,
-                            )?;
-                        } else {
-                            header_buf.extend_from_slice(&upstream_buf[..n]);
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            if !headers_sent && !header_buf.is_empty() {
-                let scrubbed = scrub_headers(&header_buf, &sni, secrets, audit_log);
-                let rewritten = rewrite_connection_close(&scrubbed);
-                tls.write_all(&rewritten)?;
-            }
-            break;
+        // A server can answer and hang up before it has read everything, when
+        // an upload is too large for example. The guest gets that answer.
+        Err(body::SendError::Server(e)) => {
+            log::info!("{sni} stopped reading the request: {e}");
         }
     }
 
-    // Flush remaining overlap bytes
-    if !scrub_overlap.is_empty() {
-        tls.write_all(&scrub_overlap)?;
-    }
+    server.sock.set_read_timeout(Some(CHECK_INTERVAL))?;
+    let mut server = ResponseReader {
+        server,
+        guest_closed: Arc::clone(&guest.sock.guest_closed),
+        timeout: IDLE_TIMEOUT,
+        timeout_once_closed: GIVEN_UP_TIMEOUT,
+    };
+    relay_response(
+        &mut server,
+        accepted.is_head,
+        &mut guest,
+        &sni,
+        secrets,
+        audit_log,
+    )?;
 
-    // Close TLS cleanly
-    tls.conn.send_close_notify();
-    // StreamOwned::flush drives write_tls
-    tls.flush().ok();
-
+    close(&mut guest);
     Ok(())
+}
+
+/// End the connection with TLS's goodbye (`close_notify`), which tells the
+/// guest that it has the whole response.
+fn close(guest: &mut GuestStream) {
+    guest.conn.send_close_notify();
+    // StreamOwned::flush drives write_tls
+    guest.flush().ok();
+}
+
+/// Read a request until all of its headers are there, with whatever arrived of
+/// the body. `None` means that the guest hung up before that. Headers that
+/// can't be read or don't end come back as they are, and [`screen`] refuses
+/// them.
+pub(crate) fn read_request_head(guest: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 16384];
+    while request.len() < MAX_HEAD && matches!(http::RequestHead::parse(&request), Ok(None)) {
+        let n = guest.read(&mut buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        request.extend_from_slice(&buf[..n]);
+    }
+    Ok(Some(request))
+}
+
+/// Answer a request that doesn't go to the server, or not as a whole.
+fn refuse(
+    guest: &mut GuestStream,
+    refusal: Refusal,
+    sni: &str,
+    audit_log: &AuditLog,
+) -> Result<(), crate::error::Error> {
+    log::warn!("rejected {refusal} to {sni}");
+    if let Some(reason) = refusal.audit_reason() {
+        audit(audit_log, "reject", &[("host", sni), ("reason", reason)]);
+    }
+    guest.write_all(&http::response(refusal.status(), ""))?;
+    close(guest);
+    Ok(())
+}
+
+/// Reads the response of a server.
+///
+/// `StreamOwned` finishes its writes before it reads, and that fails when the
+/// server stopped reading the request, so this one only reads. Its socket has
+/// a short read timeout, and after each one it's clear how long to go on.
+struct ResponseReader<S: Read + Write> {
+    server: rustls::StreamOwned<rustls::ClientConnection, S>,
+    guest_closed: Arc<AtomicBool>,
+    timeout: Duration,
+    timeout_once_closed: Duration,
+}
+
+impl<S: Read + Write> Read for ResponseReader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+
+        let rustls::StreamOwned { conn, sock } = &mut self.server;
+        let start = Instant::now();
+        loop {
+            match conn.reader().read(buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+            match conn.read_tls(sock) {
+                Ok(_) => {
+                    conn.process_new_packets()
+                        .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+                }
+                // That's how a socket reports its read timeout.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let timeout = if self.guest_closed.load(Ordering::Relaxed) {
+                        self.timeout_once_closed
+                    } else {
+                        self.timeout
+                    };
+                    if start.elapsed() >= timeout {
+                        let message = format!("no data for {} seconds", timeout.as_secs());
+                        return Err(Error::new(ErrorKind::TimedOut, message));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Pass the response of `server` on to the guest while it arrives, with the
+/// secrets replaced. `to_head` says whether it answers a `HEAD` request.
+///
+/// When it breaks off, the guest gets what there is and this returns an
+/// error. Don't [`close`] the connection then, so the guest can tell a broken
+/// download from a complete one.
+fn relay_response(
+    server: &mut impl Read,
+    to_head: bool,
+    guest: &mut impl Write,
+    sni: &str,
+    secrets: &[SecretBinding],
+    audit_log: &AuditLog,
+) -> Result<(), crate::error::Error> {
+    let mut buf = vec![0u8; PIECE];
+    let mut received = Vec::new();
+    let (body_offset, framing, compressed) = loop {
+        if let Some(head) = http::ResponseHead::parse(&received) {
+            let end = head.body_offset();
+            if !head.is_interim() {
+                break (end, head.framing(to_head), head.is_compressed());
+            }
+            guest.write_all(&scrub_headers(&received[..end], sni, secrets, audit_log))?;
+            received.drain(..end);
+            continue;
+        }
+        if received.len() >= MAX_HEAD {
+            return Err(format!("the response headers of {sni} are too large").into());
+        }
+        let n = server.read(&mut buf)?;
+        if n == 0 {
+            return Err(format!("{sni} closed the connection without a response").into());
+        }
+        received.extend_from_slice(&buf[..n]);
+    };
+    let (head, body_start) = received.split_at(body_offset);
+
+    log::info!(
+        "upstream headers ({} bytes): {}",
+        head.len(),
+        http::first_line(head)
+    );
+
+    // Warn if upstream sent compressed despite Accept-Encoding being
+    // stripped. Some CDNs compress unconditionally.
+    if compressed {
+        log::warn!(
+            "upstream {sni} sent Content-Encoding despite Accept-Encoding removal; \
+             scrubbing may miss secrets in compressed body"
+        );
+        audit(
+            audit_log,
+            "warn",
+            &[("host", sni), ("reason", "compressed_response")],
+        );
+    }
+
+    let scrubbed = scrub_headers(head, sni, secrets, audit_log);
+    guest.write_all(&rewrite_connection_close(&scrubbed))?;
+
+    let body = BodyReader::new(BufReader::new(body_start.chain(server)), framing);
+    body::send_to_guest(body, guest, sni, secrets)
+        .map_err(|e| format!("the response of {sni} broke off: {e}").into())
 }
 
 /// Transparent TCP relay for SSH connections.
@@ -1351,60 +1413,6 @@ fn scrub_headers(
     scrubbed
 }
 
-/// Write a body chunk with secret scrubbing. Maintains an overlap
-/// buffer to catch secrets spanning chunk boundaries.
-fn write_scrubbed_chunk(
-    out: &mut impl Write,
-    chunk: &[u8],
-    hostname: &str,
-    secrets: &[SecretBinding],
-    max_secret_len: usize,
-    scrub_overlap: &mut Vec<u8>,
-) -> Result<(), crate::error::Error> {
-    if max_secret_len == 0 || secrets.is_empty() {
-        out.write_all(chunk)?;
-        return Ok(());
-    }
-
-    let mut window = std::mem::take(scrub_overlap);
-    window.extend_from_slice(chunk);
-
-    let (scrubbed, scrub_count) = crate::secret::mask(&window, hostname, secrets);
-    if scrub_count > 0 {
-        log::info!("BODY SCRUBBED: {scrub_count} value(s)");
-    }
-
-    let overlap_size = max_secret_len.saturating_sub(1);
-    if scrubbed.len() > overlap_size {
-        let safe_end = scrubbed.len() - overlap_size;
-        out.write_all(&scrubbed[..safe_end])?;
-        *scrub_overlap = scrubbed[safe_end..].to_vec();
-    } else {
-        *scrub_overlap = scrubbed;
-    }
-
-    Ok(())
-}
-
-// --- HTTP helpers ---
-
-/// Returns true if the response has a Content-Encoding header other
-/// than "identity". Indicates scrubbing may not catch secrets in the body.
-fn has_content_encoding(data: &[u8]) -> bool {
-    let mut parsed_headers = [httparse::EMPTY_HEADER; http::MAX_HEADERS];
-    let mut resp = httparse::Response::new(&mut parsed_headers);
-    if resp.parse(data).is_err() {
-        return false;
-    }
-    resp.headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("content-encoding")
-            && !std::str::from_utf8(header.value)
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("identity")
-    })
-}
-
 /// Why the proxy refuses a request it has read, after the allowlist let its
 /// host through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1413,9 +1421,10 @@ enum Refusal {
     TooManyHeaders,
     Connect,
     Upgrade,
-    ConflictingLengths,
-    Chunked,
-    Misaddressed(http::Misaddressed),
+    UnclearLength,
+    TransferCoding,
+    OtherHost,
+    SecondRequest,
     GitPush,
     MisdirectedSecret,
 }
@@ -1424,14 +1433,11 @@ impl Refusal {
     /// The status line the guest gets.
     const fn status(self) -> &'static str {
         match self {
-            Self::Malformed
-            | Self::ConflictingLengths
-            | Self::Misaddressed(http::Misaddressed::Pipelined) => "400 Bad Request",
+            Self::Malformed | Self::UnclearLength | Self::SecondRequest => "400 Bad Request",
             Self::TooManyHeaders => "431 Request Header Fields Too Large",
             Self::Connect => "405 Method Not Allowed",
-            Self::Upgrade => "501 Not Implemented",
-            Self::Chunked => "411 Length Required",
-            Self::Misaddressed(http::Misaddressed::OtherHost) => "421 Misdirected Request",
+            Self::Upgrade | Self::TransferCoding => "501 Not Implemented",
+            Self::OtherHost => "421 Misdirected Request",
             Self::GitPush | Self::MisdirectedSecret => "403 Forbidden",
         }
     }
@@ -1441,11 +1447,11 @@ impl Refusal {
         match self {
             Self::Malformed => Some("malformed_request"),
             Self::TooManyHeaders => Some("too_many_headers"),
-            Self::Misaddressed(http::Misaddressed::OtherHost) => Some("domain_fronting"),
-            Self::Misaddressed(http::Misaddressed::Pipelined) => Some("pipelined_request"),
+            Self::OtherHost => Some("domain_fronting"),
+            Self::SecondRequest => Some("pipelined_request"),
             Self::GitPush => Some("git_push"),
             Self::MisdirectedSecret => Some("secret_for_other_host"),
-            Self::Connect | Self::Upgrade | Self::ConflictingLengths | Self::Chunked => None,
+            Self::Connect | Self::Upgrade | Self::UnclearLength | Self::TransferCoding => None,
         }
     }
 }
@@ -1457,25 +1463,38 @@ impl std::fmt::Display for Refusal {
             Self::TooManyHeaders => "a request with too many headers",
             Self::Connect => "a CONNECT request",
             Self::Upgrade => "an Upgrade request",
-            Self::ConflictingLengths => "a request with conflicting Content-Length headers",
-            Self::Chunked => "a chunked request",
-            Self::Misaddressed(http::Misaddressed::OtherHost) => "a request for another host",
-            Self::Misaddressed(http::Misaddressed::Pipelined) => "a second request",
+            Self::UnclearLength => "a request with an unclear body length",
+            Self::TransferCoding => "a request with an unknown Transfer-Encoding",
+            Self::OtherHost => "a request for another host",
+            Self::SecondRequest => "a second request",
             Self::GitPush => "a git push",
             Self::MisdirectedSecret => "a real secret bound to another host",
         })
     }
 }
 
+/// What the proxy needs to know about a request that [`screen`] let through.
+#[derive(Debug, PartialEq, Eq)]
+struct Accepted {
+    /// Where the body starts.
+    body_offset: usize,
+    framing: http::Framing,
+    /// Whether it's a `HEAD` request.
+    is_head: bool,
+}
+
 /// Every check a request passes before the proxy injects secrets into it and
 /// sends it upstream, in the order they run. Secrets are injected for
 /// `sni`, so the request has to be one request addressed to that host.
+///
+/// `request` has all the headers and whatever arrived of the body.
+/// [`body::send_to_server`] checks the rest of it.
 fn screen(
     request: &[u8],
     sni: &str,
     deny_git_push: bool,
     secrets: &[SecretBinding],
-) -> Result<(), Refusal> {
+) -> Result<Accepted, Refusal> {
     let head = match http::RequestHead::parse(request) {
         Ok(Some(head)) => head,
         Ok(None) | Err(http::Invalid::Malformed) => return Err(Refusal::Malformed),
@@ -1487,21 +1506,32 @@ fn screen(
     if head.has_upgrade() {
         return Err(Refusal::Upgrade);
     }
-    if head.has_conflicting_lengths() {
-        return Err(Refusal::ConflictingLengths);
+    let framing = head.framing().map_err(|unclear| match unclear {
+        http::UnclearBody::Length => Refusal::UnclearLength,
+        http::UnclearBody::Coding => Refusal::TransferCoding,
+    })?;
+    if !head.is_addressed_to(sni) {
+        return Err(Refusal::OtherHost);
     }
-    if head.is_chunked() {
-        return Err(Refusal::Chunked);
+    // The server never gets what follows the body, but a guest that sends two
+    // requests at once should hear about it when that's clear already.
+    let body_received = request.len() - head.body_offset();
+    if let http::Framing::Length(length) = framing
+        && body_received as u64 > length
+    {
+        return Err(Refusal::SecondRequest);
     }
-    head.check_addressed_to(sni, request.len())
-        .map_err(Refusal::Misaddressed)?;
     if deny_git_push && is_git_push(request) {
         return Err(Refusal::GitPush);
     }
     if crate::secret::misdirected_secret(request, sni, secrets).is_some() {
         return Err(Refusal::MisdirectedSecret);
     }
-    Ok(())
+    Ok(Accepted {
+        body_offset: head.body_offset(),
+        framing,
+        is_head: head.is_head(),
+    })
 }
 
 /// Whether `request` is part of a git push over HTTPS. Both the ref
@@ -1791,22 +1821,22 @@ mod tests {
             (
                 "POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 1\r\n\
                  Content-Length: 2\r\n\r\nx",
-                Refusal::ConflictingLengths,
+                Refusal::UnclearLength,
                 "400 Bad Request",
             ),
             (
-                "POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
-                Refusal::Chunked,
-                "411 Length Required",
+                "POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: gzip\r\n\r\n",
+                Refusal::TransferCoding,
+                "501 Not Implemented",
             ),
             (
                 "POST /r.git/git-receive-pack HTTP/1.1\r\nHost: other.example\r\n\r\n",
-                Refusal::Misaddressed(http::Misaddressed::OtherHost),
+                Refusal::OtherHost,
                 "421 Misdirected Request",
             ),
             (
                 "GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\nGET / HTTP/1.1\r\n\r\n",
-                Refusal::Misaddressed(http::Misaddressed::Pipelined),
+                Refusal::SecondRequest,
                 "400 Bad Request",
             ),
             (
@@ -1831,15 +1861,33 @@ mod tests {
             assert_eq!(result, Err(refusal), "{request}");
             assert_eq!(refusal.status(), status, "{request}");
         }
-        assert_eq!(
-            screen(
-                b"GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
-                sni,
+    }
+
+    #[test]
+    fn screen_says_where_the_body_of_an_accepted_request_is() {
+        for (head, body, framing, is_head) in [
+            (
+                "HEAD / HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+                "",
+                http::Framing::Length(0),
                 true,
-                std::slice::from_ref(&other_host)
             ),
-            Ok(())
-        );
+            (
+                "POST / HTTP/1.1\r\nHost: api.example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "5\r\nhel",
+                http::Framing::Chunked,
+                false,
+            ),
+        ] {
+            let request = format!("{head}{body}");
+            let accepted = Accepted {
+                body_offset: head.len(),
+                framing,
+                is_head,
+            };
+            let result = screen(request.as_bytes(), "api.example.com", true, &[]);
+            assert_eq!(result, Ok(accepted), "{head}");
+        }
     }
 
     #[test]
@@ -1876,136 +1924,400 @@ mod tests {
         assert_eq!(conn.state, ConnState::Closing);
     }
 
-    // --- write_scrubbed_chunk overlap tests ---
+    // --- shuttle_bytes on a real TCP connection ---
 
-    fn make_secret(placeholder: &str, real: &str) -> SecretBinding {
-        SecretBinding::new_unchecked(
-            placeholder.to_string(),
-            real.to_string(),
-            vec!["upstream.test".to_string()],
-        )
+    /// A TCP connection between a guest and the proxy, both in here.
+    struct Link {
+        device: smoltcp::phy::Loopback,
+        iface: Interface,
+        sockets: SocketSet<'static>,
+        now: SmolInstant,
+        guest: SocketHandle,
+        conn: ProxyConn,
+    }
+
+    impl Link {
+        /// An open connection on the way to a thread. The caller plays that
+        /// thread with the ends of its channels.
+        fn open() -> (Self, mpsc::Receiver<Vec<u8>>, mpsc::SyncSender<Vec<u8>>) {
+            let mut device = smoltcp::phy::Loopback::new(smoltcp::phy::Medium::Ethernet);
+            let now = SmolInstant::from_millis(0);
+            let mut iface = Interface::new(Config::new(GATEWAY_MAC.into()), &mut device, now);
+            iface.update_ip_addrs(|addrs| {
+                addrs.push(IpCidr::new(GATEWAY_IP.into(), 24)).unwrap();
+            });
+            let mut sockets = SocketSet::new(vec![]);
+            let proxy = add_tcp_listener(&mut sockets, 443);
+            let buffer = || tcp::SocketBuffer::new(vec![0; TCP_SOCKET_BUF]);
+            let mut guest = tcp::Socket::new(buffer(), buffer());
+            guest
+                .connect(iface.context(), (GATEWAY_IP, 443), 50_000)
+                .unwrap();
+            let guest = sockets.add(guest);
+            let mut conn = ProxyConn::closing(proxy);
+            let (from_guest, to_guest) = conn.open_channels();
+            let mut link = Self {
+                device,
+                iface,
+                sockets,
+                now,
+                guest,
+                conn,
+            };
+            while !link.guest().may_send() {
+                link.transfer();
+            }
+            (link, from_guest, to_guest)
+        }
+
+        fn guest(&mut self) -> &mut tcp::Socket<'static> {
+            self.sockets.get_mut(self.guest)
+        }
+
+        /// One round of the poll loop.
+        fn step(&mut self) {
+            self.transfer();
+            let sock = self.sockets.get_mut(self.conn.handle);
+            shuttle_bytes(sock, &mut self.conn);
+        }
+
+        fn transfer(&mut self) {
+            self.now += smoltcp::time::Duration::from_millis(20);
+            self.iface
+                .poll(self.now, &mut self.device, &mut self.sockets);
+        }
+
+        /// Let the guest send `len` bytes. Returns how many it got rid of.
+        fn upload(&mut self, len: usize) -> usize {
+            let mut sent = 0;
+            for _ in 0..1000 {
+                if self.guest().can_send() {
+                    let piece = vec![b'x'; (len - sent).min(65_536)];
+                    sent += self.guest().send_slice(&piece).unwrap();
+                }
+                self.step();
+            }
+            sent
+        }
+    }
+
+    const UPLOAD: usize = 4 * 1024 * 1024;
+
+    #[test]
+    fn a_full_queue_makes_the_guest_wait() {
+        let (mut link, from_guest, _to_guest) = Link::open();
+
+        let sent = link.upload(UPLOAD);
+        assert!(sent < UPLOAD, "{sent}");
+
+        let received: usize = from_guest.try_iter().map(|piece| piece.len()).sum();
+        assert!(received > 0);
+        assert!(link.upload(UPLOAD) > 0);
     }
 
     #[test]
-    fn scrub_chunk_single_chunk() {
-        let secret = make_secret("ph", "SECRET123");
-        let mut out = Vec::new();
-        let mut overlap = Vec::new();
-        write_scrubbed_chunk(
-            &mut out,
-            b"prefix SECRET123 suffix",
-            "upstream.test",
-            &[secret],
-            9,
-            &mut overlap,
+    fn a_guest_that_does_not_read_makes_the_server_wait() {
+        let (mut link, _from_guest, to_guest) = Link::open();
+
+        let mut sent = 0;
+        for _ in 0..1000 {
+            if to_guest.try_send(vec![b'x'; 16_384]).is_ok() {
+                sent += 16_384;
+            }
+            link.step();
+        }
+
+        assert!(sent < UPLOAD, "{sent}");
+    }
+
+    #[test]
+    fn a_reset_ends_a_connection_with_unread_data() {
+        let (mut link, _from_guest, to_guest) = Link::open();
+        link.upload(UPLOAD);
+
+        link.guest().abort();
+        for _ in 0..10 {
+            link.step();
+        }
+
+        assert_eq!(link.conn.state, ConnState::Done);
+        assert!(to_guest.send(Vec::new()).is_err());
+    }
+
+    /// The rest of an upload is of no use once the request was answered, but
+    /// the guest may only read the answer after it has sent everything.
+    #[test]
+    fn an_answered_request_is_read_to_the_end() {
+        // The second answer is more than fits into the sockets.
+        for pieces in [1, 45] {
+            let (mut link, from_guest, to_guest) = Link::open();
+            for _ in 0..pieces {
+                to_guest.send(vec![b'x'; PIECE]).unwrap();
+            }
+            drop((from_guest, to_guest));
+
+            assert_eq!(link.upload(UPLOAD), UPLOAD);
+            let mut received = 0;
+            while link.guest().may_recv() {
+                received += link.guest().recv(|data| (data.len(), data.len())).unwrap();
+                link.step();
+            }
+            assert_eq!(received, pieces * PIECE);
+            link.guest().close();
+            for _ in 0..10 {
+                link.step();
+            }
+            assert_eq!(link.conn.state, ConnState::Done);
+        }
+    }
+
+    /// The guest must not think that a service got data that nobody read.
+    #[test]
+    fn a_forward_resets_when_nobody_reads_the_rest() {
+        let (mut link, from_guest, to_guest) = Link::open();
+        link.conn.raw = true;
+        to_guest.send(b"bye".to_vec()).unwrap();
+        drop((from_guest, to_guest));
+        link.step();
+        link.guest().send_slice(b"unread").unwrap();
+        for _ in 0..10 {
+            link.step();
+        }
+
+        assert_eq!(link.guest().state(), tcp::State::Closed);
+        let mut received = [0u8; 8];
+        assert_eq!(link.guest().recv_slice(&mut received), Ok(3));
+        assert_eq!(link.conn.state, ConnState::Done);
+    }
+
+    // --- whole connections, with the guest's side of the channels here ---
+
+    fn tls_client(roots: rustls::RootCertStore) -> rustls::ClientConnection {
+        let config = Arc::new(tls::client_config(roots));
+        rustls::ClientConnection::new(config, "api.fake.test".try_into().unwrap()).unwrap()
+    }
+
+    /// Serve one connection to `api.fake.test` like the poll loop does, and
+    /// return the guest's end of it. The secret is bound to another host.
+    fn connect_guest(
+        upstream: &crate::fake_upstream::FakeUpstream,
+    ) -> rustls::StreamOwned<rustls::ClientConnection, ChannelStream> {
+        use rustls::pki_types::pem::PemObject as _;
+
+        let ca = MitmCa::generate().unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        let root = rustls::pki_types::CertificateDer::from_pem_slice(ca.ca_cert_pem().as_bytes());
+        roots.add(root.unwrap()).unwrap();
+        let client = tls_client(roots);
+
+        let intercept = Intercept {
+            guest: ca::mitm_server_config(Arc::new(MitmCertResolver {
+                ca: Arc::new(Mutex::new(ca)),
+            })),
+            upstream: upstream.upstream().unwrap(),
+            deny_git_push: false,
+        };
+        let secrets = [SecretBinding::new_unchecked(
+            "ph".to_string(),
+            "REALVALUE".to_string(),
+            vec!["other.fake.test".to_string()],
+        )];
+        let host = vec!["api.fake.test".to_string()];
+        let allowlist = host::Allowlist::new(Some(host.clone()), &host);
+        let mut conn = ProxyConn::closing(SocketHandle::default());
+        let (from_guest, to_guest) = conn.open_channels();
+        let stream = ChannelStream::new(from_guest, to_guest, Arc::default());
+        std::thread::spawn(move || {
+            tls_connection_thread(
+                stream,
+                &intercept,
+                &secrets,
+                &allowlist,
+                &None,
+                &DiscoveredHosts::default(),
+            )
+        });
+        let stream = ChannelStream::new(
+            conn.from_thread.unwrap(),
+            conn.to_thread.unwrap(),
+            Arc::default(),
+        );
+        rustls::StreamOwned::new(client, stream)
+    }
+
+    fn start_upstream() -> crate::fake_upstream::FakeUpstream {
+        crate::fake_upstream::FakeUpstream::start(&["api.fake.test"]).unwrap()
+    }
+
+    const HEAD: &str = "POST /up HTTP/1.1\r\nHost: api.fake.test\r\n";
+
+    #[test]
+    fn a_large_upload_arrives_whole() {
+        let body = vec![b'x'; 20_000_000];
+        let mut chunks = Vec::new();
+        for piece in body.chunks(50_000) {
+            write!(chunks, "{:x}\r\n", piece.len()).unwrap();
+            chunks.extend_from_slice(piece);
+            chunks.extend_from_slice(b"\r\n");
+        }
+        chunks.extend_from_slice(b"0\r\n\r\n");
+
+        for (framing, sent) in [
+            ("Content-Length: 20000000", &body),
+            ("Transfer-Encoding: chunked", &chunks),
+        ] {
+            let upstream = start_upstream();
+            let mut guest = connect_guest(&upstream);
+            write!(guest, "{HEAD}{framing}\r\n\r\n").unwrap();
+            guest.write_all(sent).unwrap();
+            let response = std::io::read_to_string(&mut guest).unwrap();
+
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+            let requests = upstream.requests();
+            assert_eq!(requests.len(), 1, "{framing}");
+            let arrived = requests[0].body == body;
+            assert!(arrived, "{framing}: {} bytes", requests[0].body.len());
+        }
+    }
+
+    /// The server answers after the headers and hangs up, so the proxy can't
+    /// send it the rest.
+    #[test]
+    fn a_server_that_refuses_an_upload_early_is_heard() {
+        let upstream = start_upstream();
+        let mut guest = connect_guest(&upstream);
+
+        write!(
+            guest,
+            "POST /too-large HTTP/1.1\r\nHost: api.fake.test\r\n\
+             Content-Length: 20000000\r\n\r\n"
         )
         .unwrap();
-        // Flush remaining overlap
-        out.extend_from_slice(&overlap);
-        // As long as the original, because `Content-Length` and chunk sizes
-        // have already reached the guest.
-        assert_eq!(String::from_utf8_lossy(&out), "prefix ********* suffix");
+        // This fails when the answer is there before the upload is through.
+        let _ = guest.write_all(&vec![b'x'; 20_000_000]);
+        let mut response = [0u8; 16];
+        let mut guest = ResponseReader {
+            server: guest,
+            guest_closed: Arc::default(),
+            timeout: HEAD_TIMEOUT,
+            timeout_once_closed: HEAD_TIMEOUT,
+        };
+        guest.read_exact(&mut response).unwrap();
+
+        assert_eq!(String::from_utf8_lossy(&response), "HTTP/1.1 413 Con");
     }
 
     #[test]
-    fn scrub_chunk_secret_spans_boundary() {
-        let secret = make_secret("ph", "ABCDEFGHIJ");
-        let mut out = Vec::new();
-        let mut overlap = Vec::new();
-        // Split secret: "ABCDE" in chunk 1, "FGHIJ" in chunk 2
-        write_scrubbed_chunk(
-            &mut out,
-            b"prefix ABCDE",
-            "upstream.test",
-            std::slice::from_ref(&secret),
-            10,
-            &mut overlap,
-        )
-        .unwrap();
-        write_scrubbed_chunk(
-            &mut out,
-            b"FGHIJ suffix",
-            "upstream.test",
-            &[secret],
-            10,
-            &mut overlap,
-        )
-        .unwrap();
-        out.extend_from_slice(&overlap);
-        assert_eq!(String::from_utf8_lossy(&out), "prefix ********** suffix");
+    fn a_real_secret_late_in_an_upload_stops_it() {
+        let upstream = start_upstream();
+        let mut guest = connect_guest(&upstream);
+
+        write!(guest, "{HEAD}Content-Length: 3000000\r\n\r\n").unwrap();
+        guest.write_all(&vec![b'x'; 2_000_000]).unwrap();
+        guest.write_all(b"REALVALUE").unwrap();
+        let response = std::io::read_to_string(&mut guest).unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
+        assert!(upstream.requests().is_empty());
+    }
+
+    // --- relay_response ---
+
+    /// Relay what `server` sends, without any secrets. Returns what the guest
+    /// got.
+    fn relay(mut server: impl Read) -> (Vec<u8>, Result<(), String>) {
+        let mut guest = Vec::new();
+        let result = relay_response(&mut server, false, &mut guest, "api.fake.test", &[], &None);
+        (guest, result.map_err(|e| e.to_string()))
+    }
+
+    /// A server that goes quiet, as a socket with a read timeout reports it.
+    struct Quiet;
+
+    impl Read for Quiet {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::TimedOut.into())
+        }
     }
 
     #[test]
-    fn scrub_chunk_secret_at_end_of_stream() {
-        let secret = make_secret("ph", "TOKEN");
-        let mut out = Vec::new();
-        let mut overlap = Vec::new();
-        write_scrubbed_chunk(
-            &mut out,
-            b"data TOKEN",
-            "upstream.test",
-            &[secret],
-            5,
-            &mut overlap,
-        )
-        .unwrap();
-        // Flush overlap (may contain the tail)
-        out.extend_from_slice(&overlap);
-        assert_eq!(String::from_utf8_lossy(&out), "data *****");
+    fn a_response_that_breaks_off_is_an_error() {
+        let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+
+        let (guest, result) = relay(head.chain(&b"first half"[..]).chain(Quiet));
+        assert_eq!(
+            String::from_utf8_lossy(&guest),
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nfirst half"
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("the response of api.fake.test broke off"),
+            "{error}"
+        );
+
+        let (guest, result) = relay(&b"HTTP/1.1 200 OK\r\nX-Half: "[..]);
+        assert!(guest.is_empty(), "{guest:?}");
+        let error = result.unwrap_err();
+        assert!(error.contains("without a response"), "{error}");
+    }
+
+    /// Some servers keep the connection open whatever the request says. The
+    /// guest doesn't wait for them, and the last bytes aren't held back in
+    /// case they start a secret.
+    #[test]
+    fn a_response_ends_where_its_headers_say() {
+        for (headers, body, relayed) in [
+            ("Content-Length: 5\r\n", "hello", "hello"),
+            (
+                "Transfer-Encoding: chunked\r\n",
+                "5\r\nhello\r\n0\r\n\r\n",
+                "5\r\nhello\r\n0\r\n\r\n",
+            ),
+        ] {
+            let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n{body}");
+            let (guest, result) = relay(response.as_bytes().chain(Quiet));
+
+            assert_eq!(result, Ok(()), "{headers}");
+            let guest = String::from_utf8(guest).unwrap();
+            assert!(guest.ends_with(&format!("\r\n\r\n{relayed}")), "{guest}");
+        }
     }
 
     #[test]
-    fn scrub_chunk_no_secrets_passthrough() {
-        let mut out = Vec::new();
-        let mut overlap = Vec::new();
-        write_scrubbed_chunk(
-            &mut out,
-            b"hello world",
-            "upstream.test",
-            &[],
-            0,
-            &mut overlap,
-        )
-        .unwrap();
-        assert_eq!(out, b"hello world");
-        assert!(overlap.is_empty(), "{overlap:?}");
+    fn a_response_with_bare_line_feeds_gets_through() {
+        let (guest, result) = relay(&b"HTTP/1.0 200 OK\nServer: old\n\n<html>"[..]);
+
+        assert_eq!(result, Ok(()));
+        let guest = String::from_utf8(guest).unwrap();
+        assert!(guest.ends_with("\r\n\r\n<html>"), "{guest}");
+    }
+
+    /// Without this, polling a server that never answers would use up the
+    /// connections.
+    #[test]
+    fn a_response_has_less_time_once_the_guest_closed_its_side() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(1)))
+            .unwrap();
+        let conn = tls_client(rustls::RootCertStore::empty());
+        let mut response = ResponseReader {
+            server: rustls::StreamOwned::new(conn, sock),
+            guest_closed: Arc::new(AtomicBool::new(true)),
+            timeout: Duration::from_secs(3600),
+            timeout_once_closed: Duration::ZERO,
+        };
+
+        let error = response.read(&mut [0u8; 16]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
-    fn scrub_chunk_multiple_secrets() {
-        let s1 = make_secret("P1", "ALPHA");
-        let s2 = make_secret("P2", "BETA");
-        let mut out = Vec::new();
-        let mut overlap = Vec::new();
-        let max_len = 5;
-        write_scrubbed_chunk(
-            &mut out,
-            b"got ALPHA and BETA here",
-            "upstream.test",
-            &[s1, s2],
-            max_len,
-            &mut overlap,
-        )
-        .unwrap();
-        out.extend_from_slice(&overlap);
-        assert_eq!(String::from_utf8_lossy(&out), "got ***** and **** here");
-    }
+    fn response_headers_have_a_limit() {
+        let (guest, result) = relay(b"HTTP/1.1 200 OK\r\nX: ".chain(std::io::repeat(b'x')));
 
-    #[test]
-    fn content_encoding_gzip_detected() {
-        let resp = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n";
-        assert!(has_content_encoding(resp));
-    }
-
-    #[test]
-    fn content_encoding_identity_ignored() {
-        let resp = b"HTTP/1.1 200 OK\r\nContent-Encoding: identity\r\n\r\n";
-        assert!(!has_content_encoding(resp));
-    }
-
-    #[test]
-    fn no_content_encoding_ok() {
-        let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
-        assert!(!has_content_encoding(resp));
+        assert!(guest.is_empty(), "{guest:?}");
+        let error = result.unwrap_err();
+        assert!(error.contains("are too large"), "{error}");
     }
 }
