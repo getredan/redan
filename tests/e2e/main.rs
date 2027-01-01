@@ -608,13 +608,15 @@ fn a_forwarded_service_learns_that_the_guest_is_done() {
         &[],
     );
 
-    assert_eq!(server.join().unwrap(), "hello\n");
+    // This comes first because the server waits forever for a guest that
+    // never connects.
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("got everything"),
         "{}",
         sandbox.explain(&out)
     );
+    assert_eq!(server.join().unwrap(), "hello\n");
 }
 
 /// `[files]` applies without asking you, so a cloned project could otherwise
