@@ -323,6 +323,11 @@ fn with_children(pattern: &str) -> [(&str, String); 2] {
     [(pattern, format!("{base}/**")), (pattern, base)]
 }
 
+/// The directory `path` is in. It's empty at the top.
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
 /// The globs for the directories above what a pattern matches. A leading
 /// `**` is left out, since it matches every directory.
 fn parents_of(pattern: &str) -> Vec<(&str, String)> {
@@ -414,22 +419,24 @@ impl Rules {
     }
 
     /// Whether `path` is in a git directory that a read-only pattern covers as a
-    /// whole.
+    /// whole. Every git directory has a `HEAD`, so that's what has to match.
     fn in_read_only_git_dir(&self, path: &str) -> bool {
         let mut dir = path;
-        while let Some((parent, _)) = dir.rsplit_once('/') {
-            if self.is_git_dir(parent) && self.read_only.is_match(parent) {
-                return true;
+        while !dir.is_empty() {
+            dir = parent_of(dir);
+            if self.is_git_dir(dir) {
+                let head = Path::new(dir).join("HEAD");
+                if self.read_only.is_match(head) {
+                    return true;
+                }
             }
-            dir = parent;
         }
         false
     }
 
     /// Whether `path` is right in a git directory with another name than `.git`.
     fn is_top_of_git_dir(&self, path: &str) -> bool {
-        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        self.git_dirs.iter().any(|git_dir| git_dir == parent)
+        self.git_dirs.iter().any(|dir| dir == parent_of(path))
     }
 
     /// Whether `path` mustn't be created, removed or renamed: it's
@@ -1559,6 +1566,9 @@ mod tests {
             let rules = rules_with_git(".bare", &[pattern]);
             assert!(rules.read_only(path), "{pattern}: {path}");
         }
+        // The project itself can be a bare repository.
+        let rules = rules_with_git("", &["*"]);
+        assert!(rules.read_only("HEAD") && rules.read_only("refs/heads/main"));
     }
 
     #[test]

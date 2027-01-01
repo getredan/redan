@@ -24,7 +24,8 @@ and are injected into HTTP requests at the network layer.
   new nested `.git` would all run code on your next git command. Outside of git
   directories, `HEAD` is read-only by name. Git takes any folder with one as a
   repository and uses its config, so the guest can't create a repository in your
-  project, not even a bare one. redan refuses a
+  project, not even a bare one. Inside a git directory it still can, in a folder
+  like `.git/refs/x`, which git only uses if you go in there. redan refuses a
   mount whose source is a `.git` directory or inside one, since the paths in
   there don't have `.git` in them, and the filter's rules for it wouldn't
   match. Files the repository's config includes from the
@@ -298,7 +299,9 @@ repository, and git on your machine trusts what's in them. After a session, git
 commands like `restore`, `reset` or `commit` can therefore read or write files
 that the guest chose, also protected ones and ones outside the project. The
 filter goes by path and can't see that. If the guest doesn't have to commit, add
-`read_only = [".git"]` to `[files]`, and it can't change anything in there.
+`read_only = [".git"]` to `[files]`, and it can't change anything in there. If
+your `.git` is a file that points at another directory, like `.bare`, list that
+one too.
 
 A bare repository somewhere in your project, like a test fixture, has a config
 that the guest can change, and git uses it when you run git in that folder. It
@@ -309,8 +312,9 @@ repository if you name it with `--git-dir`.
 The filter checks a symlink's target when the guest makes or moves it, by
 the path's text. A relative link inside a directory the guest then moves,
 or a chain of links, can still end up pointing outside the project, and a
-host tool that writes through it, like a formatter, writes there. Links
-can't go into a git directory, so git itself is safe from this.
+host tool that writes through it, like a formatter, writes there. A chain that
+starts with a link you already have can also lead into a git directory. The guest
+can't put links into one, so git itself doesn't write through them.
 
 A file you hard-linked yourself to a protected path, under a name that
 isn't protected, can be changed through that name. The filter only knows

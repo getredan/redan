@@ -325,7 +325,8 @@ a hidden folder.
 
 A read-only rule like `docs/` or `*.lock` doesn't stop git in the guest from
 writing a branch called `docs` or its own `.git/index.lock`. If the guest
-doesn't have to commit, use `read_only = [".git"]`. That's safer, see
+doesn't have to commit, use `read_only = [".git"]`, or `[".git", ".bare"]` if
+your `.git` is a file that points at a bare clone in `.bare`. That's safer, see
 [the security model](docs/security-model.md#what-the-project-filter-doesnt-cover).
 
 Hidden files look like they don't exist, even ones you create while the

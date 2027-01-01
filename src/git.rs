@@ -876,7 +876,12 @@ mod tests {
 
         let rules = rules(repo.path(), repo.path());
 
-        for path in ["hooks/pre-commit", "config", "worktrees/main/commondir"] {
+        for path in [
+            "hooks/pre-commit",
+            "config",
+            "worktrees/main/commondir",
+            "objects/info/alternates",
+        ] {
             assert!(rules.read_only(path), "{path}");
         }
         assert!(!rules.read_only("main/README.md"));
