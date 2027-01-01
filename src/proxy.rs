@@ -1352,7 +1352,7 @@ fn write_scrubbed_chunk(
     let mut window = std::mem::take(scrub_overlap);
     window.extend_from_slice(chunk);
 
-    let (scrubbed, scrub_count) = crate::secret::scrub(&window, hostname, secrets);
+    let (scrubbed, scrub_count) = crate::secret::mask(&window, hostname, secrets);
     if scrub_count > 0 {
         log::info!("BODY SCRUBBED: {scrub_count} value(s)");
     }

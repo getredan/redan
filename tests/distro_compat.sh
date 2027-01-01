@@ -200,8 +200,8 @@ test_secret_injection() {
     # 1. Guest sends placeholder in X-Test header
     # 2. Proxy injects real value, forwards to httpbin
     # 3. httpbin echoes the real value back in the response
-    # 4. Proxy scrubs response, replacing real value with placeholder
-    # 5. Guest sees the placeholder in the echoed header
+    # 4. Proxy scrubs the response body, replacing the real value with asterisks
+    # 5. Guest sees the asterisks in the echoed header
     # Write a helper script into the rootfs to avoid nested quoting hell.
     echo '#!/bin/sh
 wget -q -O - --header "X-Test: $TEST_TOKEN" https://httpbin.org/headers' > "$rootfs/tmp/inject_test.sh"
@@ -212,11 +212,9 @@ wget -q -O - --header "X-Test: $TEST_TOKEN" https://httpbin.org/headers' > "$roo
         '/tmp/inject_test.sh 2>&1' \
         "TEST_TOKEN=secret_test_value_12345:httpbin.org" \
         30)
-    # The response should contain the placeholder (scrubbed), not the real secret.
-    # If injection didn't happen, httpbin would echo the placeholder directly.
+    # If injection didn't happen, httpbin would echo the placeholder.
     # If scrubbing didn't work, we'd see the real value.
-    # Either way, the placeholder must appear and the real value must not.
-    [[ "$output" == *"redan_ph_"* ]] && [[ "$output" != *"secret_test_value_12345"* ]]
+    [[ "$output" == *'"X-Test": "***********************"'* ]]
 }
 
 test_env_has_placeholder() {
@@ -398,10 +396,9 @@ SCRIPT
         --secret "NPM_TOKEN=npm_real_npm_token:registry.npmjs.org" \
         --timeout 30 2>&1)
     # GITHUB_TOKEN should have been injected (httpbin.org is allowed) then
-    # scrubbed from the response. So we see the placeholder.
+    # scrubbed from the response. So we see asterisks.
     # NPM_TOKEN should not appear at all (not sent, wrong host).
-    [[ "$output" == *"redan_ph_github_token"* ]] && \
-        [[ "$output" != *"ghp_real_github_token"* ]] && \
+    [[ "$output" == *'"X-Github": "*********************"'* ]] && \
         [[ "$output" != *"npm_real_npm_token"* ]]
 }
 

@@ -2,8 +2,9 @@
 //!
 //! Secrets are defined as bindings between a placeholder token (visible to
 //! the guest) and a real value (only in host memory). The proxy replaces
-//! placeholders with real values in outbound HTTP request headers and masks
-//! real values in inbound responses.
+//! placeholders with real values in outbound HTTP request headers and scrubs
+//! real values from inbound responses: [`scrub`] the headers, [`mask`] the
+//! body.
 //!
 //! ## Limitations
 //!
@@ -356,11 +357,10 @@ fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Mask real secret values in an HTTP response with `*`.
+/// Replace real secret values with placeholders in the headers of a response.
 ///
-/// The mask is as long as the value, because the guest already has
-/// `Content-Length` and the chunk sizes when the body streams through. It
-/// tells the guest how long the secret is, but nothing else about it.
+/// The guest can use what it gets, a renewed session cookie for example, in
+/// its next request.
 ///
 /// Only secrets whose `allowed_hosts` include `hostname` are scrubbed, so a
 /// response from one host can't expose a secret scoped to another. Mirrors
@@ -371,6 +371,30 @@ fn basic_credentials(request: &[u8]) -> Vec<Vec<u8>> {
 /// Returns the (possibly modified) response data and the number of scrubs.
 #[must_use]
 pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
+    replace_values(data, hostname, secrets, |secret| {
+        secret.placeholder().as_bytes().to_vec()
+    })
+}
+
+/// Replace every byte of real secret values with `*` in the body of a
+/// response.
+///
+/// Like [`scrub`], but the body keeps its length, because the guest already
+/// has `Content-Length` and the chunk sizes when the body streams through.
+#[must_use]
+pub fn mask(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
+    replace_values(data, hostname, secrets, |secret| {
+        b"*".repeat(secret.real_value().len())
+    })
+}
+
+/// Replace the real value of each secret that's bound to `hostname`.
+fn replace_values(
+    data: &[u8],
+    hostname: &str,
+    secrets: &[SecretBinding],
+    replacement: impl Fn(&SecretBinding) -> Vec<u8>,
+) -> (Vec<u8>, usize) {
     let mut result = data.to_vec();
     let mut count = 0;
 
@@ -382,9 +406,11 @@ pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>
         {
             continue;
         }
-        let value = secret.real_value().as_bytes();
-        let mask = b"*".repeat(value.len());
-        if let Some((replaced, n)) = byte_replace(&result, value, &mask) {
+        if let Some((replaced, n)) = byte_replace(
+            &result,
+            secret.real_value().as_bytes(),
+            &replacement(secret),
+        ) {
             result = replaced;
             count += n;
         }
@@ -577,10 +603,8 @@ mod tests {
         let resp = b"Token: ghp_RealSecretValue99 is active";
         let (result, count) = scrub(resp, "api.github.com", &secrets);
         assert_eq!(count, 1);
-        assert_eq!(
-            String::from_utf8_lossy(&result),
-            "Token: ********************* is active"
-        );
+        assert!(result.windows(18).any(|w| w == b"redan_ph_test_1234"));
+        assert!(!result.windows(21).any(|w| w == b"ghp_RealSecretValue99"));
     }
 
     #[test]
