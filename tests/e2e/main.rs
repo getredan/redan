@@ -388,6 +388,7 @@ fn a_cookie_that_the_server_renews_keeps_working() {
         get() { wget -S -O /dev/null "$@" 2> /tmp/headers; }
         get --header "Cookie: id=$TOKEN" https://api.fake.test/first
         get --header "Cookie: $(renewed)" --header "Expect: 100-continue" https://api.fake.test/second
+        cat /tmp/headers
         get --header "Cookie: $(renewed)" https://api.fake.test/third
     "#;
 
@@ -415,6 +416,12 @@ fn a_cookie_that_the_server_renews_keeps_working() {
             sandbox.explain(&out)
         );
     }
+    let second = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        second.contains("100 Continue") && !second.contains("e2e-session-7d1f"),
+        "{}",
+        sandbox.explain(&out)
+    );
     let scrubbed = sandbox
         .audit_events(&out)
         .iter()
