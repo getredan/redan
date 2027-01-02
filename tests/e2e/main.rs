@@ -1683,9 +1683,8 @@ fn agent_home_lasts_per_project() {
     );
 }
 
-/// The project filter keeps most of `.git` read-only, but the guest's
-/// everyday git still works: commits, branches, stashes and merges. A rebase
-/// isn't in there, since its todo list can run commands.
+/// The project filter keeps git's config and hooks read-only, but the guest's
+/// everyday git still works: commits, branches, stashes, merges and rebases.
 #[test]
 #[ignore = "needs the claude-code image: mise run e2e"]
 fn git_works_in_the_guest_behind_the_project_filter() {
@@ -1699,6 +1698,8 @@ fn git_works_in_the_guest_behind_the_project_filter() {
     sandbox.git(&["commit", "-q", "-m", "first"]);
     sandbox.git(&["clone", "-q", "--bare", ".", "../clone/.bare"]);
     sandbox.write("clone/.git", "gitdir: ./.bare\n");
+    sandbox.git(&["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+    sandbox.git(&["remote", "add", "origin", "https://git.example/app.git"]);
     sandbox.write("project/work.sh", GUEST_GIT_WORK);
     let clone = sandbox.path("clone");
     sandbox.write(
@@ -1752,6 +1753,18 @@ git merge topic || git rev-parse --verify MERGE_HEAD
 echo both > a.txt
 git commit -q -a -m both
 git cherry-pick topic || git cherry-pick --abort
+
+git switch -q -c rebased feature
+for n in 1 2 3; do echo $n > n$n; git add n$n; git commit -q -m n$n; done
+git rebase -q main
+GIT_SEQUENCE_EDITOR="sed -i 2s/pick/squash/" GIT_EDITOR=true git rebase -q -i HEAD~3
+git rebase topic main || GIT_EDITOR=true git rebase --skip
+git switch -q -c picked feature
+git cherry-pick rebased~1 rebased
+# Only the remote has this one.
+git switch -q theirs
+git switch -q main
+
 git tag -a v1 -m v1
 git notes add -m note
 git bisect start
@@ -1764,6 +1777,49 @@ for repo in . /clone; do
 done
 echo all-ok
 "#;
+
+/// Python environments link to programs of the image, and npm packages can ship
+/// editor and agent settings that npm has to write and remove.
+#[test]
+fn package_managers_can_work_in_the_project() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("project/node_modules/old/.claude/settings.json", "{}");
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+    let script = r"set -e
+        cd /workspace
+        mkdir -p .venv/bin packages/app
+        ln -s /bin/busybox .venv/bin/env
+        .venv/bin/env true
+        ln -s ../../../outside packages/app/outside
+        rm -r node_modules
+        mkdir -p node_modules/new/.vscode node_modules/.bin
+        echo {} > node_modules/new/.vscode/settings.json
+        ln -s ../new/cli.js node_modules/.bin/new
+        mv node_modules/new/.vscode node_modules/new/.husky
+        echo all-ok
+    ";
+
+    let out = sandbox.redan(
+        &[
+            "exec",
+            "--image",
+            "test",
+            "--timeout",
+            "60",
+            "-m",
+            &mount,
+            "-c",
+            script,
+        ],
+        &[],
+    );
+
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("all-ok"),
+        "{}",
+        sandbox.explain(&out)
+    );
+}
 
 /// `redan run` allows the hosts of your git remotes, and the guest can edit
 /// `.git/config` through `/workspace`. A remote at `https://*/repo.git` must

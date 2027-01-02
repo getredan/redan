@@ -39,6 +39,7 @@ pub mod host;
 pub mod http;
 pub mod image;
 pub mod image_meta;
+pub mod links;
 pub mod logfmt;
 pub mod net;
 pub mod policy;

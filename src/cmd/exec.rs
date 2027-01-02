@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use redan::ca::MitmCa;
 use redan::dirs::Dirs;
-use redan::filter::{BUILTIN_READ_ONLY, FilterConfig};
+use redan::filter::FilterConfig;
 use redan::git::GitPaths;
 use redan::proxy;
 use redan::secret::SecretBinding;
@@ -72,8 +72,8 @@ pub(crate) struct LaunchRequest {
     pub stage_files: Vec<(PathBuf, String, String)>,
     /// `[files] hide`: paths in the project the guest can't see.
     pub hide: Vec<String>,
-    /// `[files] read_only`: paths the guest can't change, on top of
-    /// `filter::BUILTIN_READ_ONLY`.
+    /// `[files] read_only`: paths the guest can't change, on top of redan's own
+    /// rules.
     pub read_only: Vec<String>,
     /// Launch headless Chrome with CDP and an allowlist proxy.
     pub browser: bool,
@@ -297,6 +297,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             share = vm::SESSION_SHARE
         ),
         vm::ca_install_commands(&format!("{}/ca.pem", vm::SESSION_SHARE)),
+        format!("cat {}/gitconfig >> /etc/gitconfig", vm::SESSION_SHARE),
         // The share is private to your user ID, which the agent's user may not
         // have, so it gets a copy.
         format!(
@@ -655,7 +656,9 @@ fn check_mount(spec: &str) -> Result<MountSpec, Failure> {
             mount.host
         )));
     }
-    if std::fs::canonicalize(&mount.host).is_ok_and(|p| in_git_dir(&p)) {
+    // The paths in such a mount don't have `.git` in them, so the filter's rules
+    // for it wouldn't match.
+    if std::fs::canonicalize(&mount.host).is_ok_and(|p| redan::git::in_git_dir(&p)) {
         return Err(Failure::from(format!(
             "mount source is inside a .git directory, whose config and hooks host git \
              runs: {}",
@@ -757,13 +760,6 @@ pub(crate) fn collect_secret_specs(
     Ok(specs)
 }
 
-/// Whether `path` is a `.git` directory or inside one. In a mount from inside
-/// one, the paths don't have `.git` in them, so the filter's rules for it
-/// wouldn't match.
-fn in_git_dir(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == ".git")
-}
-
 fn validate_username(user: &str) -> Result<(), String> {
     if user.is_empty() {
         return Err("username must not be empty".into());
@@ -853,9 +849,8 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
 }
 
 /// Start the project filter for the mount `tag` of `host_path`, with the
-/// built-in read-only list and the session's `[files]` rules. If it can't,
-/// the session doesn't start, since it must not see the directory
-/// unfiltered.
+/// session's `[files]` rules. If it can't, the session doesn't start, since it
+/// must not see the directory unfiltered.
 fn start_filter(
     session_id: &str,
     tag: &str,
@@ -873,11 +868,7 @@ fn start_filter(
         )));
     }
     let (base, root) = redan::filter::base_and_root(source, &cfg.project);
-    let mut read_only: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
-    read_only.extend(redan::filter::patterns_for_paths(
-        &git_paths.protected,
-        base,
-    ));
+    let mut read_only = redan::filter::patterns_for_paths(&git_paths.protected, base);
     read_only.extend(redan::filter::patterns_for_mount(
         &cfg.read_only,
         source,
@@ -899,6 +890,18 @@ fn start_filter(
 /// like `a; b` or `a & b`, and in a file of its own all of them run as the same
 /// user and in the same directory.
 const GUEST_COMMAND: &str = "/run/redan/command.sh";
+
+/// Git's system config in the guest, for a repository whose own config is
+/// read-only. By default, git writes the upstream of a new branch in there, and
+/// `git switch` fails if it can't. `git push` needs one too, unless it goes by
+/// the name of the branch. The image's own config in front of it may not end
+/// with a line break.
+const GUEST_GIT_CONFIG: &str = "
+[branch]
+\tautoSetupMerge = false
+[push]
+\tdefault = current
+";
 
 /// What a session hands its guest through the per-session share (see
 /// [`vm::SESSION_SHARE`]).
@@ -923,6 +926,7 @@ impl SessionShare<'_> {
         private_dir(dir)?;
         std::fs::write(dir.join("ca.pem"), self.ca_pem)?;
         std::fs::write(dir.join("policy"), self.policy)?;
+        std::fs::write(dir.join("gitconfig"), GUEST_GIT_CONFIG)?;
         std::fs::write(dir.join("boot.sh"), self.boot_script)?;
         std::fs::write(dir.join("session.sh"), self.session_script)?;
         std::fs::write(dir.join("command.sh"), self.command)?;
@@ -1058,14 +1062,6 @@ mod tests {
         // Wildcard secret hosts never inject (injection is exact-match on SNI),
         // so the spec must be rejected rather than silently no-op.
         assert!(parse_secret("KEY=val:*.github.com").is_err());
-    }
-
-    #[test]
-    fn in_git_dir_finds_git_anywhere_in_the_path() {
-        assert!(in_git_dir(Path::new("/home/me/project/.git")));
-        assert!(in_git_dir(Path::new("/home/me/project/.git/modules/lib")));
-        assert!(!in_git_dir(Path::new("/home/me/project")));
-        assert!(!in_git_dir(Path::new("/home/me/project/.github")));
     }
 
     #[test]

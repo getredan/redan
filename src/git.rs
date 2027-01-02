@@ -2,8 +2,10 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::links::links_and_target;
 
 /// The environment variables host git gets.
 ///
@@ -83,6 +85,12 @@ fn rev_parse(git: &mut Command, option: &str) -> Result<PathBuf, Error> {
     Ok(PathBuf::from(OsStr::from_bytes(path)))
 }
 
+/// Whether `path` is a `.git` or something in one, going by its text.
+#[must_use]
+pub fn in_git_dir(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == ".git")
+}
+
 /// The hooks git knows, see <https://git-scm.com/docs/githooks>.
 const HOOKS: &[&str] = &[
     "applypatch-msg",
@@ -115,9 +123,10 @@ const HOOKS: &[&str] = &[
     "post-index-change",
 ];
 
-/// What decides in a git directory which programs git runs, apart from its
-/// `hooks`, for one with another name than `.git`. Everything else in it stays
-/// writable, since the worktrees of a bare repository can be right inside it.
+/// What decides in a git directory which programs git runs, for one with another
+/// name than `.git`. Its `hooks` are protected too, and a todo list only runs once
+/// you continue the rebase. Everything else in it stays writable, since the
+/// worktrees of a bare repository can be right inside it.
 const GIT_DIR_CONFIG: &[&str] = &[
     "MERGE_AUTOSTASH",
     "branches",
@@ -129,10 +138,7 @@ const GIT_DIR_CONFIG: &[&str] = &[
     "info",
     "modules",
     "objects/info/alternates",
-    "rebase-apply",
-    "rebase-merge",
     "remotes",
-    "sequencer",
     "worktrees",
 ];
 
@@ -404,51 +410,6 @@ fn expand(value: &OsStr) -> Result<Option<PathBuf>, Error> {
     }
 }
 
-/// How many links the kernel follows before it gives up on a path.
-const MAX_LINKS: usize = 40;
-
-/// Every link on the way to the absolute `path`, and the place it leads to in
-/// the end, which doesn't have to exist. None of them goes through a link.
-///
-/// If the way goes through a directory and back out, that's in there too, like
-/// `web/..`, since it leads somewhere else once `web` is a link.
-fn links_and_target(path: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut links = 0;
-    let mut place = PathBuf::from("/");
-    let mut rest = path.to_path_buf();
-    loop {
-        let mut parts = rest.components();
-        let Some(part) = parts.next() else {
-            break;
-        };
-        let after = parts.as_path().to_path_buf();
-        match part {
-            Component::RootDir => place = PathBuf::from("/"),
-            Component::ParentDir => {
-                found.push(place.join(".."));
-                place.pop();
-            }
-            Component::Normal(name) => {
-                let next = place.join(name);
-                if links < MAX_LINKS
-                    && let Ok(target) = std::fs::read_link(&next)
-                {
-                    links += 1;
-                    found.push(next);
-                    rest = target.join(after);
-                    continue;
-                }
-                place = next;
-            }
-            Component::CurDir | Component::Prefix(_) => {}
-        }
-        rest = after;
-    }
-    found.push(place);
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -482,6 +443,14 @@ mod tests {
             git(repo.path(), &["config", name, value]);
         }
         repo
+    }
+
+    #[test]
+    fn in_git_dir_finds_git_anywhere_in_the_path() {
+        assert!(in_git_dir(Path::new("/home/me/project/.git")));
+        assert!(in_git_dir(Path::new("/home/me/project/.git/modules/lib")));
+        assert!(!in_git_dir(Path::new("/home/me/project")));
+        assert!(!in_git_dir(Path::new("/home/me/project/.github")));
     }
 
     #[test]

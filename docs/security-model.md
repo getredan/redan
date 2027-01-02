@@ -13,34 +13,34 @@ and are injected into HTTP requests at the network layer.
 - **Planting files the host runs**: the project is shared read-write, so
   the guest could write a git hook, `.claude/settings.json`, `.mcp.json`,
   `.envrc` or a VS Code task that runs as you on the host later. Every
-  project share goes through a FUSE filter on the host
-  (`redan fuse-filter`), and libkrun shares the filter's mount instead of
-  the directory. The filter checks each lookup, create, rename and link
-  against a built-in read-only list (`filter::BUILTIN_READ_ONLY`), so it
-  also refuses paths that don't exist yet, renames of the directories above
-  them, and setuid bits. Every `.git` directory is read-only except for
-  what git writes there in daily use (objects, refs, the index, `HEAD` and
-  the like), since `config`, `hooks`, `commondir`, a rebase's todo list or a
-  new nested `.git` would all run code on your next git command. Outside of git
-  directories, `HEAD` is read-only by name. Git takes any folder with one as a
-  repository and uses its config, so the guest can't create a repository in your
-  project, not even a bare one. Inside a git directory it still can, in a folder
-  like `.git/refs/x`, which git only uses if you go in there. redan refuses a
-  mount whose source is a `.git` directory or inside one, since the paths in
-  there don't have `.git` in them, and the filter's rules for it wouldn't
-  match. Files the repository's config includes from the
-  working tree, and the directory `core.hooksPath` points at, are read-only
-  as well, from what host git reports when the session starts. That includes
-  ones that don't exist yet, every link on the way there, config behind an
-  `includeIf` that doesn't apply right now, the template git copies into new
-  repositories, and the hooks and config of the git directory that your
+  project share goes through a FUSE filter on the host (`redan fuse-filter`),
+  and libkrun shares the filter's mount instead of the directory. The filter
+  checks each lookup, create, rename and link against a built-in read-only list
+  (`filter::BUILT_IN`), so it also refuses paths that don't exist yet, renames
+  of the directories above them, and setuid bits. The list doesn't count in
+  `node_modules`, since packages ship such files, and a folder can't be moved
+  out of there. Every `.git` directory is read-only except for what git writes
+  there in daily use (objects, refs, the index, `HEAD` and the like), since
+  `config`, `hooks`, `commondir` or a new nested `.git` would all run code on
+  your next git command. Outside of git directories, `HEAD` is read-only by
+  name. Git takes any folder with one as a repository and uses its config, so
+  the guest can't create a repository in your project, not even a bare one.
+  Inside a git directory it still can, in a folder like `.git/refs/x`, which git
+  only uses if you go in there. redan refuses a mount whose source is a `.git`
+  directory or inside one, since the paths in there don't have `.git` in them,
+  and the filter's rules for it wouldn't match. Files the repository's config
+  includes from the working tree, and the directory `core.hooksPath` points at,
+  are read-only as well, from what host git reports when the session starts.
+  That includes ones that don't exist yet, every link on the way there, config
+  behind an `includeIf` that doesn't apply right now, the template git copies
+  into new repositories, and the hooks and config of the git directory that your
   project's `.git` points at, like a bare clone in `.bare`. It counts across
   mounts, since one repository can keep its hooks in another. redan doesn't
-  start if git can't read a repository or its config. Nothing can be moved
-  into a git directory or out of one, or linked into one from outside. Symlinks
-  that point out of the mount, at a protected path or into a git directory,
-  FIFOs and device files are refused. A second mount of a folder goes by the same paths, so
-  `.vscode/tasks.json` stays read-only in a mount of `.vscode`.
+  start if git can't read a repository or its config. Nothing can be moved into
+  a git directory or out of one, or linked into one from outside. Symlinks into
+  a git directory, FIFOs and device files are refused. A second mount of a
+  folder goes by the same paths, so `.vscode/tasks.json` stays read-only in a
+  mount of `.vscode`.
   Each refusal is an `fs_deny` audit event. If the filter
   dies, the guest gets `ENOTCONN`, not the unfiltered directory.
 - **Loosening an admin policy**: `/etc/redan/policy.toml` only narrows.
@@ -306,12 +306,25 @@ can also come with a commit. You can turn that off with
 `git config --global safe.bareRepository explicit`. Git then only uses a bare
 repository if you name it with `--git-dir`.
 
-The filter checks a symlink's target when the guest makes or moves it, by
-the path's text. A relative link inside a directory the guest then moves,
-or a chain of links, can still end up pointing outside the project, and a
-host tool that writes through it, like a formatter, writes there. A chain that
-starts with a link you already have can also lead into a git directory. The guest
-can't put links into one, so git itself doesn't write through them.
+A rebase or a cherry-pick of several commits has a list of steps in `.git`, and a
+step can be a command. If the guest leaves one unfinished, have a look at
+`git rebase --edit-todo` before you run `git rebase --continue`, or drop it with
+`git rebase --quit`. `git rebase --abort` applies the changes that the rebase
+stashed, and the guest can pick those too.
+
+The guest can make symlinks that lead out of the project. They don't get it
+anywhere itself, since it only sees its own files there. But a tool on your
+machine that writes through one, like a formatter, writes to where it leads. The
+guest can't put links into a git directory, so git itself doesn't do that. redan
+refuses a mount or an audit log if a link in your project leads it out of there.
+
+The filter refuses a symlink into a git directory by the path's text. A relative
+link inside a directory the guest then moves, or a chain of links, can still lead
+into one. Git would then use a repository that the guest made in there, if you
+follow it.
+
+In `node_modules`, only `.git`, `HEAD` and your own rules are protected. Don't
+start your editor or an agent in there.
 
 A file you hard-linked yourself to a protected path, under a name that
 isn't protected, can be changed through that name. The filter only knows

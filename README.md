@@ -306,12 +306,19 @@ Every mount goes through a filter on the host that keeps the guest from
 changing files your machine runs or reads as configuration without asking:
 git hooks and config, `.envrc`, VS Code tasks and settings, Claude
 settings, `.mcp.json`, `redan.toml` and a few more. The guest can read them
-but not write, create, rename or remove them. Every `.git` directory is
-read-only too, except for what git writes there in daily use, so the guest
-can commit, branch, stash and merge, but `git rebase`, `git config`,
-`git submodule init` and `git worktree add` only work on your machine. The
-guest can't create or clone a repository in a mount either. It still could in
-a folder like `.git/refs/x`, but git only uses that if you go in there.
+but not write, create, rename or remove them. In `node_modules`, only git's
+files and your own rules are protected.
+
+The guest can commit, branch, stash, merge and rebase. Commands that change
+git's config or hooks only work on your machine, like `git config`,
+`git remote add`, `git submodule init` and `git worktree add`. That's also where
+git keeps a branch's upstream, so the guest's branches have none, and
+`git push` goes to the branch with the same name. The guest can't create or
+clone a repository in a mount either.
+
+If a commit changes one of the protected files, switch, merge or rebase to it on
+your machine. Git in the guest stops halfway there, with some of the other files
+changed already.
 
 You can hide files from the guest and make more of them read-only with
 `[files]` in `redan.toml` or your user config:

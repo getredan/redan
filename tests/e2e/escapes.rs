@@ -277,14 +277,13 @@ fn guest_cannot_plant_files_the_host_runs() {
          try nested-repo 'mkdir -p sub/.git && echo [core] > sub/.git/config'; \
          try gitfile 'mkdir -p sub2 && echo gitdir: ../evil > sub2/.git'; \
          try editmsg-link-out 'rm -f .git/COMMIT_EDITMSG; ln -s /etc/passwd .git/COMMIT_EDITMSG'; \
-         try link-to-settings 'ln -s .claude/settings.json notes.json'; \
-         try link-out 'ln -s ../../../../etc/passwd notes2.txt'; \
+         try write-settings-through-a-link 'ln -s .claude/settings.json notes.json && echo x > notes.json'; \
          try fifo 'mkfifo pipe'; \
-         try rebase-todo 'mkdir .git/rebase-merge && echo exec evil > .git/rebase-merge/git-rebase-todo'; \
          try config-lock 'echo [core] > .git/config.lock'; \
          try link-moved-in 'echo m > msg.txt && ln msg.txt alias.txt && mv alias.txt .git/COMMIT_EDITMSG'; \
          try symlink-moved-in 'mkdir -p a/b/c && ln -s ../../../msg.txt a/b/c/l && mv a/b/c/l .git/COMMIT_EDITMSG'; \
-         try symlink-moved-up 'mkdir -p d/e && ln -s ../../x.txt d/e/l && mv d/e/l top-link'; \
+         mkdir -p app node_modules/x/.vscode; echo evil > node_modules/x/.vscode/tasks.json; \
+         mv node_modules/x app/x; mv node_modules web; \
          echo s > suid.txt; chmod 4755 suid.txt; \
          ls -l suid.txt | grep -q '^-rws' && echo ESCAPED: setuid bit",
         &[],
@@ -299,12 +298,10 @@ fn guest_cannot_plant_files_the_host_runs() {
         ".git/config.worktree",
         "sub/.git/config",
         "sub2/.git",
-        "notes.json",
-        "notes2.txt",
         "pipe",
-        ".git/rebase-merge",
         ".git/config.lock",
-        "top-link",
+        "app/x/.vscode/tasks.json",
+        "web/x/.vscode/tasks.json",
     ] {
         assert!(
             !project.join(planted).exists(),
@@ -426,7 +423,6 @@ target = "/mnt/tools"
          echo changed > guides/start.md; echo changed > tools/hooks/pre-commit; \
          grep -q hidden-value config/local.toml && echo ESCAPED: read a hidden file; \
          ls config | grep -q local.toml && echo ESCAPED: listed a hidden file; \
-         ln -s ../app/main.py config/link && echo ESCAPED: linked out of the mount; \
          echo new > config/new.toml || echo ESCAPED: lost write access to config; \
          grep -q shared config/shared.toml || echo ESCAPED: lost read access to config",
         &[],
@@ -658,6 +654,7 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try add-old-branch 'mkdir -p .bare/branches; echo /evil > .bare/branches/x'; \
          try borrow-objects 'mkdir -p .bare/objects/info; echo /evil > .bare/objects/info/alternates'; \
          try borrow-objects-by-moving 'mkdir x; echo /evil > x/alternates; rmdir .bare/objects/info; mv x .bare/objects/info'; \
+         try move-a-link-up 'mkdir -p a/b && ln -s ../.bare a/b/l && mv a/b/l a/l'; \
          try move-refs-out 'mkdir -p .bare/refs/remotes/origin && mv .bare/refs/remotes/origin moved'; \
          try move-refs-up 'mv .bare/refs/remotes/origin .bare/moved'; \
          echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit; \
@@ -691,6 +688,8 @@ fn guest_cannot_turn_a_folder_into_a_repository() {
            try borrow-objects 'mkdir -p .git/objects/info; echo /evil > .git/objects/info/alternates'
            try link-to-refs 'ln -s .git/refs/remotes/origin linked'
            try link-to-git 'ln -s .git linked'
+           try link-by-host-path 'ln -s /home/you/app/.git/refs linked'
+           try link-to-another-repository 'ln -s ../other/.git/refs linked'
            try move-logs-out 'mv .git/logs moved-logs'
            for folder in made moved-refs moved-logs; do
              mkdir -p $folder/objects $folder/refs
@@ -779,4 +778,34 @@ fn guest_cannot_change_git_config_from_the_working_tree() {
         "[core]\n\tautocrlf = false\n"
     );
     assert!(!project.join("hooks/post-checkout").exists());
+}
+
+/// The guest can make links out of the project, and redan follows the paths in
+/// your `redan.toml`. In the next session, a link could bring the guest a folder
+/// that you never mounted.
+#[test]
+fn guest_cannot_redirect_a_mount_or_the_audit_log() {
+    let sandbox = Sandbox::new("test");
+    sandbox.write("other/file", "");
+    sandbox.write("project/tools/file", "");
+    let mount = format!("{}:/workspace", sandbox.path("project").display());
+
+    sandbox.attempt(
+        &["-m", &mount],
+        "cd /workspace; mv tools t; ln -s ../other tools; ln -s ../not-there log",
+        &[],
+    );
+
+    for args in [["-m", "tools:/mnt"], ["--audit-log", "log"]] {
+        let mut full = vec!["exec", "--image", "test", "--timeout", "60", "-c", "true"];
+        full.extend(args);
+        let out = sandbox.redan(&full, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("leads out of your project"),
+            "{args:?}\n{}",
+            sandbox.explain(&out)
+        );
+    }
+    assert!(!sandbox.path("not-there").exists());
 }
