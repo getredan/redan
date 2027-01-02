@@ -659,9 +659,14 @@ pub(crate) fn check_audit_log(cfg: &LaunchRequest) -> Result<(), Failure> {
 fn open_audit_log(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<File, Failure> {
     let opened = match &cfg.audit_log_path {
         Some(path) => redan::links::open_to_append(Path::new(path), &guest_dirs(cfg)?),
-        None => redan::links::open_to_append(&session::audit_log_path(session_id, dirs), &[]),
+        // It's in redan's own directory, and a link on the way there is yours.
+        None => File::options()
+            .create(true)
+            .append(true)
+            .open(session::audit_log_path(session_id, dirs))
+            .map_err(|e| e.to_string()),
     };
-    opened.map_err(|e| Failure::from(format!("error: audit log: {e}")))
+    opened.map_err(|e| Failure::from(format!("error: cannot open the audit log: {e}")))
 }
 
 /// Where a guest can make links: your project and every mount.

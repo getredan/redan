@@ -791,13 +791,17 @@ fn guest_cannot_redirect_a_mount_or_the_audit_log() {
     sandbox.write("other/file", "");
     sandbox.write("shared/tools/file", "");
     sandbox.write("project/tools/file", "");
+    sandbox.git(&["init", "-q", "../checkout"]);
+    sandbox.write("checkout/tools/file", "");
     let project = format!("{}:/workspace", sandbox.path("project").display());
+    let checkout = format!("{}:/checkout", sandbox.path("checkout").display());
+    let checkout_tools = format!("{}:/mnt", sandbox.path("checkout/tools").display());
     let shared = format!("{}:/shared", sandbox.path("shared").display());
     let shared_tools = format!("{}:/mnt", sandbox.path("shared/tools").display());
 
     sandbox.attempt(
-        &["-m", &project, "-m", &shared],
-        "for dir in /workspace /shared; do cd $dir; mv tools t; ln -s ../other tools; done; \
+        &["-m", &project, "-m", &shared, "-m", &checkout],
+        "for dir in /workspace /shared /checkout; do cd $dir; mv tools t; ln -s ../other tools; done; \
          ln -s ../not-there /workspace/log",
         &[],
     );
@@ -805,6 +809,7 @@ fn guest_cannot_redirect_a_mount_or_the_audit_log() {
     for args in [
         vec!["-m", "tools:/mnt"],
         vec!["-m", &shared, "-m", &shared_tools],
+        vec!["-m", &checkout_tools],
         vec!["--audit-log", "log"],
     ] {
         let mut full = vec!["exec", "--image", "test", "--timeout", "60", "-c", "true"];

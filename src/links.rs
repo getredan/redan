@@ -53,11 +53,12 @@ pub fn links_and_target(path: &Path) -> Vec<PathBuf> {
 
 /// The place `path` leads to, without a link on the way. It doesn't have to exist.
 ///
-/// The guest can make links in `dirs`, and a later session would follow them.
+/// The guest can make links in `dirs`, and a later session would follow them. The
+/// same goes for any git checkout, since an earlier session could have used it.
 ///
 /// # Errors
 ///
-/// Returns a message if a link in one of `dirs` leads out of it.
+/// Returns a message if a link in one of `dirs` or in a checkout leads out of it.
 pub fn resolve(path: &Path, dirs: &[PathBuf]) -> Result<PathBuf, String> {
     let absolute =
         std::path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
@@ -68,7 +69,13 @@ pub fn resolve(path: &Path, dirs: &[PathBuf]) -> Result<PathBuf, String> {
         if place.ends_with("..") {
             continue;
         }
-        for dir in dirs {
+        let mut guest_dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        for dir in place.ancestors().skip(1) {
+            if dir.join(".git").exists() {
+                guest_dirs.push(dir);
+            }
+        }
+        for dir in guest_dirs {
             if place.starts_with(dir) && !target.starts_with(dir) {
                 return Err(format!(
                     "{path} leads out of {dir}, to {target}. If that's what you want, use \
@@ -127,8 +134,7 @@ fn append_without_links(path: &Path) -> std::io::Result<File> {
 ///
 /// # Errors
 ///
-/// Returns a message if a link in one of `dirs` leads out of it, see [`resolve`],
-/// or if the file can't be opened.
+/// Returns a message if [`resolve`] refuses `path`, or if the file can't be opened.
 pub fn open_to_append(path: &Path, dirs: &[PathBuf]) -> Result<File, String> {
     let target = resolve(path, dirs)?;
     // `/dev/stderr` can lead to a pipe, which only has a link in `/proc`.
@@ -137,7 +143,7 @@ pub fn open_to_append(path: &Path, dirs: &[PathBuf]) -> Result<File, String> {
     } else {
         append_without_links(&target)
     };
-    opened.map_err(|e| format!("cannot open {}: {e}", path.display()))
+    opened.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -184,6 +190,28 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// The guest of an earlier session could have made it, even if this session
+    /// doesn't use the checkout.
+    #[test]
+    fn a_link_out_of_a_checkout_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        for name in ["repo/.git", "repo/docs", "plain", "lib"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        symlink("../lib", dir.join("repo/out")).unwrap();
+        symlink("docs", dir.join("repo/inside")).unwrap();
+        symlink("../lib", dir.join("plain/out")).unwrap();
+
+        let refused = resolve(&dir.join("repo/out"), &[]).unwrap_err();
+        assert!(refused.contains("leads out of"), "{refused}");
+        assert_eq!(
+            resolve(&dir.join("repo/inside"), &[]),
+            Ok(dir.join("repo/docs"))
+        );
+        assert_eq!(resolve(&dir.join("plain/out"), &[]), Ok(dir.join("lib")));
     }
 
     #[test]
