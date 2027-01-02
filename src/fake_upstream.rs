@@ -18,6 +18,9 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
+use crate::body::BodyReader;
+use crate::http::RequestHead;
+use crate::proxy::read_request_head;
 use crate::tls::Upstream;
 
 /// One request as it arrived at the fake server, after the proxy injected
@@ -35,8 +38,12 @@ pub struct Request {
 /// the request's own head as the body, and keeps a record of each request.
 ///
 /// It sends a `Cookie` back as `Set-Cookie`, like a server that renews a
-/// session, and `100 Continue` with the same cookie first if the request
-/// expects that.
+/// session.
+///
+/// Three paths are different: `/bytes/<n>` answers with `n` times an `x`,
+/// `/continue` sends `100 Continue` with the same cookie before the response,
+/// and `/too-large` answers with `413` right after the headers and hangs up,
+/// so the request never counts as a whole one.
 pub struct FakeUpstream {
     addr: SocketAddr,
     hosts: Vec<String>,
@@ -95,14 +102,7 @@ impl FakeUpstream {
             for stream in listener.incoming().flatten() {
                 let config = Arc::clone(&config);
                 let recorded = Arc::clone(&recorded);
-                std::thread::spawn(move || {
-                    if let Some(request) = serve(stream, config) {
-                        recorded
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push(request);
-                    }
-                });
+                std::thread::spawn(move || serve(stream, config, &recorded));
             }
         });
 
@@ -115,7 +115,8 @@ impl FakeUpstream {
         })
     }
 
-    /// Every request so far, in the order they finished.
+    /// Every request so far, in the order they arrived. One that has its
+    /// answer is always in here.
     #[must_use]
     pub fn requests(&self) -> Vec<Request> {
         self.requests
@@ -170,67 +171,62 @@ impl FakeUpstream {
     }
 }
 
-/// Answer one connection. Returns the request, or `None` if the client went
-/// away before sending a whole one.
-fn serve(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> Option<Request> {
+/// Record the request of one connection and answer it. `None` means that the
+/// client went away or sent something that isn't a request.
+fn serve(
+    stream: TcpStream,
+    config: Arc<rustls::ServerConfig>,
+    recorded: &Mutex<Vec<Request>>,
+) -> Option<()> {
+    // Otherwise a small answer can still wait in the kernel when this hangs up,
+    // and with unread data that throws the answer away.
+    stream.set_nodelay(true).ok()?;
     let conn = rustls::ServerConnection::new(config).ok()?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
-    let mut data = Vec::new();
-    let mut buf = [0u8; 16384];
-    let (head_len, body_len) = loop {
-        let n = tls.read(&mut buf).ok()?;
-        data.extend_from_slice(buf.get(..n)?);
-        if n == 0 {
-            return None;
-        }
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut req = httparse::Request::new(&mut headers);
-        if let Ok(httparse::Status::Complete(head_len)) = req.parse(&data) {
-            let content_length = req
-                .headers
-                .iter()
-                .find(|header| header.name.eq_ignore_ascii_case("content-length"));
-            let body_len: usize = if let Some(header) = content_length
-                && let Ok(value) = std::str::from_utf8(header.value)
-                && let Ok(length) = value.parse()
-            {
-                length
-            } else {
-                0
-            };
-            break (head_len, body_len);
-        }
-    };
-    let end = head_len.checked_add(body_len)?;
-    while data.len() < end {
-        let n = tls.read(&mut buf).ok()?;
-        if n == 0 {
-            return None;
-        }
-        data.extend_from_slice(buf.get(..n)?);
+    let data = read_request_head(&mut tls).ok()??;
+    let request = RequestHead::parse(&data).ok()??;
+    let framing = request.framing().ok()?;
+    let (head, body_start) = data.split_at_checked(request.body_offset())?;
+    let head = String::from_utf8_lossy(head).into_owned();
+    let path = head.split(' ').nth(1)?;
+    if path == "/too-large" {
+        let response = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
+        tls.write_all(response.as_bytes()).ok()?;
+        return None;
     }
+    let mut body = Vec::new();
+    BodyReader::new(body_start.chain(&mut tls), framing)
+        .read_to_end(&mut body)
+        .ok()?;
+    recorded
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Request {
+            host: tls.conn.server_name().unwrap_or_default().to_string(),
+            head: head.clone(),
+            body,
+        });
 
-    let head = String::from_utf8_lossy(data.get(..head_len)?).into_owned();
     let cookie = match head.lines().find(|line| line.starts_with("Cookie: ")) {
         Some(line) => format!("Set-{line}\r\n"),
         None => String::new(),
     };
-    let interim = if head.contains("Expect: 100-continue\r\n") {
+    let interim = if path == "/continue" {
         format!("HTTP/1.1 100 Continue\r\n{cookie}\r\n")
     } else {
         String::new()
     };
+    let content = match path.strip_prefix("/bytes/") {
+        Some(n) => vec![b'x'; n.parse().ok()?],
+        None => head.as_bytes().to_vec(),
+    };
     let response = format!(
         "{interim}HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
-         Content-Length: {}\r\n{cookie}Connection: close\r\n\r\n{head}",
-        head.len()
+         Content-Length: {}\r\n{cookie}Connection: close\r\n\r\n",
+        content.len()
     );
     tls.write_all(response.as_bytes()).ok()?;
+    tls.write_all(&content).ok()?;
     tls.conn.send_close_notify();
-    let _ = tls.flush();
-    Some(Request {
-        host: tls.conn.server_name().unwrap_or_default().to_string(),
-        head,
-        body: data.get(head_len..end)?.to_vec(),
-    })
+    tls.flush().ok()
 }

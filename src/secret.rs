@@ -54,6 +54,14 @@ impl SecretBinding {
     pub fn allowed_hosts(&self) -> &[String] {
         &self.allowed_hosts
     }
+
+    /// Whether `hostname` may get the real value.
+    #[must_use]
+    pub fn is_bound_to(&self, hostname: &str) -> bool {
+        self.allowed_hosts
+            .iter()
+            .any(|host| host.eq_ignore_ascii_case(hostname))
+    }
 }
 
 impl SecretBinding {
@@ -166,11 +174,7 @@ pub fn inject(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8
     let mut count = 0;
 
     for secret in secrets {
-        if !secret
-            .allowed_hosts()
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(hostname))
-        {
+        if !secret.is_bound_to(hostname) {
             continue;
         }
         if let Some((replaced, n)) = byte_replace(
@@ -216,11 +220,7 @@ pub fn inject(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8
 fn inject_basic_auth(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
     let applicable: Vec<&SecretBinding> = secrets
         .iter()
-        .filter(|s| {
-            s.allowed_hosts()
-                .iter()
-                .any(|h| h.eq_ignore_ascii_case(hostname))
-        })
+        .filter(|secret| secret.is_bound_to(hostname))
         .collect();
 
     if applicable.is_empty() {
@@ -311,11 +311,7 @@ pub fn misdirected_secret<'a>(
 ) -> Option<&'a SecretBinding> {
     let basic = basic_credentials(request);
     for secret in secrets {
-        if secret
-            .allowed_hosts()
-            .iter()
-            .any(|host| host.eq_ignore_ascii_case(hostname))
-        {
+        if secret.is_bound_to(hostname) {
             continue;
         }
         let value = secret.real_value().as_bytes();
@@ -332,7 +328,8 @@ pub fn misdirected_secret<'a>(
 }
 
 /// Whether `needle` occurs in `haystack`. An empty needle never does.
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+#[must_use]
+pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && haystack
             .windows(needle.len())
@@ -376,7 +373,7 @@ pub fn scrub(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>
 /// response.
 ///
 /// Like [`scrub`], but the body keeps its length, because the guest already
-/// has `Content-Length` and the chunk sizes when the body streams through.
+/// has `Content-Length` when the body streams through.
 #[must_use]
 pub fn mask(data: &[u8], hostname: &str, secrets: &[SecretBinding]) -> (Vec<u8>, usize) {
     replace_values(data, hostname, secrets, |secret| {
@@ -397,11 +394,7 @@ fn replace_values(
     let mut count = 0;
 
     for secret in secrets {
-        if !secret
-            .allowed_hosts()
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(hostname))
-        {
+        if !secret.is_bound_to(hostname) {
             continue;
         }
         if let Some((replaced, n)) = byte_replace(
@@ -422,7 +415,8 @@ fn replace_values(
 /// Strips Accept-Encoding (forces uncompressed responses for scrubbing)
 /// and forces Connection: close (so upstream closes after the response,
 /// preventing keep-alive stalls on responses with no Content-Length or
-/// Transfer-Encoding).
+/// Transfer-Encoding). Strips Expect too, because the proxy answers that
+/// itself.
 ///
 /// Uses httparse for header parsing to handle RFC 7230 edge cases
 /// (obs-fold, case-insensitive names). The body is passed through
@@ -445,7 +439,9 @@ pub fn rewrite_request_headers(data: &[u8]) -> Vec<u8> {
 
     let mut has_connection = false;
     for header in req.headers.iter() {
-        if header.name.eq_ignore_ascii_case("accept-encoding") {
+        if header.name.eq_ignore_ascii_case("accept-encoding")
+            || header.name.eq_ignore_ascii_case("expect")
+        {
             continue;
         }
         if header.name.eq_ignore_ascii_case("connection") {

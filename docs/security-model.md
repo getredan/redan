@@ -68,7 +68,8 @@ and are injected into HTTP requests at the network layer.
   scrubbing missed, a request carrying it to a host its secret isn't bound
   to is refused with a 403 and a `secret_for_other_host` audit event. The
   proxy looks for it in the request line, the headers, the body and decoded
-  Basic credentials.
+  Basic credentials. A body streams through, so when the value comes late in
+  an upload, the server has the part before it, but not the value.
 - **Guest DNS exfiltration**: all guest DNS queries resolve to the
   gateway IP via synthetic DNS. No guest DNS queries leave the host.
   However, the host proxy makes real DNS queries (via the system
@@ -114,23 +115,9 @@ Secrets reflected in any encoded form will not be caught:
 - JSON unicode escapes (`\u0041`)
 - HTML entity encoding
 - Compression (gzip, brotli) -- mitigated by stripping Accept-Encoding
-- Chunked Transfer-Encoding framing in responses (chunk headers can
-  split a secret across chunk boundaries)
 
 The same goes for a secret that the guest fetches in pieces with `Range`
 requests, and for one in the response of a host it isn't bound to.
-
-#### Chunked Transfer-Encoding
-
-Redan rejects incoming requests with `Transfer-Encoding: chunked`
-(responds with HTTP 411 Length Required). The proxy reads request
-bodies using `Content-Length`; chunked encoding has no length, so
-the body would be truncated.
-
-For upstream responses, servers may use chunked encoding regardless
-of the request. Chunk framing bytes embedded in the response stream
-can split a secret across chunk boundaries, preventing literal
-match during scrubbing. This is a documented scrubbing limitation.
 
 Scrubbing is a safety net, not the load-bearing wall. The primary
 defense is that secrets are only injected for allowed hosts.

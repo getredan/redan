@@ -23,6 +23,7 @@ pub fn check_kvm() -> std::io::Result<()> {
 
 pub mod audit;
 pub mod auto_detect;
+pub mod body;
 pub mod browser;
 pub mod ca;
 pub mod config;
