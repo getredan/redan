@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -167,14 +169,16 @@ struct GuestResult {
     reason = "one guest lifecycle (setup, boot, wait) sharing secrets, proxy and VM state"
 )]
 fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<GuestResult, Failure> {
-    // Use session audit log if no explicit --audit-log
-    let session_audit = session::audit_log_path(session_id, dirs);
-    let audit_log_path = cfg
-        .audit_log_path
-        .clone()
-        .unwrap_or_else(|| session_audit.to_string_lossy().into_owned());
-    let audit_log = redan::audit::open(Path::new(&audit_log_path))
-        .map_err(|e| Failure::from(format!("cannot open audit log {audit_log_path}: {e}")))?;
+    let audit_file = open_audit_log(cfg, session_id, dirs)?;
+    // The filters are processes of their own and open the same file through this
+    // path, even if the guest of another session puts a link in its place.
+    let audit_log_path = PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        audit_file.as_raw_fd()
+    ));
+    let audit_log = redan::audit::open(&audit_log_path)
+        .map_err(|e| Failure::from(format!("cannot open the audit log: {e}")))?;
 
     let ca = MitmCa::generate()
         .map_err(|e| Failure::from(format!("failed to generate MITM CA: {e}")))?;
@@ -267,7 +271,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             &source,
             cfg,
             &git_paths,
-            Some(&audit_log_path),
+            &audit_log_path,
             dirs,
         )?;
         virtiofs_mounts.push((
@@ -651,6 +655,15 @@ pub(crate) fn check_audit_log(cfg: &LaunchRequest) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Open the log that `--audit-log` or your config names, or the session's own.
+fn open_audit_log(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<File, Failure> {
+    let opened = match &cfg.audit_log_path {
+        Some(path) => redan::links::open_to_append(Path::new(path), &guest_dirs(cfg)?),
+        None => redan::links::open_to_append(&session::audit_log_path(session_id, dirs), &[]),
+    };
+    opened.map_err(|e| Failure::from(format!("error: audit log: {e}")))
+}
+
 /// Where a guest can make links: your project and every mount.
 fn guest_dirs(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
     let mut dirs = vec![cfg.project.clone()];
@@ -894,7 +907,7 @@ fn start_filter(
     source: &Path,
     cfg: &LaunchRequest,
     git_paths: &GitPaths,
-    audit_log_path: Option<&str>,
+    audit_log_path: &Path,
     dirs: &Dirs,
 ) -> Result<FilterProcess, Failure> {
     let mountpoint = session::mounts_dir(session_id, dirs).join(tag);
@@ -918,7 +931,7 @@ fn start_filter(
         hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
         read_only,
         git_dirs: redan::filter::paths_below(&git_paths.git_dirs, base),
-        audit_log: audit_log_path.map(PathBuf::from),
+        audit_log: Some(audit_log_path.to_path_buf()),
     };
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))
 }

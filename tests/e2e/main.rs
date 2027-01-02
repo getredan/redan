@@ -1773,6 +1773,7 @@ for repo in . /clone; do
   git -C $repo branch old
   git -C $repo pack-refs --all
   git -C $repo branch -D old
+  git -C $repo branch node_modules
   git -C $repo gc -q
 done
 echo all-ok

@@ -973,8 +973,9 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
             return Err(err(libc::EACCES));
         }
         // A directory with settings of a package would become one of the
-        // project's. For this error, `mv` copies it instead, file by file.
-        if in_node_modules(&old) != in_node_modules(&new) {
+        // project's. For this error, `mv` copies it instead, file by file. In a
+        // git directory, `node_modules` is only the name of a branch.
+        if !from_git && in_node_modules(&old) != in_node_modules(&new) {
             return Err(err(libc::EXDEV));
         }
         // A moved symlink resolves from its new place.

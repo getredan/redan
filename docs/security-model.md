@@ -325,7 +325,8 @@ into one. Git would then use a repository that the guest made in there, if you
 follow it.
 
 In `node_modules`, only `.git`, `HEAD` and your own rules are protected. Don't
-start your editor or an agent in there.
+start your editor or an agent in there, or in a folder that's a link into it,
+which the guest can make anywhere in the project.
 
 A file you hard-linked yourself to a protected path, under a name that
 isn't protected, can be changed through that name. The filter only knows

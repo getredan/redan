@@ -94,19 +94,55 @@ pub fn open_without_links(path: &Path) -> std::io::Result<File> {
     for name in path.components().skip(1) {
         // `O_NOFOLLOW` only counts for the last name in a path, so this opens one
         // at a time, starting at the directory before it.
-        let next = Path::new("/proc/self/fd")
-            .join(dir.as_raw_fd().to_string())
-            .join(name);
         dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(next)?;
+            .open(path_in(&dir, name.as_ref()))?;
     }
     Ok(dir)
 }
 
+/// The path of `name` in the open directory `dir`, wherever that is by now.
+fn path_in(dir: &File, name: &Path) -> PathBuf {
+    Path::new("/proc/self/fd")
+        .join(dir.as_raw_fd().to_string())
+        .join(name)
+}
+
+/// Open the file at the absolute `path` for appending, create it if needed, and
+/// refuse a link anywhere on the way.
+fn append_without_links(path: &Path) -> std::io::Result<File> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::IsADirectory.into());
+    };
+    let dir = open_without_links(parent)?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path_in(&dir, name.as_ref()))
+}
+
+/// Open the file that `path` leads to for appending, and create it if needed.
+///
+/// # Errors
+///
+/// Returns a message if a link in one of `dirs` leads out of it, see [`resolve`],
+/// or if the file can't be opened.
+pub fn open_to_append(path: &Path, dirs: &[PathBuf]) -> Result<File, String> {
+    let target = resolve(path, dirs)?;
+    // `/dev/stderr` can lead to a pipe, which only has a link in `/proc`.
+    let opened = if target.starts_with("/proc") {
+        OpenOptions::new().append(true).open(path)
+    } else {
+        append_without_links(&target)
+    };
+    opened.map_err(|e| format!("cannot open {}: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::symlink;
 
     use super::*;
@@ -161,5 +197,39 @@ mod tests {
         for path in ["link", "link/tools"] {
             assert!(open_without_links(&dir.join(path)).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_file_behind_a_link_isnt_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(dir.join("real")).unwrap();
+        symlink("real", dir.join("link")).unwrap();
+        symlink("real/other", dir.join("log")).unwrap();
+
+        for path in ["log", "link/other"] {
+            assert!(append_without_links(&dir.join(path)).is_err(), "{path}");
+        }
+        assert!(!dir.join("real/other").exists());
+
+        for text in ["a", "b"] {
+            let mut log = append_without_links(&dir.join("real/log")).unwrap();
+            log.write_all(text.as_bytes()).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("real/log")).unwrap(), "ab");
+    }
+
+    #[test]
+    fn a_pipe_like_stderr_can_be_written() {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let path = format!("/dev/fd/{}", writer.as_raw_fd());
+
+        let mut log = open_to_append(Path::new(&path), &[]).unwrap();
+        log.write_all(b"event").unwrap();
+        drop((log, writer));
+
+        let mut written = String::new();
+        reader.read_to_string(&mut written).unwrap();
+        assert_eq!(written, "event");
     }
 }
