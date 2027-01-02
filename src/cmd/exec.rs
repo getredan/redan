@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use redan::ca::MitmCa;
 use redan::dirs::Dirs;
-use redan::filter::{BUILTIN_READ_ONLY, FilterConfig};
+use redan::filter::FilterConfig;
 use redan::git::GitPaths;
 use redan::proxy;
 use redan::secret::SecretBinding;
@@ -72,8 +74,8 @@ pub(crate) struct LaunchRequest {
     pub stage_files: Vec<(PathBuf, String, String)>,
     /// `[files] hide`: paths in the project the guest can't see.
     pub hide: Vec<String>,
-    /// `[files] read_only`: paths the guest can't change, on top of
-    /// `filter::BUILTIN_READ_ONLY`.
+    /// `[files] read_only`: paths the guest can't change, on top of redan's own
+    /// rules.
     pub read_only: Vec<String>,
     /// Launch headless Chrome with CDP and an allowlist proxy.
     pub browser: bool,
@@ -167,14 +169,16 @@ struct GuestResult {
     reason = "one guest lifecycle (setup, boot, wait) sharing secrets, proxy and VM state"
 )]
 fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<GuestResult, Failure> {
-    // Use session audit log if no explicit --audit-log
-    let session_audit = session::audit_log_path(session_id, dirs);
-    let audit_log_path = cfg
-        .audit_log_path
-        .clone()
-        .unwrap_or_else(|| session_audit.to_string_lossy().into_owned());
-    let audit_log = redan::audit::open(Path::new(&audit_log_path))
-        .map_err(|e| Failure::from(format!("cannot open audit log {audit_log_path}: {e}")))?;
+    let audit_file = open_audit_log(cfg, session_id, dirs)?;
+    // The filters are processes of their own and open the same file through this
+    // path, even if the guest of another session puts a link in its place.
+    let audit_log_path = PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        audit_file.as_raw_fd()
+    ));
+    let audit_log = redan::audit::open(&audit_log_path)
+        .map_err(|e| Failure::from(format!("cannot open the audit log: {e}")))?;
 
     let ca = MitmCa::generate()
         .map_err(|e| Failure::from(format!("failed to generate MITM CA: {e}")))?;
@@ -236,15 +240,14 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // relative paths) instead of in `/`.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     let mut workdir: Option<(usize, String)> = None;
-    let git_paths = git_paths(cfg)?;
-    for (i, spec) in cfg.mount_specs.iter().enumerate() {
+    let mounts = mounts(cfg)?;
+    let git_paths = git_paths(&cfg.project, &mounts)?;
+    for (i, Mount { spec, source }) in mounts.into_iter().enumerate() {
         let MountSpec {
             host: host_path,
             guest: guest_path,
             read_only,
-        } = check_mount(spec)?;
-        let source = std::fs::canonicalize(&host_path)
-            .map_err(|e| Failure::from(format!("error: cannot resolve {host_path}: {e}")))?;
+        } = spec;
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
         if let Some(cwd) = &cwd
@@ -268,7 +271,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             &source,
             cfg,
             &git_paths,
-            Some(&audit_log_path),
+            &audit_log_path,
             dirs,
         )?;
         virtiofs_mounts.push((
@@ -297,6 +300,7 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
             share = vm::SESSION_SHARE
         ),
         vm::ca_install_commands(&format!("{}/ca.pem", vm::SESSION_SHARE)),
+        format!("cat {}/gitconfig >> /etc/gitconfig", vm::SESSION_SHARE),
         // The share is private to your user ID, which the agent's user may not
         // have, so it gets a copy.
         format!(
@@ -622,21 +626,73 @@ fn invalid_secret(spec: &str, e: &str) -> Failure {
     }
 }
 
-/// What the filter has to know about git in your project and in every mount. A
-/// repository can keep its hooks in another one, so each mount needs the paths
-/// of all of them.
-pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<GitPaths, Failure> {
-    // Without a mount, the guest can't change any of them.
-    if cfg.mount_specs.is_empty() {
-        return Ok(GitPaths::default());
+/// A mount and the directory on the host that it leads to.
+pub(crate) struct Mount {
+    spec: MountSpec,
+    source: PathBuf,
+}
+
+/// The mounts of a session. It only uses the sources from here and doesn't resolve
+/// them again, since the guest of another session could swap in a link meanwhile.
+pub(crate) fn mounts(cfg: &LaunchRequest) -> Result<Vec<Mount>, Failure> {
+    let guest_dirs = guest_dirs(cfg)?;
+    let mut mounts = Vec::new();
+    for spec in &cfg.mount_specs {
+        let spec = check_mount(spec)?;
+        let source = redan::links::resolve(Path::new(&spec.host), &guest_dirs)?;
+        mounts.push(Mount { spec, source });
     }
+    Ok(mounts)
+}
+
+/// Refuse an audit log that a link in your project or a mount leads out of there.
+/// `--log-file` is open already when a session starts, and it never comes from a
+/// config.
+pub(crate) fn check_audit_log(cfg: &LaunchRequest) -> Result<(), Failure> {
+    if let Some(path) = &cfg.audit_log_path {
+        redan::links::resolve(Path::new(path), &guest_dirs(cfg)?)?;
+    }
+    Ok(())
+}
+
+/// Open the log that `--audit-log` or your config names, or the session's own.
+fn open_audit_log(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<File, Failure> {
+    let opened = match &cfg.audit_log_path {
+        Some(path) => redan::links::open_to_append(Path::new(path), &guest_dirs(cfg)?),
+        // It's in redan's own directory, and a link on the way there is yours.
+        None => File::options()
+            .create(true)
+            .append(true)
+            .open(session::audit_log_path(session_id, dirs))
+            .map_err(|e| e.to_string()),
+    };
+    opened.map_err(|e| Failure::from(format!("error: cannot open the audit log: {e}")))
+}
+
+/// Where a guest can make links: your project and every mount.
+fn guest_dirs(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
     let mut dirs = vec![cfg.project.clone()];
     for spec in &cfg.mount_specs {
         let host = check_mount(spec)?.host;
         let source = std::fs::canonicalize(&host)
             .map_err(|e| Failure::from(format!("error: cannot resolve {host}: {e}")))?;
-        if !dirs.contains(&source) {
-            dirs.push(source);
+        dirs.push(source);
+    }
+    Ok(dirs)
+}
+
+/// What the filter has to know about git in your project and in every mount. A
+/// repository can keep its hooks in another one, so each mount needs the paths
+/// of all of them.
+pub(crate) fn git_paths(project: &Path, mounts: &[Mount]) -> Result<GitPaths, Failure> {
+    // Without a mount, the guest can't change any of them.
+    if mounts.is_empty() {
+        return Ok(GitPaths::default());
+    }
+    let mut dirs = vec![project.to_path_buf()];
+    for mount in mounts {
+        if !dirs.contains(&mount.source) {
+            dirs.push(mount.source.clone());
         }
     }
     Ok(redan::git::find_paths(&dirs)?)
@@ -655,7 +711,9 @@ fn check_mount(spec: &str) -> Result<MountSpec, Failure> {
             mount.host
         )));
     }
-    if std::fs::canonicalize(&mount.host).is_ok_and(|p| in_git_dir(&p)) {
+    // The paths in such a mount don't have `.git` in them, so the filter's rules
+    // for it wouldn't match.
+    if std::fs::canonicalize(&mount.host).is_ok_and(|p| redan::git::in_git_dir(&p)) {
         return Err(Failure::from(format!(
             "mount source is inside a .git directory, whose config and hooks host git \
              runs: {}",
@@ -757,13 +815,6 @@ pub(crate) fn collect_secret_specs(
     Ok(specs)
 }
 
-/// Whether `path` is a `.git` directory or inside one. In a mount from inside
-/// one, the paths don't have `.git` in them, so the filter's rules for it
-/// wouldn't match.
-fn in_git_dir(path: &Path) -> bool {
-    path.components().any(|c| c.as_os_str() == ".git")
-}
-
 fn validate_username(user: &str) -> Result<(), String> {
     if user.is_empty() {
         return Err("username must not be empty".into());
@@ -853,16 +904,15 @@ fn with_workdir(command: String, workdir: Option<&str>) -> String {
 }
 
 /// Start the project filter for the mount `tag` of `host_path`, with the
-/// built-in read-only list and the session's `[files]` rules. If it can't,
-/// the session doesn't start, since it must not see the directory
-/// unfiltered.
+/// session's `[files]` rules. If it can't, the session doesn't start, since it
+/// must not see the directory unfiltered.
 fn start_filter(
     session_id: &str,
     tag: &str,
     source: &Path,
     cfg: &LaunchRequest,
     git_paths: &GitPaths,
-    audit_log_path: Option<&str>,
+    audit_log_path: &Path,
     dirs: &Dirs,
 ) -> Result<FilterProcess, Failure> {
     let mountpoint = session::mounts_dir(session_id, dirs).join(tag);
@@ -872,12 +922,8 @@ fn start_filter(
             mountpoint.display()
         )));
     }
-    let (base, root) = redan::filter::base_and_root(source, &cfg.project);
-    let mut read_only: Vec<String> = BUILTIN_READ_ONLY.iter().map(ToString::to_string).collect();
-    read_only.extend(redan::filter::patterns_for_paths(
-        &git_paths.protected,
-        base,
-    ));
+    let (base, _) = redan::filter::base_and_root(source, &cfg.project);
+    let mut read_only = redan::filter::patterns_for_paths(&git_paths.protected, base);
     read_only.extend(redan::filter::patterns_for_mount(
         &cfg.read_only,
         source,
@@ -885,12 +931,12 @@ fn start_filter(
     ));
     let config = FilterConfig {
         source: source.to_path_buf(),
-        root: root.to_string_lossy().into_owned(),
+        base: base.to_path_buf(),
         mountpoint,
         hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
         read_only,
         git_dirs: redan::filter::paths_below(&git_paths.git_dirs, base),
-        audit_log: audit_log_path.map(PathBuf::from),
+        audit_log: Some(audit_log_path.to_path_buf()),
     };
     FilterProcess::start(&config).map_err(|e| Failure::from(format!("error: {e}")))
 }
@@ -899,6 +945,18 @@ fn start_filter(
 /// like `a; b` or `a & b`, and in a file of its own all of them run as the same
 /// user and in the same directory.
 const GUEST_COMMAND: &str = "/run/redan/command.sh";
+
+/// Git's system config in the guest, for a repository whose own config is
+/// read-only. By default, git writes the upstream of a new branch in there, and
+/// `git switch` fails if it can't. `git push` needs one too, unless it goes by
+/// the name of the branch. The image's own config in front of it may not end
+/// with a line break.
+const GUEST_GIT_CONFIG: &str = "
+[branch]
+\tautoSetupMerge = false
+[push]
+\tdefault = current
+";
 
 /// What a session hands its guest through the per-session share (see
 /// [`vm::SESSION_SHARE`]).
@@ -923,6 +981,7 @@ impl SessionShare<'_> {
         private_dir(dir)?;
         std::fs::write(dir.join("ca.pem"), self.ca_pem)?;
         std::fs::write(dir.join("policy"), self.policy)?;
+        std::fs::write(dir.join("gitconfig"), GUEST_GIT_CONFIG)?;
         std::fs::write(dir.join("boot.sh"), self.boot_script)?;
         std::fs::write(dir.join("session.sh"), self.session_script)?;
         std::fs::write(dir.join("command.sh"), self.command)?;
@@ -1058,14 +1117,6 @@ mod tests {
         // Wildcard secret hosts never inject (injection is exact-match on SNI),
         // so the spec must be rejected rather than silently no-op.
         assert!(parse_secret("KEY=val:*.github.com").is_err());
-    }
-
-    #[test]
-    fn in_git_dir_finds_git_anywhere_in_the_path() {
-        assert!(in_git_dir(Path::new("/home/me/project/.git")));
-        assert!(in_git_dir(Path::new("/home/me/project/.git/modules/lib")));
-        assert!(!in_git_dir(Path::new("/home/me/project")));
-        assert!(!in_git_dir(Path::new("/home/me/project/.github")));
     }
 
     #[test]

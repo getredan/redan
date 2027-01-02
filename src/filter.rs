@@ -14,9 +14,11 @@
 //! forks the VM child never has filter threads in it.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -37,8 +39,9 @@ use crate::audit::{AuditLog, audit};
 ///
 /// A hijacked agent could plant code there that runs as you, so they're
 /// read-only in every session, together with [`GIT_ONLY`]. Each pattern matches
-/// at any depth, since the directory you work in can be anywhere below the mount.
-pub const BUILTIN_READ_ONLY: &[&str] = &[
+/// at any depth, since the directory you work in can be anywhere below the mount,
+/// but not in `node_modules`: packages ship such files, and npm has to write them.
+const BUILT_IN: &[&str] = &[
     ".envrc*",
     ".devcontainer.json",
     "**/.vscode/tasks.json",
@@ -74,8 +77,6 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
     "**/mise/conf.d/",
     "**/.config/mise/",
     "**/.config/mise.toml",
-    // Names another repository, and `git fetch` runs git in there.
-    "**/.git/objects/info/alternates",
 ];
 
 /// What belongs to git: everything in a `.git` directory, and a `HEAD` anywhere.
@@ -86,15 +87,21 @@ pub const BUILTIN_READ_ONLY: &[&str] = &[
 /// repository.
 const GIT_ONLY: &[&str] = &["**/.git", "**/.git/**", "**/HEAD"];
 
+/// Names another repository, and `git fetch` runs git in there. It's in a folder
+/// that git writes to.
+const GIT_ALTERNATES: &str = "**/.git/objects/info/alternates";
+
 /// The files and folders git writes right in its directory in daily use, apart
 /// from the folders in [`GIT_FOLDERS`].
 ///
-/// Everything else there decides what git runs on the host: `config`, `hooks`,
-/// `commondir`, `info` and `worktrees`, and also the todo lists of a rebase or a
-/// cherry-pick, whose `exec` lines run on `--continue`, so those only work on
-/// the host. `git commit` applies the stash that `MERGE_AUTOSTASH` names, which
-/// can change any file. Submodules' git directories under `modules` are read-only as a
-/// whole, since a pattern can't tell where one of them ends.
+/// Everything else there can decide what git runs on the host, like `config`,
+/// `hooks`, `commondir`, `info` and `worktrees`. `git commit` applies the stash
+/// that `MERGE_AUTOSTASH` names, which can change any file. Submodules' git
+/// directories under `modules` are read-only as a whole, since a pattern can't
+/// tell where one of them ends.
+///
+/// The todo lists of a rebase or a cherry-pick can run commands too, but only once
+/// you continue it.
 const GIT_FILES: &[&str] = &[
     "HEAD",
     "ORIG_HEAD",
@@ -106,6 +113,7 @@ const GIT_FILES: &[&str] = &[
     "AUTO_MERGE",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
+    "REBASE_HEAD",
     "BISECT_*",
     "COMMIT_EDITMSG",
     "SQUASH_MSG",
@@ -135,6 +143,10 @@ const GIT_FOLDERS: &[&str] = &[
     "refs",
     "logs/refs",
     "rr-cache",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+    "reftable",
     "lfs/objects",
     "lfs/tmp",
     "lfs/incomplete",
@@ -167,24 +179,46 @@ fn git_prefixes(git_dirs: &[String]) -> Vec<String> {
 /// covers everything below what it matches.
 ///
 /// In a git directory, git's own files are writable, unless a read-only pattern
-/// is built-in, is anchored, starts with `**/.git/` or covers the whole
-/// directory. A pattern like `docs/` doesn't keep git from writing a branch with
-/// that name.
+/// is anchored, starts with `**/.git/` or covers the whole directory. A pattern
+/// like `docs/` doesn't keep git from writing a branch with that name. redan's own
+/// patterns count there too, see [`BUILT_IN`].
 pub struct Rules {
-    hide: GlobSet,
-    read_only: GlobSet,
+    hide: Patterns,
+    read_only: Patterns,
     /// Those of the read-only patterns that also count for git's own files.
     read_only_in_git: GlobSet,
-    /// The directories above each anchored hide or read-only pattern.
-    /// Renaming or removing one would move what's below it out of the
-    /// rule's reach, and let the guest put its own in place.
-    parents: GlobSet,
+    /// [`BUILT_IN`], which counts everywhere apart from `node_modules`.
+    built_in: Patterns,
     /// What belongs to git, see [`GIT_ONLY`].
     git_only: GlobSet,
     /// What git writes, see [`GIT_FILES`] and [`GIT_FOLDERS`].
     git_files: GlobSet,
     /// The git directories with another name than `.git`, like `.bare`.
     git_dirs: Vec<String>,
+}
+
+/// What a list of patterns matches.
+struct Patterns {
+    matches: GlobSet,
+    /// The directories above each anchored pattern. Renaming or removing one
+    /// would move what's below it out of the rule's reach, and let the guest put
+    /// its own in place.
+    parents: GlobSet,
+}
+
+impl Patterns {
+    fn new(patterns: &[String]) -> Result<Self, String> {
+        let mut matches = Vec::new();
+        let mut parents = Vec::new();
+        for pattern in patterns {
+            matches.extend(with_children(pattern));
+            parents.extend(parents_of(pattern));
+        }
+        Ok(Self {
+            matches: glob_set(&matches)?,
+            parents: glob_set(&parents)?,
+        })
+    }
 }
 
 /// The glob a pattern turns into, with the leading `/` and trailing `/`
@@ -329,6 +363,24 @@ fn parent_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
+/// The start of `path` up to the first `node_modules`, or all of it. A rule for
+/// `.claude/hooks/` covers the packages in there, since the hooks use them.
+fn outside_node_modules(path: &str) -> &Path {
+    let path = Path::new(path);
+    let mut outside = path;
+    // From `path` upwards, so the last one found is the first in the path.
+    for dir in path.ancestors() {
+        if dir.ends_with("node_modules") {
+            outside = dir.parent().unwrap_or(dir);
+        }
+    }
+    outside
+}
+
+fn in_node_modules(path: &str) -> bool {
+    outside_node_modules(path) != Path::new(path)
+}
+
 /// The globs for the directories above what a pattern matches. A leading
 /// `**` is left out, since it matches every directory.
 fn parents_of(pattern: &str) -> Vec<(&str, String)> {
@@ -352,23 +404,15 @@ impl Rules {
     ///
     /// Returns a message naming the pattern if one isn't a valid glob.
     pub fn new(hide: &[String], read_only: &[String], git_dirs: &[String]) -> Result<Self, String> {
-        let mut hide_globs = Vec::new();
-        let mut read_only_globs = Vec::new();
+        let built_in: Vec<String> = BUILT_IN.iter().map(ToString::to_string).collect();
+        let mut read_only = read_only.to_vec();
+        read_only.push(GIT_ALTERNATES.to_string());
         let mut read_only_in_git_globs = Vec::new();
-        let mut parent_globs = Vec::new();
-        for pattern in hide {
-            hide_globs.extend(with_children(pattern));
-            parent_globs.extend(parents_of(pattern));
-        }
-        for pattern in read_only {
-            read_only_globs.extend(with_children(pattern));
+        for pattern in &read_only {
             let anchored = !base_glob(pattern).starts_with("**/");
-            let names_git = pattern.starts_with("**/.git/");
-            let built_in = BUILTIN_READ_ONLY.contains(&pattern.as_str());
-            if anchored || names_git || built_in {
+            if anchored || pattern.starts_with("**/.git/") {
                 read_only_in_git_globs.extend(with_children(pattern));
             }
-            parent_globs.extend(parents_of(pattern));
         }
         let mut git_only_globs = Vec::new();
         for glob in GIT_ONLY {
@@ -387,10 +431,10 @@ impl Rules {
             }
         }
         Ok(Self {
-            hide: glob_set(&hide_globs)?,
-            read_only: glob_set(&read_only_globs)?,
+            hide: Patterns::new(hide)?,
+            read_only: Patterns::new(&read_only)?,
             read_only_in_git: glob_set(&read_only_in_git_globs)?,
-            parents: glob_set(&parent_globs)?,
+            built_in: Patterns::new(&built_in)?,
             git_only: glob_set(&git_only_globs)?,
             git_files: glob_set(&git_file_globs)?,
             git_dirs: git_dirs.to_vec(),
@@ -400,16 +444,19 @@ impl Rules {
     /// Whether `path`, relative to the base, is hidden.
     #[must_use]
     pub fn hidden(&self, path: &str) -> bool {
-        self.hide.is_match(path)
+        self.hide.matches.is_match(path)
     }
 
     /// Whether `path`, relative to the base, is read-only.
     #[must_use]
     pub fn read_only(&self, path: &str) -> bool {
+        if self.built_in.matches.is_match(outside_node_modules(path)) {
+            return true;
+        }
         if self.git_writes(path) {
             return self.read_only_in_git.is_match(path) || self.in_read_only_git_dir(path);
         }
-        self.git_only.is_match(path) || self.read_only.is_match(path)
+        self.git_only.is_match(path) || self.read_only.matches.is_match(path)
     }
 
     /// Whether `path` is something git writes in one of its directories.
@@ -431,7 +478,7 @@ impl Rules {
             dir = parent_of(dir);
             if self.is_git_dir(dir) {
                 let head = Path::new(dir).join("HEAD");
-                if self.read_only.is_match(head) {
+                if self.read_only.matches.is_match(head) {
                     return true;
                 }
             }
@@ -448,7 +495,10 @@ impl Rules {
     /// read-only, or it's a directory above something a rule covers.
     #[must_use]
     pub fn fixed(&self, path: &str) -> bool {
-        self.read_only(path) || self.parents.is_match(path)
+        // npm has to move and remove a package with a folder like `.vscode`.
+        let above_built_in = self.built_in.parents.is_match(path) && !in_node_modules(path);
+        let above_yours = self.hide.parents.is_match(path) || self.read_only.parents.is_match(path);
+        self.read_only(path) || above_built_in || above_yours
     }
 }
 
@@ -457,14 +507,14 @@ impl Rules {
 pub struct FilterConfig {
     /// The mounted directory on the host.
     pub source: PathBuf,
-    /// Where `source` is below the directory that `hide` and `read_only` are
-    /// relative to, see [`base_and_root`]. Empty if it's that directory.
-    pub root: String,
+    /// The directory on the host that `hide`, `read_only` and `git_dirs` are
+    /// relative to, see [`base_and_root`]. It's `source` or one above it.
+    pub base: PathBuf,
     /// Where the filtered view is mounted, for libkrun to share.
     pub mountpoint: PathBuf,
     pub hide: Vec<String>,
     pub read_only: Vec<String>,
-    /// The git directories in the mount, relative to the same directory.
+    /// The git directories in the mount, relative to `base`.
     pub git_dirs: Vec<String>,
     /// The session's audit log, for `fs_deny` events.
     pub audit_log: Option<PathBuf>,
@@ -486,6 +536,8 @@ const THREADS: usize = 4;
 /// opened, or the source can't be served or mounted.
 pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> {
     let rules = Rules::new(&config.hide, &config.read_only, &config.git_dirs)?;
+    let root = config.source.strip_prefix(&config.base);
+    let root = root.map_err(|e| e.to_string())?;
     let audit_log = match &config.audit_log {
         Some(path) => Some(
             crate::audit::open(path)
@@ -493,8 +545,12 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
         ),
         None => None,
     };
+    // `/proc` leads to the open directory, even if the guest of another session
+    // puts a link in its place. The dot makes the library follow that link.
+    let source = crate::links::open_without_links(&config.source)
+        .map_err(|e| format!("cannot open {}: {e}", config.source.display()))?;
     let passthrough: PassthroughFs = PassthroughFs::new(Config {
-        root_dir: config.source.to_string_lossy().into_owned(),
+        root_dir: format!("/proc/self/fd/{}/.", source.as_raw_fd()),
         xattr: true,
         do_import: true,
         cache_policy: CachePolicy::Auto,
@@ -507,7 +563,8 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
     let server = Arc::new(Server::new(Filter::new(
         passthrough,
         rules,
-        config.root.clone(),
+        config.base.clone(),
+        root.to_string_lossy().into_owned(),
         audit_log,
     )));
 
@@ -551,8 +608,8 @@ struct Known {
 pub struct Filter<F> {
     inner: F,
     rules: Rules,
-    /// The mount's own path as the rules see it, see [`FilterConfig::root`].
-    root: String,
+    /// The directory on the host that the rules' paths start at.
+    base: PathBuf,
     known: RwLock<HashMap<u64, Known>>,
     audit_log: AuditLog,
     /// Paths already in the audit log, so a loop over a hidden dir doesn't
@@ -574,19 +631,19 @@ const SETID: u32 = libc::S_ISUID | libc::S_ISGID;
 
 impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     /// Apply `rules` in front of `inner`, which serves the directory `root`
-    /// as the rules see it, logging refusals to `audit_log`.
-    pub fn new(inner: F, rules: Rules, root: String, audit_log: AuditLog) -> Self {
+    /// below `base`, logging refusals to `audit_log`.
+    pub fn new(inner: F, rules: Rules, base: PathBuf, root: String, audit_log: AuditLog) -> Self {
         let known = HashMap::from([(
             ROOT_ID,
             Known {
-                path: root.clone(),
+                path: root,
                 lookups: 1,
             },
         )]);
         Self {
             inner,
             rules,
-            root,
+            base,
             known: RwLock::new(known),
             audit_log,
             reported: Mutex::new(HashSet::new()),
@@ -712,59 +769,50 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
         })
     }
 
-    /// Refuse a symlink at `path` to `target` that a host tool following it
-    /// could use to read or write somewhere the rules protect: an absolute
-    /// target, one that climbs out of the share, or one that names a hidden
-    /// or read-only path. Git never makes links in its directory, so none go
-    /// there. None lead there either, since the guest can build a repository in a
-    /// folder like `.git/refs/x`, and git would use it if you follow the link.
+    /// Refuse a symlink at `path` to `target` that's in a git directory or leads
+    /// into one. Git makes none of them. Host git would write through the first
+    /// kind, and the guest can build a repository in a folder like `.git/refs/x`,
+    /// which git would use if you follow the second kind.
     fn check_symlink(&self, path: &str, target: &CStr) -> io::Result<()> {
-        if self.rules.git_writes(path) || self.rules.is_top_of_git_dir(path) {
-            self.report(path, "symlink", "read_only");
+        let in_git = self.rules.git_writes(path) || self.rules.is_top_of_git_dir(path);
+        if in_git || self.leads_into_git(path, target) {
+            self.report(path, "symlink", "git_dir");
             return Err(err(libc::EACCES));
         }
-        match link_target(path, target, &self.root) {
-            Some(resolved)
-                if !self.rules.hidden(&resolved)
-                    && !self.rules.read_only(&resolved)
-                    && !self.rules.git_writes(&resolved)
-                    && !self.rules.is_git_dir(&resolved) =>
-            {
-                Ok(())
-            }
-            _ => {
-                self.report(path, "symlink", "link_target");
-                Err(err(libc::EACCES))
-            }
+        Ok(())
+    }
+
+    fn leads_into_git(&self, path: &str, target: &CStr) -> bool {
+        let target = Path::new(OsStr::from_bytes(target.to_bytes()));
+        let place = link_target(&self.base.join(path), target);
+        if crate::git::in_git_dir(&place) {
+            return true;
         }
+        // A git directory with another name.
+        let Ok(inside) = place.strip_prefix(&self.base) else {
+            return false;
+        };
+        let inside = inside.to_string_lossy();
+        self.rules.git_writes(&inside) || self.rules.is_git_dir(&inside)
     }
 }
 
-/// Where a symlink at `path` to `target` points, relative to the same directory
-/// as `path`. `None` for a target that isn't UTF-8, is absolute or leaves the
-/// mount at `root`.
-fn link_target(path: &str, target: &CStr, root: &str) -> Option<String> {
-    let target = target.to_str().ok()?;
-    if target.starts_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = path.split('/').collect();
-    parts.pop();
-    for part in target.split('/') {
+/// Where a symlink at the absolute `path` to `target` leads, going by the text
+/// of both.
+fn link_target(path: &Path, target: &Path) -> PathBuf {
+    let mut place = path.to_path_buf();
+    place.pop();
+    for part in target.components() {
         match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
+            Component::ParentDir => {
+                place.pop();
             }
-            name => parts.push(name),
+            // An absolute target starts over.
+            Component::RootDir | Component::Normal(_) => place.push(part),
+            Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    let resolved = parts.join("/");
-    // `Path` compares whole names, so `config2` isn't inside `config`.
-    if !Path::new(&resolved).starts_with(root) {
-        return None;
-    }
-    Some(resolved)
+    place
 }
 
 /// Most paths the filter reports once, so a loop over a hidden dir doesn't
@@ -923,6 +971,12 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> FileSystem for Filter<F> {
             let git_path = if from_git { &old } else { &new };
             self.report(git_path, "rename", "read_only");
             return Err(err(libc::EACCES));
+        }
+        // A directory with settings of a package would become one of the
+        // project's. For this error, `mv` copies it instead, file by file. In a
+        // git directory, `node_modules` is only the name of a branch.
+        if !from_git && in_node_modules(&old) != in_node_modules(&new) {
+            return Err(err(libc::EXDEV));
         }
         // A moved symlink resolves from its new place.
         if let Ok(entry) = self.inner.lookup(ctx, olddir, oldname) {
@@ -1364,29 +1418,26 @@ mod tests {
     }
 
     #[test]
-    fn a_link_that_leaves_the_mount_has_no_target() {
-        for (target, resolved) in [
-            (c"b.toml", Some("config/b.toml")),
-            (c"../config/b.toml", Some("config/b.toml")),
-            (c"../app/main.py", None),
-            (c"../config2/b.toml", None),
-            (c"../../etc/passwd", None),
-            (c"/etc/passwd", None),
+    fn a_link_leads_where_its_text_says() {
+        for (target, place) in [
+            ("b.toml", "/home/you/app/config/b.toml"),
+            ("./../docs//b.md", "/home/you/app/docs/b.md"),
+            ("../../app/.git", "/home/you/app/.git"),
+            ("/home/you/app/.git", "/home/you/app/.git"),
+            ("../../../../../../etc", "/etc"),
         ] {
             assert_eq!(
-                link_target("config/link", target, "config").as_deref(),
-                resolved,
-                "{target:?}"
+                link_target(Path::new("/home/you/app/config/link"), Path::new(target)),
+                Path::new(place),
+                "{target}"
             );
         }
     }
 
-    /// The built-in list isn't rewritten when a policy mounts the whole
-    /// checkout.
     #[test]
     fn builtin_patterns_match_at_any_depth() {
-        for pattern in BUILTIN_READ_ONLY {
-            assert_eq!(reanchor_pattern(pattern, Path::new("web")), *pattern);
+        for pattern in BUILT_IN {
+            assert!(base_glob(pattern).starts_with("**/"), "{pattern}");
         }
     }
 
@@ -1412,7 +1463,7 @@ mod tests {
 
     #[test]
     fn builtin_list_covers_what_the_host_runs() {
-        let rules = rules(&[], BUILTIN_READ_ONLY);
+        let rules = rules(&[], &[]);
         for path in [
             ".git/hooks/pre-commit",
             ".git/config",
@@ -1423,9 +1474,8 @@ mod tests {
             ".git/modules/vendor/lib/hooks/post-checkout",
             ".git/modules/vendor/lib/config",
             ".git/modules/vendor/objects/config",
-            ".git/rebase-merge/git-rebase-todo",
-            ".git/sequencer/todo",
             ".git/config.lock",
+            ".git/file-of-another-tool",
             "vendor/lib/.git/objects/info/alternates",
             ".devcontainer.json",
             ".vscode/mcp.json",
@@ -1474,10 +1524,36 @@ mod tests {
             ".git/MERGE_HEAD.lock",
             ".git/MERGE_RR.lock",
             ".git/packed-refs.new",
+            ".git/rebase-merge/git-rebase-todo",
+            ".git/sequencer/todo",
             "vendor/x/.git/refs/heads/main",
             ".claude/commands/x.md",
         ] {
             assert!(!rules.fixed(path), "{path}");
+        }
+    }
+
+    /// Packages ship files like these, and npm writes, moves and removes them.
+    #[test]
+    fn redans_own_list_doesnt_count_in_node_modules() {
+        let rules = rules(&[], &["*.lock"]);
+        for path in [
+            "node_modules/x/.claude",
+            "node_modules/x/.claude/settings.json",
+            "web/node_modules/@a/b/.vscode/settings.json",
+        ] {
+            assert!(!rules.fixed(path), "{path}");
+        }
+        for path in [
+            "node_modules/x/.git",
+            "node_modules/x/HEAD",
+            "node_modules/x/.git/objects/info/alternates",
+            "node_modules/x/y.lock",
+            "my_node_modules/.mcp.json",
+            ".claude/hooks/node_modules/zod/index.js",
+            ".opencode/node_modules/x/index.js",
+        ] {
+            assert!(rules.read_only(path), "{path}");
         }
     }
 
@@ -1531,7 +1607,7 @@ mod tests {
     /// A worktree can be right inside a bare repository and have any name.
     #[test]
     fn a_worktree_can_be_called_like_a_folder_of_git() {
-        let rules = rules_with_git(".bare", BUILTIN_READ_ONLY);
+        let rules = rules_with_git(".bare", &[]);
         for name in ["main", "logs", "lfs", "rr-cache"] {
             let worktree = format!(".bare/{name}");
             for path in [".git", ".envrc", ".vscode/tasks.json"] {

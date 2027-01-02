@@ -222,6 +222,8 @@ fn launch(
         mut warnings,
     } = plan(base, args, facts, |name| find_image(name, dirs))?;
     cmd::policy::enforce(policy, &mut request, dirs)?;
+    let mounts = cmd::exec::mounts(&request)?;
+    cmd::exec::check_audit_log(&request)?;
     refuse_hidden_mounts(&request)?;
     // The policy may have dropped some forwards, so look at them after it.
     warnings.extend(forward_warnings(&request.forward_specs)?);
@@ -242,7 +244,7 @@ fn launch(
     if mode == LaunchMode::Detached {
         // The session reads git's config itself. If that doesn't work, it should
         // fail in your terminal and not in its log.
-        cmd::exec::git_paths(&request)?;
+        cmd::exec::git_paths(&request.project, &mounts)?;
         cmd::daemon::spawn(&request, dirs)?;
         Ok(0)
     } else {

@@ -97,6 +97,7 @@ internet (only allowed hosts)
 | `host.rs` | Hostnames and allowlist patterns: what a name is and how patterns match |
 | `http.rs` | HTTP/1.1 heads of requests and responses: where the body starts, how it's delimited, and the checks the proxy refuses requests on |
 | `image.rs` | Image management: create, import, docker, dockerfile, devcontainer, compose |
+| `links.rs` | Symlinks on the host: which ones are on the way to a path |
 | `net.rs` | smoltcp Device for virtio-net socket |
 | `provider.rs` | Secret providers (literal, env, stored credentials from `redan login`, Vault KV v2) |
 | `proxy.rs` | smoltcp event loop, connection state machine, host allowlist |

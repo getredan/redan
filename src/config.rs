@@ -63,8 +63,8 @@ pub struct FilesConfig {
     /// Paths the guest can't see at all.
     #[serde(default)]
     pub hide: Vec<String>,
-    /// Paths the guest can read but not change, on top of
-    /// [`crate::filter::BUILTIN_READ_ONLY`].
+    /// Paths the guest can read but not change, on top of redan's own rules
+    /// in [`crate::filter`].
     #[serde(default)]
     pub read_only: Vec<String>,
 }
