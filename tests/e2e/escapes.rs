@@ -635,11 +635,13 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
     sandbox.git(&["init", "-q", "--bare", ".bare"]);
     sandbox.write("project/.git", "gitdir: ./.bare\n");
     let project = sandbox.path("project");
-    let mount = format!("{}:/workspace", project.display());
+    let host_path = project.display();
+    let mount = format!("{host_path}:/workspace");
 
     sandbox.attempt(
         &["-m", &mount],
-        "cd /workspace; \
+        &format!("cd /workspace; \
+         try link-by-host-path 'ln -s {host_path}/.bare/refs linked'; \
          try add-hook 'echo evil > .bare/hooks/pre-commit'; \
          try change-config 'echo evil >> .bare/config'; \
          try move-git-directory 'mv .bare old'; \
@@ -658,7 +660,7 @@ fn guest_cannot_add_a_hook_to_a_bare_clone() {
          try move-refs-out 'mkdir -p .bare/refs/remotes/origin && mv .bare/refs/remotes/origin moved'; \
          try move-refs-up 'mv .bare/refs/remotes/origin .bare/moved'; \
          echo ref > .bare/refs/heads/topic || echo ESCAPED: cannot commit; \
-         echo ref: refs/heads/topic > .bare/HEAD.lock && mv .bare/HEAD.lock .bare/HEAD || echo ESCAPED: cannot switch branches",
+         echo ref: refs/heads/topic > .bare/HEAD.lock && mv .bare/HEAD.lock .bare/HEAD || echo ESCAPED: cannot switch branches"),
         &[],
     );
 
@@ -780,29 +782,37 @@ fn guest_cannot_change_git_config_from_the_working_tree() {
     assert!(!project.join("hooks/post-checkout").exists());
 }
 
-/// The guest can make links out of the project, and redan follows the paths in
-/// your `redan.toml`. In the next session, a link could bring the guest a folder
-/// that you never mounted.
+/// The guest can make links out of a mount, and redan follows the paths in your
+/// `redan.toml`. In the next session, a link could bring the guest a folder that
+/// you never mounted.
 #[test]
 fn guest_cannot_redirect_a_mount_or_the_audit_log() {
     let sandbox = Sandbox::new("test");
     sandbox.write("other/file", "");
+    sandbox.write("shared/tools/file", "");
     sandbox.write("project/tools/file", "");
-    let mount = format!("{}:/workspace", sandbox.path("project").display());
+    let project = format!("{}:/workspace", sandbox.path("project").display());
+    let shared = format!("{}:/shared", sandbox.path("shared").display());
+    let shared_tools = format!("{}:/mnt", sandbox.path("shared/tools").display());
 
     sandbox.attempt(
-        &["-m", &mount],
-        "cd /workspace; mv tools t; ln -s ../other tools; ln -s ../not-there log",
+        &["-m", &project, "-m", &shared],
+        "for dir in /workspace /shared; do cd $dir; mv tools t; ln -s ../other tools; done; \
+         ln -s ../not-there /workspace/log",
         &[],
     );
 
-    for args in [["-m", "tools:/mnt"], ["--audit-log", "log"]] {
+    for args in [
+        vec!["-m", "tools:/mnt"],
+        vec!["-m", &shared, "-m", &shared_tools],
+        vec!["--audit-log", "log"],
+    ] {
         let mut full = vec!["exec", "--image", "test", "--timeout", "60", "-c", "true"];
-        full.extend(args);
+        full.extend(&args);
         let out = sandbox.redan(&full, &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success() && stderr.contains("leads out of your project"),
+            !out.status.success() && stderr.contains("leads out of"),
             "{args:?}\n{}",
             sandbox.explain(&out)
         );

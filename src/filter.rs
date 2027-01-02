@@ -14,9 +14,11 @@
 //! forks the VM child never has filter threads in it.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -505,14 +507,14 @@ impl Rules {
 pub struct FilterConfig {
     /// The mounted directory on the host.
     pub source: PathBuf,
-    /// Where `source` is below the directory that `hide` and `read_only` are
-    /// relative to, see [`base_and_root`]. Empty if it's that directory.
-    pub root: String,
+    /// The directory on the host that `hide`, `read_only` and `git_dirs` are
+    /// relative to, see [`base_and_root`]. It's `source` or one above it.
+    pub base: PathBuf,
     /// Where the filtered view is mounted, for libkrun to share.
     pub mountpoint: PathBuf,
     pub hide: Vec<String>,
     pub read_only: Vec<String>,
-    /// The git directories in the mount, relative to the same directory.
+    /// The git directories in the mount, relative to `base`.
     pub git_dirs: Vec<String>,
     /// The session's audit log, for `fs_deny` events.
     pub audit_log: Option<PathBuf>,
@@ -534,6 +536,8 @@ const THREADS: usize = 4;
 /// opened, or the source can't be served or mounted.
 pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> {
     let rules = Rules::new(&config.hide, &config.read_only, &config.git_dirs)?;
+    let root = config.source.strip_prefix(&config.base);
+    let root = root.map_err(|e| e.to_string())?;
     let audit_log = match &config.audit_log {
         Some(path) => Some(
             crate::audit::open(path)
@@ -541,8 +545,12 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
         ),
         None => None,
     };
+    // `/proc` leads to the open directory, even if the guest of another session
+    // puts a link in its place. The dot makes the library follow that link.
+    let source = crate::links::open_without_links(&config.source)
+        .map_err(|e| format!("cannot open {}: {e}", config.source.display()))?;
     let passthrough: PassthroughFs = PassthroughFs::new(Config {
-        root_dir: config.source.to_string_lossy().into_owned(),
+        root_dir: format!("/proc/self/fd/{}/.", source.as_raw_fd()),
         xattr: true,
         do_import: true,
         cache_policy: CachePolicy::Auto,
@@ -555,7 +563,8 @@ pub fn serve(config: &FilterConfig, ready: impl FnOnce()) -> Result<(), String> 
     let server = Arc::new(Server::new(Filter::new(
         passthrough,
         rules,
-        config.root.clone(),
+        config.base.clone(),
+        root.to_string_lossy().into_owned(),
         audit_log,
     )));
 
@@ -599,6 +608,8 @@ struct Known {
 pub struct Filter<F> {
     inner: F,
     rules: Rules,
+    /// The directory on the host that the rules' paths start at.
+    base: PathBuf,
     known: RwLock<HashMap<u64, Known>>,
     audit_log: AuditLog,
     /// Paths already in the audit log, so a loop over a hidden dir doesn't
@@ -620,8 +631,8 @@ const SETID: u32 = libc::S_ISUID | libc::S_ISGID;
 
 impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     /// Apply `rules` in front of `inner`, which serves the directory `root`
-    /// as the rules see it, logging refusals to `audit_log`.
-    pub fn new(inner: F, rules: Rules, root: String, audit_log: AuditLog) -> Self {
+    /// below `base`, logging refusals to `audit_log`.
+    pub fn new(inner: F, rules: Rules, base: PathBuf, root: String, audit_log: AuditLog) -> Self {
         let known = HashMap::from([(
             ROOT_ID,
             Known {
@@ -632,6 +643,7 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
         Self {
             inner,
             rules,
+            base,
             known: RwLock::new(known),
             audit_log,
             reported: Mutex::new(HashSet::new()),
@@ -771,36 +783,36 @@ impl<F: FileSystem<Inode = u64, Handle = u64>> Filter<F> {
     }
 
     fn leads_into_git(&self, path: &str, target: &CStr) -> bool {
-        let target = target.to_string_lossy();
-        if crate::git::in_git_dir(Path::new(&*target)) {
+        let target = Path::new(OsStr::from_bytes(target.to_bytes()));
+        let place = link_target(&self.base.join(path), target);
+        if crate::git::in_git_dir(&place) {
             return true;
         }
         // A git directory with another name.
-        let Some(place) = link_target(path, &target) else {
+        let Ok(inside) = place.strip_prefix(&self.base) else {
             return false;
         };
-        self.rules.git_writes(&place) || self.rules.is_git_dir(&place)
+        let inside = inside.to_string_lossy();
+        self.rules.git_writes(&inside) || self.rules.is_git_dir(&inside)
     }
 }
 
-/// Where a symlink at `path` to `target` points, relative to the same directory
-/// as `path`. `None` for a target that's absolute or leaves that directory.
-fn link_target(path: &str, target: &str) -> Option<String> {
-    if target.starts_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = path.split('/').collect();
-    parts.pop();
-    for part in target.split('/') {
+/// Where a symlink at the absolute `path` to `target` leads, going by the text
+/// of both.
+fn link_target(path: &Path, target: &Path) -> PathBuf {
+    let mut place = path.to_path_buf();
+    place.pop();
+    for part in target.components() {
         match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
+            Component::ParentDir => {
+                place.pop();
             }
-            name => parts.push(name),
+            // An absolute target starts over.
+            Component::RootDir | Component::Normal(_) => place.push(part),
+            Component::CurDir | Component::Prefix(_) => {}
         }
     }
-    Some(parts.join("/"))
+    place
 }
 
 /// Most paths the filter reports once, so a loop over a hidden dir doesn't
@@ -1407,15 +1419,15 @@ mod tests {
     #[test]
     fn a_link_leads_where_its_text_says() {
         for (target, place) in [
-            ("b.toml", Some("config/b.toml")),
-            ("./../docs//b.md", Some("docs/b.md")),
-            ("..", Some("")),
-            ("../../etc/passwd", None),
-            ("/etc/passwd", None),
+            ("b.toml", "/home/you/app/config/b.toml"),
+            ("./../docs//b.md", "/home/you/app/docs/b.md"),
+            ("../../app/.git", "/home/you/app/.git"),
+            ("/home/you/app/.git", "/home/you/app/.git"),
+            ("../../../../../../etc", "/etc"),
         ] {
             assert_eq!(
-                link_target("config/link", target).as_deref(),
-                place,
+                link_target(Path::new("/home/you/app/config/link"), Path::new(target)),
+                Path::new(place),
                 "{target}"
             );
         }

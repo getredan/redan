@@ -316,7 +316,8 @@ The guest can make symlinks that lead out of the project. They don't get it
 anywhere itself, since it only sees its own files there. But a tool on your
 machine that writes through one, like a formatter, writes to where it leads. The
 guest can't put links into a git directory, so git itself doesn't do that. redan
-refuses a mount or an audit log if a link in your project leads it out of there.
+refuses a mount or an audit log if a link in your project or in another mount
+leads it out of there.
 
 The filter refuses a symlink into a git directory by the path's text. A relative
 link inside a directory the guest then moves, or a chain of links, can still lead

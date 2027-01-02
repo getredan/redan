@@ -236,15 +236,14 @@ fn run_guest(cfg: &LaunchRequest, session_id: &str, dirs: &Dirs) -> Result<Guest
     // relative paths) instead of in `/`.
     let cwd = std::env::current_dir().and_then(std::fs::canonicalize).ok();
     let mut workdir: Option<(usize, String)> = None;
-    let git_paths = git_paths(cfg)?;
-    for (i, spec) in cfg.mount_specs.iter().enumerate() {
+    let mounts = mounts(cfg)?;
+    let git_paths = git_paths(&cfg.project, &mounts)?;
+    for (i, Mount { spec, source }) in mounts.into_iter().enumerate() {
         let MountSpec {
             host: host_path,
             guest: guest_path,
             read_only,
-        } = check_mount(spec)?;
-        let source = std::fs::canonicalize(&host_path)
-            .map_err(|e| Failure::from(format!("error: cannot resolve {host_path}: {e}")))?;
+        } = spec;
         // The guest starts where you are: in the mount that contains your
         // directory, the closest one if several do.
         if let Some(cwd) = &cwd
@@ -623,21 +622,59 @@ fn invalid_secret(spec: &str, e: &str) -> Failure {
     }
 }
 
-/// What the filter has to know about git in your project and in every mount. A
-/// repository can keep its hooks in another one, so each mount needs the paths
-/// of all of them.
-pub(crate) fn git_paths(cfg: &LaunchRequest) -> Result<GitPaths, Failure> {
-    // Without a mount, the guest can't change any of them.
-    if cfg.mount_specs.is_empty() {
-        return Ok(GitPaths::default());
+/// A mount and the directory on the host that it leads to.
+pub(crate) struct Mount {
+    spec: MountSpec,
+    source: PathBuf,
+}
+
+/// The mounts of a session. It only uses the sources from here and doesn't resolve
+/// them again, since the guest of another session could swap in a link meanwhile.
+pub(crate) fn mounts(cfg: &LaunchRequest) -> Result<Vec<Mount>, Failure> {
+    let guest_dirs = guest_dirs(cfg)?;
+    let mut mounts = Vec::new();
+    for spec in &cfg.mount_specs {
+        let spec = check_mount(spec)?;
+        let source = redan::links::resolve(Path::new(&spec.host), &guest_dirs)?;
+        mounts.push(Mount { spec, source });
     }
+    Ok(mounts)
+}
+
+/// Refuse an audit log that a link in your project or a mount leads out of there.
+/// `--log-file` is open already when a session starts, and it never comes from a
+/// config.
+pub(crate) fn check_audit_log(cfg: &LaunchRequest) -> Result<(), Failure> {
+    if let Some(path) = &cfg.audit_log_path {
+        redan::links::resolve(Path::new(path), &guest_dirs(cfg)?)?;
+    }
+    Ok(())
+}
+
+/// Where a guest can make links: your project and every mount.
+fn guest_dirs(cfg: &LaunchRequest) -> Result<Vec<PathBuf>, Failure> {
     let mut dirs = vec![cfg.project.clone()];
     for spec in &cfg.mount_specs {
         let host = check_mount(spec)?.host;
         let source = std::fs::canonicalize(&host)
             .map_err(|e| Failure::from(format!("error: cannot resolve {host}: {e}")))?;
-        if !dirs.contains(&source) {
-            dirs.push(source);
+        dirs.push(source);
+    }
+    Ok(dirs)
+}
+
+/// What the filter has to know about git in your project and in every mount. A
+/// repository can keep its hooks in another one, so each mount needs the paths
+/// of all of them.
+pub(crate) fn git_paths(project: &Path, mounts: &[Mount]) -> Result<GitPaths, Failure> {
+    // Without a mount, the guest can't change any of them.
+    if mounts.is_empty() {
+        return Ok(GitPaths::default());
+    }
+    let mut dirs = vec![project.to_path_buf()];
+    for mount in mounts {
+        if !dirs.contains(&mount.source) {
+            dirs.push(mount.source.clone());
         }
     }
     Ok(redan::git::find_paths(&dirs)?)
@@ -867,7 +904,7 @@ fn start_filter(
             mountpoint.display()
         )));
     }
-    let (base, root) = redan::filter::base_and_root(source, &cfg.project);
+    let (base, _) = redan::filter::base_and_root(source, &cfg.project);
     let mut read_only = redan::filter::patterns_for_paths(&git_paths.protected, base);
     read_only.extend(redan::filter::patterns_for_mount(
         &cfg.read_only,
@@ -876,7 +913,7 @@ fn start_filter(
     ));
     let config = FilterConfig {
         source: source.to_path_buf(),
-        root: root.to_string_lossy().into_owned(),
+        base: base.to_path_buf(),
         mountpoint,
         hide: redan::filter::patterns_for_mount(&cfg.hide, source, &cfg.project),
         read_only,

@@ -222,7 +222,8 @@ fn launch(
         mut warnings,
     } = plan(base, args, facts, |name| find_image(name, dirs))?;
     cmd::policy::enforce(policy, &mut request, dirs)?;
-    refuse_links_out(&request)?;
+    let mounts = cmd::exec::mounts(&request)?;
+    cmd::exec::check_audit_log(&request)?;
     refuse_hidden_mounts(&request)?;
     // The policy may have dropped some forwards, so look at them after it.
     warnings.extend(forward_warnings(&request.forward_specs)?);
@@ -243,7 +244,7 @@ fn launch(
     if mode == LaunchMode::Detached {
         // The session reads git's config itself. If that doesn't work, it should
         // fail in your terminal and not in its log.
-        cmd::exec::git_paths(&request)?;
+        cmd::exec::git_paths(&request.project, &mounts)?;
         cmd::daemon::spawn(&request, dirs)?;
         Ok(0)
     } else {
@@ -267,29 +268,6 @@ fn refuse_hidden_mounts(request: &cmd::exec::LaunchRequest) -> Result<(), Failur
             return Err(Failure::from(format!(
                 "mount source is hidden by a [files] rule: {}",
                 mount.host
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Refuse a mount or an audit log that a link in your project leads out of it. The
-/// guest can make such a link, and the next session would follow it. `--log-file`
-/// is open already at this point, and it never comes from a config.
-fn refuse_links_out(request: &cmd::exec::LaunchRequest) -> Result<(), Failure> {
-    let mut paths = Vec::new();
-    for spec in &request.mount_specs {
-        paths.push(redan::spec::MountSpec::parse(spec).host);
-    }
-    paths.extend(request.audit_log_path.clone());
-    for path in paths {
-        let absolute = std::path::absolute(&path)
-            .map_err(|e| Failure::from(format!("cannot resolve {path}: {e}")))?;
-        if let Some(target) = redan::links::led_out_of(&request.project, &absolute) {
-            return Err(Failure::from(format!(
-                "{path} leads out of your project, to {target}. If that's what you want, use \
-                 {target} instead.",
-                target = target.display()
             )));
         }
     }
